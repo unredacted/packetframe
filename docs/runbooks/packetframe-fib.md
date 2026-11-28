@@ -1799,8 +1799,11 @@ still removes it with that VPP.
 cold. Use it when the routes in it are not wanted even for the moments
 until the route source's replay and GC replace them: say the route
 source's export policy changed while PacketFrame was down. It combines
-with `--all`, `--keep-vpp` or a scoped detach. The `detach` event's
-`route_ledger` field says what happened to it.
+with `--all` or a scoped detach, and with `--keep-vpp` only where no VPP
+is on record: a kept VPP keeps its routes and the next start adopts them,
+so that load would not be cold (`detach --all --drop-ledger` is). A
+ledger whose state-dir cannot be read is an error, not `absent`. The
+`detach` event's `route_ledger` field says what happened to it.
 
 `detach --keep-vpp` — the routine restart — works on a box without
 vpp-offload too: with no VPP on record there is nothing for it to keep

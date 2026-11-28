@@ -2065,6 +2065,10 @@ pub fn detach(
     #[cfg(feature = "vpp-offload")]
     if keep_vpp {
         keep_vpp_preflight(parsed.as_ref(), &state_dir)?;
+        let vpp_on_record = packetframe_vpp_offload::resources::ResourceState::load(&state_dir)
+            .map_err(|e| format!("vpp state: {e}"))?
+            .is_some();
+        drop_ledger_keeping_vpp(drop_ledger, vpp_on_record)?;
     }
     // `--keep-vpp` is a restart: every other module goes, whatever the
     // config declares. Scoping it to the edited config would leave a
@@ -2296,6 +2300,25 @@ mod detach_event_tests {
 /// VFs and steering rules with nothing supervising them, and the start
 /// fails on resources it does not know are taken.
 #[cfg(feature = "vpp-offload")]
+/// `--drop-ledger` asks for a cold route load, and a VPP kept running
+/// keeps every route it holds, forwards on them and hands them to the
+/// next daemon, which adopts them. The fast-path ledger alone going would
+/// not give the cold load asked for, so the pair is refused while a VPP
+/// is on record. Without one, `--keep-vpp` is the plain restart and the
+/// ledger is all there is to drop.
+#[cfg(feature = "vpp-offload")]
+fn drop_ledger_keeping_vpp(drop_ledger: bool, vpp_on_record: bool) -> Result<(), String> {
+    if drop_ledger && vpp_on_record {
+        return Err(
+            "--drop-ledger with --keep-vpp: the kept VPP keeps its routes and the next \
+                    start adopts them, so the load would not be cold. Use `detach --all \
+                    --drop-ledger` for a cold load of both"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn keep_vpp_preflight(config: Option<&Config>, state_dir: &Path) -> Result<(), String> {
     use packetframe_vpp_offload::resources::ResourceState;
     use packetframe_vpp_offload::VppOffloadConfig;
@@ -2661,6 +2684,30 @@ mod fast_path_teardown_tests {
         assert!(e.starts_with("route ledger removal: "), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Only a ledger that is not there is absent: a state-dir that cannot
+    /// be read is an error, never a successful `--drop-ledger`.
+    #[test]
+    fn a_ledger_that_cannot_be_looked_at_is_not_absent() {
+        let dir = ledger_dir("ledger-unreadable");
+        let not_a_dir = dir.join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        for drop in [false, true] {
+            let e = super::route_ledger_after_detach(&not_a_dir, drop).unwrap_err();
+            assert!(e.starts_with("route ledger "), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kept VPP keeps its routes, so `--drop-ledger` cannot give the cold
+    /// load it asks for: refused while a VPP is on record, fine without.
+    #[cfg(feature = "vpp-offload")]
+    #[test]
+    fn drop_ledger_is_refused_while_a_vpp_is_kept() {
+        assert!(super::drop_ledger_keeping_vpp(true, true).is_err());
+        assert!(super::drop_ledger_keeping_vpp(true, false).is_ok());
+        assert!(super::drop_ledger_keeping_vpp(false, true).is_ok());
+    }
 }
 
 /// The fast-path half of `detach`, unchanged except for being callable.
@@ -2748,8 +2795,14 @@ fn detach_fast_path(
 #[cfg(feature = "fast-path")]
 fn route_ledger_after_detach(state_dir: &Path, drop: bool) -> Result<&'static str, String> {
     use packetframe_fast_path::fib::route_ledger;
-    if std::fs::symlink_metadata(route_ledger::path_in(state_dir)).is_err() {
-        return Ok("absent");
+    // Only a ledger that is not there is absent. Any other error says
+    // nothing about it, and calling it absent would let `--drop-ledger`
+    // succeed with the ledger still in place for the next start to seed.
+    let path = route_ledger::path_in(state_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("absent"),
+        Err(e) => return Err(format!("route ledger {}: {e}", path.display())),
     }
     if !drop {
         tracing::info!(
