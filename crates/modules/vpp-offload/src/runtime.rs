@@ -694,6 +694,10 @@ struct Core {
     /// ([`crate::load_clock::SenderWatch`]). Started on the first pass in
     /// `Syncing`, dropped with the fence and at each spawn.
     sender_watch: Option<crate::load_clock::SenderWatch>,
+    /// When a drain last sent routes or had more queued: the sender is
+    /// judged starved only across windows the load was moving in, not
+    /// while the convergence is interrupted or waits on the source.
+    load_progress: Option<std::time::Instant>,
     /// NIC queue IRQs kept off VPP's cores after attach ([`crate::irq_guard`]).
     irq_guard: Option<crate::irq_guard::IrqGuard>,
     /// What the kernel path has been observed doing, per steered port.
@@ -1137,11 +1141,12 @@ struct FreshHold {
     clock: crate::load_clock::LoadClock,
     /// How long VPP has held everything the mirror did while the hold
     /// waited on the route source or its authority (a seed's replay, a
-    /// feed still dumping): from each idle drain to the next drain that
-    /// had routes to send. The release event's `source_wait_ms`; the rest
-    /// of `load_ms` is VPP's load itself.
+    /// feed still dumping): from each idle drain with nothing queued in
+    /// the source to the next drain that had routes to send. The release
+    /// event's `source_wait_ms`; the rest of `load_ms` is VPP's load
+    /// itself.
     source_wait: std::time::Duration,
-    /// Since when the drain has been idle, while it is.
+    /// Since when the drain has been idle with nothing queued, while it is.
     idle_since: Option<std::time::Instant>,
     /// The core the starved sender was moved onto and when
     /// ([`crate::fence`]), for the release event's `sender_core` and
@@ -2449,6 +2454,7 @@ impl Runtime {
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
                 sender_watch: None,
+                load_progress: None,
                 irq_guard: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
@@ -2703,6 +2709,7 @@ impl Runtime {
         let Core {
             core_fence,
             sender_watch,
+            load_progress,
             process,
             fresh_hold,
             ..
@@ -2711,6 +2718,10 @@ impl Runtime {
             return;
         };
         let Some(held) = f.held_for(now) else {
+            // A sender the release could not give its CPUs back to.
+            if let Some(Ok(())) = f.retry_sender_restore() {
+                tracing::info!("the fresh load's sending thread has its own CPUs back");
+            }
             return;
         };
         let reason = match state {
@@ -2720,7 +2731,18 @@ impl Runtime {
                 // A sender starved on the cores the fence leaves the rest
                 // of the box goes onto VPP's main core (`crate::fence`). This
                 // runs on the supervision thread, which is the sender.
-                if state == State::Syncing && f.sender_movable() {
+                // Only while the load is moving: across an interrupted
+                // convergence (the API lost, waiting on a reconnect) or a
+                // wait on the source, the sender's wait for a CPU says
+                // nothing about the load, so the watch starts over once
+                // routes flow again.
+                let moving = load_progress.is_some_and(|t| {
+                    now.saturating_duration_since(t) < crate::load_clock::SENDER_WINDOW
+                });
+                if state == State::Syncing && f.sender_movable() && !moving {
+                    *sender_watch = None;
+                }
+                if state == State::Syncing && f.sender_movable() && moving {
                     let vpp_pid = process.as_ref().map(|p| p.pid());
                     let watch = sender_watch
                         .get_or_insert_with(|| crate::load_clock::SenderWatch::start(vpp_pid));
@@ -5558,6 +5580,7 @@ impl ObserveView {
             fresh_hold,
             seeded_fresh,
             last_placement,
+            load_progress,
             ..
         } = &mut *c;
         // Follow bridge neighbours spanning tree moved, before this
@@ -5622,13 +5645,28 @@ impl ObserveView {
         // drained backlog either way — what the door vouches for is the
         // mirror, and VPP has to hold all of it before verify samples it.
         let mut release_hold = false;
-        if let (Ok(crate::driver::Drain::More), Some(hold)) = (&r, fresh_hold.as_mut()) {
-            if let Some(t) = hold.idle_since.take() {
-                hold.source_wait += t.elapsed();
+        if let Ok(d) = &r {
+            let loading = *d == crate::driver::Drain::More
+                || (*d == crate::driver::Drain::Idle && source.backlog() > 0);
+            if loading {
+                *load_progress = Some(std::time::Instant::now());
+            }
+        }
+        // Source wait: VPP holds the whole mirror (an idle drain) AND the
+        // source has nothing queued. An idle drain with a backlog is a
+        // batch done and the next one still loading, so it is load time.
+        if let (Ok(d), Some(hold)) = (&r, fresh_hold.as_mut()) {
+            let waiting = *d == crate::driver::Drain::Idle && source.backlog() == 0;
+            match (waiting, hold.idle_since) {
+                (true, None) => hold.idle_since = Some(std::time::Instant::now()),
+                (false, Some(t)) => {
+                    hold.source_wait += t.elapsed();
+                    hold.idle_since = None;
+                }
+                _ => {}
             }
         }
         if let (Ok(crate::driver::Drain::Idle), Some(hold)) = (&r, fresh_hold.as_mut()) {
-            let idle_since = *hold.idle_since.get_or_insert_with(std::time::Instant::now);
             let have = source.route_count();
             let attested = authority_current(completeness, have) == Some(true);
             let door = !attested
@@ -5673,7 +5711,11 @@ impl ObserveView {
                 );
             }
             let load_ms = hold.began.elapsed().as_millis() as u64;
-            let source_wait_ms = (hold.source_wait + idle_since.elapsed()).as_millis() as u64;
+            let source_wait_ms = (hold.source_wait
+                + hold
+                    .idle_since
+                    .map_or(std::time::Duration::ZERO, |t| t.elapsed()))
+            .as_millis() as u64;
             let cpu = hold.clock.read();
             tracing::info!(
                 load_ms,
@@ -5733,6 +5775,7 @@ impl Effects for EffectsView {
         // loads more slowly without it, not wrongly.
         // A new VPP is another main thread to watch the sender against.
         c.sender_watch = None;
+        c.load_progress = None;
         if let Some(f) = c.core_fence.as_mut() {
             let was_held = f.is_held();
             match f.engage(std::time::Instant::now()) {

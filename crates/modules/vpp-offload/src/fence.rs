@@ -293,6 +293,17 @@ pub struct CoreFence {
     /// held ([`Self::with_sender_core`]).
     sender_core: Option<u16>,
     held: Option<Held>,
+    /// A sending thread whose CPUs the release could not give back, kept
+    /// for [`Self::retry_sender_restore`] so it never stays on VPP's main
+    /// core past the load.
+    sender_restore: Option<SenderRestore>,
+}
+
+/// What [`Self::retry_sender_restore`] puts back: the thread's own CPUs,
+/// or failing that every CPU outside VPP's that was online at the fence.
+struct SenderRestore {
+    pin: SenderPin,
+    fallback: Vec<u16>,
 }
 
 struct Held {
@@ -371,6 +382,7 @@ impl CoreFence {
             own,
             sender_core: None,
             held: None,
+            sender_restore: None,
         }
     }
 
@@ -658,15 +670,46 @@ impl CoreFence {
         let h = self.held.take()?;
         let (mut released, residual) = undo(&self.paths, self.ops.as_ref(), &h.record);
         settle_record(&self.paths.record(), residual);
-        if let Some(s) = h.sender {
-            match self.ops.set_affinity(s.tid, &s.previous) {
-                Ok(()) => released.sender_restored = true,
-                Err(e) => released
-                    .failures
-                    .push(format!("sending thread {}: {e}", s.tid)),
+        if let Some(pin) = h.sender {
+            let fallback = h
+                .online
+                .iter()
+                .copied()
+                .filter(|c| !self.vpp_cores.contains(c))
+                .collect();
+            self.sender_restore = Some(SenderRestore { pin, fallback });
+            match self.retry_sender_restore() {
+                Some(Ok(())) => released.sender_restored = true,
+                Some(Err(e)) => released.failures.push(e),
+                None => {}
             }
         }
         Some(released)
+    }
+
+    /// Give a moved sending thread its CPUs back, if a release could not:
+    /// its own CPUs first, then every online CPU outside VPP's (a cpuset
+    /// narrowed during the load can leave its own unusable). Kept until
+    /// one lands; `None` when nothing is pending. The runtime calls this
+    /// on every tick after the fence lets go.
+    pub fn retry_sender_restore(&mut self) -> Option<Result<(), String>> {
+        let r = self.sender_restore.as_ref()?;
+        let tid = r.pin.tid;
+        let first = self.ops.set_affinity(tid, &r.pin.previous);
+        let result = match first {
+            Ok(()) => Ok(()),
+            Err(e) if r.fallback.is_empty() => Err(e),
+            Err(_) => self.ops.set_affinity(tid, &r.fallback),
+        };
+        Some(match result {
+            Ok(()) => {
+                self.sender_restore = None;
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "sending thread {tid}: {e}; still on VPP's main core, retried every tick"
+            )),
+        })
     }
 }
 
@@ -1097,6 +1140,56 @@ mod tests {
         assert!(r.failures.is_empty(), "{:?}", r.failures);
         assert_eq!(aff.0.borrow()[1], (4242, (0..=14).collect::<Vec<u16>>()));
         assert_eq!(f.sender_core(), None);
+    }
+
+    #[test]
+    fn a_sender_whose_cpus_cannot_be_given_back_falls_back_then_retries() {
+        /// Refuses the thread's own CPUs (a cpuset narrowed under it), and
+        /// everything else while `blocked` is set.
+        struct Narrowed(FakeAffinity, Rc<std::cell::Cell<bool>>);
+        impl FenceOps for Narrowed {
+            fn write_cpuset(&self, file: &Path, cpus: &str) -> std::io::Result<()> {
+                self.0.write_cpuset(file, cpus)
+            }
+            fn set_affinity(&self, tid: i32, cpus: &[u16]) -> std::io::Result<()> {
+                if cpus == [0, 1, 2, 3] || (cpus.len() > 1 && self.1.get()) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                self.0.set_affinity(tid, cpus)
+            }
+            fn current_tid(&self) -> Option<i32> {
+                Some(4242)
+            }
+        }
+        let fx = Fixture::new("narrowed");
+        fx.cgroup("os.slice", "", &[], &[]);
+        fx.thread(4242, 1, "0-3");
+        let blocked = Rc::new(std::cell::Cell::new(true));
+        let aff = FakeAffinity::default();
+        let mut f = CoreFence::new(
+            fx.paths(),
+            Box::new(Narrowed(aff.clone(), blocked.clone())),
+            "boot-a",
+            vec![17, 15, 16],
+        )
+        .with_sender_core(15);
+        f.engage(Instant::now()).unwrap();
+        assert_eq!(f.move_sender(), Some(15));
+
+        // Neither its own CPUs nor the fallback land: reported, and kept.
+        let r = f.release().unwrap();
+        assert!(!r.sender_restored);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(matches!(f.retry_sender_restore(), Some(Err(_))));
+
+        // The fallback (online CPUs outside VPP's) lands on a later tick.
+        blocked.set(false);
+        assert_eq!(f.retry_sender_restore(), Some(Ok(())));
+        assert_eq!(
+            aff.0.borrow().last().unwrap(),
+            &(4242, (0..=14).collect::<Vec<u16>>())
+        );
+        assert_eq!(f.retry_sender_restore(), None, "nothing left pending");
     }
 
     #[test]
