@@ -65,6 +65,31 @@
 //! While fenced, a top-level cgroup created after the fence began is
 //! fenced too, and one whose CPUs were changed back (systemd re-realising
 //! a slice) is fenced again ([`REFRESH_EVERY`]).
+//!
+//! ## A starved sender goes onto VPP's main core
+//!
+//! The load has two ends: VPP's main thread, and this daemon's thread that
+//! sends it the routes and reads the replies (the supervision thread). The
+//! fence clears VPP's cores, but the sender stays on the cores it leaves
+//! to everything else, and on a gateway that boots into full traffic
+//! those carry the eBPF tier's softirq, which no priority preempts. On the
+//! reference deployment (2026-11-28) VPP's main thread was on CPU for 84 s
+//! of a 454 s load while the sender spent 132 s runnable and not running;
+//! on the lab, with every other core saturated with softirq, a load that
+//! takes 7.5 s idle took 37 s, and `nice -20` on the sender changed
+//! nothing.
+//!
+//! So while the fence is held, a sender that is starved is moved onto
+//! VPP's main core ([`CoreFence::move_sender`]), which the fence keeps
+//! clear of other userland and attach keeps clear of NIC interrupts. A
+//! fresh VPP carries no traffic until the load is done, so its main core
+//! has nothing else to do. Not from the start: sharing one core, the two
+//! threads take turns, and a load costs the sum of their CPU time rather
+//! than the larger of the two, which on an idle box is slower (on the lab,
+//! 12.9 s against 7.5 s). The caller decides when the sender's wait has
+//! come to cost more than that ([`crate::load_clock::SenderWatch`]). The
+//! release puts the thread's own CPUs back. Nothing is recorded for it:
+//! the thread is this daemon's, and dies with it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -175,6 +200,9 @@ pub struct Released {
     /// Recorded threads that had exited, or whose id now belongs to
     /// another thread.
     pub threads_gone: usize,
+    /// The sending thread was given its own CPUs back
+    /// ([`CoreFence::with_sender_core`]).
+    pub sender_restored: bool,
     /// What could not be put back, by cgroup or thread.
     pub failures: Vec<String>,
 }
@@ -188,6 +216,17 @@ pub trait FenceOps {
         std::fs::write(file, format!("{cpus}\n"))
     }
     fn set_affinity(&self, tid: i32, cpus: &[u16]) -> std::io::Result<()>;
+    /// The calling thread's id: the sender [`CoreFence::engage`] places.
+    fn current_tid(&self) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(unsafe { libc::syscall(libc::SYS_gettid) } as i32)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
 }
 
 /// The live host: the cgroup files, and `sched_setaffinity(2)`.
@@ -250,7 +289,21 @@ pub struct CoreFence {
     vpp_cores: Vec<u16>,
     /// This daemon's own top-level cgroup, never fenced ([`own_top_level`]).
     own: Option<String>,
+    /// VPP's main core, where the sending thread runs while the fence is
+    /// held ([`Self::with_sender_core`]).
+    sender_core: Option<u16>,
     held: Option<Held>,
+    /// A sending thread whose CPUs the release could not give back, kept
+    /// for [`Self::retry_sender_restore`] so it never stays on VPP's main
+    /// core past the load.
+    sender_restore: Option<SenderRestore>,
+}
+
+/// What [`Self::retry_sender_restore`] puts back: the thread's own CPUs,
+/// or failing that every CPU outside VPP's that was online at the fence.
+struct SenderRestore {
+    pin: SenderPin,
+    fallback: Vec<u16>,
 }
 
 struct Held {
@@ -259,6 +312,13 @@ struct Held {
     online: Vec<u16>,
     since: Instant,
     last_refresh: Instant,
+    sender: Option<SenderPin>,
+}
+
+/// The sending thread, moved onto VPP's main core, and its own CPUs.
+struct SenderPin {
+    tid: i32,
+    previous: Vec<u16>,
 }
 
 fn now_unix() -> u64 {
@@ -320,8 +380,34 @@ impl CoreFence {
             boot_id: boot_id.into(),
             vpp_cores,
             own,
+            sender_core: None,
             held: None,
+            sender_restore: None,
         }
+    }
+
+    /// Let [`Self::move_sender`] put the sending thread on `core`, VPP's
+    /// main core, while the fence is held. See the module docs. Only for a
+    /// `core` the daemon was allowed before attach kept it off VPP's
+    /// cores: an operator's `CPUAffinity=` that left the main core out
+    /// stays in force.
+    pub fn with_sender_core(mut self, core: u16) -> Self {
+        self.sender_core = Some(core);
+        self
+    }
+
+    /// Whether [`Self::move_sender`] has something to do: a fence held,
+    /// a sender core, and the sender not moved yet.
+    pub fn sender_movable(&self) -> bool {
+        self.sender_core.is_some() && self.held.as_ref().is_some_and(|h| h.sender.is_none())
+    }
+
+    /// The core the sending thread is on while held, if it was moved.
+    pub fn sender_core(&self) -> Option<u16> {
+        self.held
+            .as_ref()
+            .and_then(|h| h.sender.as_ref())
+            .and(self.sender_core)
     }
 
     pub fn is_held(&self) -> bool {
@@ -391,6 +477,7 @@ impl CoreFence {
             online,
             since: now,
             last_refresh: now,
+            sender: None,
         };
         self.held = Some(held);
         // Nothing is fenced unless the record of it can be written first.
@@ -400,6 +487,51 @@ impl CoreFence {
         }
         self.refresh(now, true);
         Ok(())
+    }
+
+    /// While held: move the calling thread, the sender, onto the sender
+    /// core for the rest of the fence, remembering its CPUs for the
+    /// release. The core when it moved; `None` when there is nothing to
+    /// move ([`Self::sender_movable`]) or the move failed, which is a
+    /// warning: the load is slower without it, not wrong.
+    pub fn move_sender(&mut self) -> Option<u16> {
+        if !self.sender_movable() {
+            return None;
+        }
+        let core = self.sender_core?;
+        let tid = self.ops.current_tid()?;
+        self.pin_sender(core, tid).then_some(core)
+    }
+
+    fn pin_sender(&mut self, core: u16, tid: i32) -> bool {
+        let Some(previous) = thread_cpus(&self.paths.proc_root, tid) else {
+            tracing::warn!(
+                tid,
+                "could not read the sending thread's CPUs; it stays where it is for the load"
+            );
+            return false;
+        };
+        if previous == [core] {
+            return false;
+        }
+        match self.ops.set_affinity(tid, &[core]) {
+            Ok(()) => {
+                if let Some(h) = self.held.as_mut() {
+                    h.sender = Some(SenderPin { tid, previous });
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                tid,
+                core,
+                error = %e,
+                    "could not move the sending thread onto VPP's main core; it stays where \
+                     it is for the load"
+                );
+                false
+            }
+        }
     }
 
     /// While held: fence top-level cgroups that appeared since, and put
@@ -536,9 +668,48 @@ impl CoreFence {
     /// or `packetframe detach` to retry. A no-op when nothing is held.
     pub fn release(&mut self) -> Option<Released> {
         let h = self.held.take()?;
-        let (released, residual) = undo(&self.paths, self.ops.as_ref(), &h.record);
+        let (mut released, residual) = undo(&self.paths, self.ops.as_ref(), &h.record);
         settle_record(&self.paths.record(), residual);
+        if let Some(pin) = h.sender {
+            let fallback = h
+                .online
+                .iter()
+                .copied()
+                .filter(|c| !self.vpp_cores.contains(c))
+                .collect();
+            self.sender_restore = Some(SenderRestore { pin, fallback });
+            match self.retry_sender_restore() {
+                Some(Ok(())) => released.sender_restored = true,
+                Some(Err(e)) => released.failures.push(e),
+                None => {}
+            }
+        }
         Some(released)
+    }
+
+    /// Give a moved sending thread its CPUs back, if a release could not:
+    /// its own CPUs first, then every online CPU outside VPP's (a cpuset
+    /// narrowed during the load can leave its own unusable). Kept until
+    /// one lands; `None` when nothing is pending. The runtime calls this
+    /// on every tick after the fence lets go.
+    pub fn retry_sender_restore(&mut self) -> Option<Result<(), String>> {
+        let r = self.sender_restore.as_ref()?;
+        let tid = r.pin.tid;
+        let first = self.ops.set_affinity(tid, &r.pin.previous);
+        let result = match first {
+            Ok(()) => Ok(()),
+            Err(e) if r.fallback.is_empty() => Err(e),
+            Err(_) => self.ops.set_affinity(tid, &r.fallback),
+        };
+        Some(match result {
+            Ok(()) => {
+                self.sender_restore = None;
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "sending thread {tid}: {e}; still on VPP's main core, retried every tick"
+            )),
+        })
     }
 }
 
@@ -690,6 +861,7 @@ pub fn report(reason: &str, held: Duration, r: &Released) {
             held_ms = held.as_millis() as u64,
             cgroups = r.cgroups.len(),
             threads_restored = r.threads_restored,
+            sender_restored = r.sender_restored,
             "let the core fence go"
         );
     } else {
@@ -705,6 +877,7 @@ pub fn report(reason: &str, held: Duration, r: &Released) {
         .field("cgroups", r.cgroups.join(","))
         .field("threads_restored", r.threads_restored as u64)
         .field("threads_gone", r.threads_gone as u64)
+        .field("sender_restored", r.sender_restored)
         .field("failures", r.failures.len() as u64)
         .field("failed", r.failures.join("; "))
         .emit();
@@ -777,8 +950,9 @@ mod tests {
     /// Each `set` call: the thread and the CPUs it was given.
     type Calls = Rc<RefCell<Vec<(i32, Vec<u16>)>>>;
 
+    /// The calls, and the thread id [`FenceOps::current_tid`] answers.
     #[derive(Clone, Default)]
-    struct FakeAffinity(Calls);
+    struct FakeAffinity(Calls, Option<i32>);
 
     impl FenceOps for FakeAffinity {
         /// As kernel 5.15 does: an empty list is refused for a cgroup
@@ -797,6 +971,10 @@ mod tests {
         fn set_affinity(&self, tid: i32, cpus: &[u16]) -> std::io::Result<()> {
             self.0.borrow_mut().push((tid, cpus.to_vec()));
             Ok(())
+        }
+
+        fn current_tid(&self) -> Option<i32> {
+            self.1
         }
     }
 
@@ -930,6 +1108,125 @@ mod tests {
         assert_eq!(r.cgroups.len(), 3);
         assert!(!fx.paths.state_dir.join(RECORD_FILE).exists());
         assert!(aff.0.borrow().is_empty(), "no thread was pinned");
+    }
+
+    #[test]
+    fn the_sender_runs_on_vpps_main_core_while_held_and_gets_its_cpus_back() {
+        let fx = Fixture::new("sender");
+        fx.cgroup("os.slice", "", &[], &[]);
+        fx.thread(4242, 1, "0-14");
+        let aff = FakeAffinity(Calls::default(), Some(4242));
+        let mut f = fence(&fx, &aff).with_sender_core(15);
+        assert_eq!(f.move_sender(), None, "nothing is moved without a fence");
+        let t0 = Instant::now();
+        f.engage(t0).unwrap();
+        assert!(aff.0.borrow().is_empty(), "the fence alone moves no sender");
+        assert!(f.sender_movable());
+        assert_eq!(f.move_sender(), Some(15));
+        assert_eq!(f.sender_core(), Some(15));
+        assert_eq!(*aff.0.borrow(), vec![(4242, vec![15])]);
+
+        // Moved once per fence: neither a second ask nor a respawn under
+        // the held fence moves it again, and its own CPUs are still the
+        // ones remembered.
+        fx.thread(4242, 1, "15");
+        assert!(!f.sender_movable());
+        assert_eq!(f.move_sender(), None);
+        f.engage(t0).unwrap();
+        assert_eq!(aff.0.borrow().len(), 1);
+
+        let r = f.release().unwrap();
+        assert!(r.sender_restored);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!(aff.0.borrow()[1], (4242, (0..=14).collect::<Vec<u16>>()));
+        assert_eq!(f.sender_core(), None);
+    }
+
+    #[test]
+    fn a_sender_whose_cpus_cannot_be_given_back_falls_back_then_retries() {
+        /// Refuses the thread's own CPUs (a cpuset narrowed under it), and
+        /// everything else while `blocked` is set.
+        struct Narrowed(FakeAffinity, Rc<std::cell::Cell<bool>>);
+        impl FenceOps for Narrowed {
+            fn write_cpuset(&self, file: &Path, cpus: &str) -> std::io::Result<()> {
+                self.0.write_cpuset(file, cpus)
+            }
+            fn set_affinity(&self, tid: i32, cpus: &[u16]) -> std::io::Result<()> {
+                if cpus == [0, 1, 2, 3] || (cpus.len() > 1 && self.1.get()) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                self.0.set_affinity(tid, cpus)
+            }
+            fn current_tid(&self) -> Option<i32> {
+                Some(4242)
+            }
+        }
+        let fx = Fixture::new("narrowed");
+        fx.cgroup("os.slice", "", &[], &[]);
+        fx.thread(4242, 1, "0-3");
+        let blocked = Rc::new(std::cell::Cell::new(true));
+        let aff = FakeAffinity::default();
+        let mut f = CoreFence::new(
+            fx.paths(),
+            Box::new(Narrowed(aff.clone(), blocked.clone())),
+            "boot-a",
+            vec![17, 15, 16],
+        )
+        .with_sender_core(15);
+        f.engage(Instant::now()).unwrap();
+        assert_eq!(f.move_sender(), Some(15));
+
+        // Neither its own CPUs nor the fallback land: reported, and kept.
+        let r = f.release().unwrap();
+        assert!(!r.sender_restored);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(matches!(f.retry_sender_restore(), Some(Err(_))));
+
+        // The fallback (online CPUs outside VPP's) lands on a later tick.
+        blocked.set(false);
+        assert_eq!(f.retry_sender_restore(), Some(Ok(())));
+        assert_eq!(
+            aff.0.borrow().last().unwrap(),
+            &(4242, (0..=14).collect::<Vec<u16>>())
+        );
+        assert_eq!(f.retry_sender_restore(), None, "nothing left pending");
+    }
+
+    #[test]
+    fn a_sender_that_cannot_be_moved_stays_put_and_the_fence_holds() {
+        struct NoMove(FakeAffinity);
+        impl FenceOps for NoMove {
+            fn write_cpuset(&self, file: &Path, cpus: &str) -> std::io::Result<()> {
+                self.0.write_cpuset(file, cpus)
+            }
+            fn set_affinity(&self, _tid: i32, _cpus: &[u16]) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            }
+            fn current_tid(&self) -> Option<i32> {
+                Some(4242)
+            }
+        }
+        let fx = Fixture::new("nomove");
+        fx.cgroup("os.slice", "", &[], &[]);
+        fx.thread(4242, 1, "0-14");
+        let mut f = CoreFence::new(
+            fx.paths(),
+            Box::new(NoMove(FakeAffinity::default())),
+            "boot-a",
+            vec![17, 15, 16],
+        )
+        .with_sender_core(15);
+        f.engage(Instant::now()).unwrap();
+        assert!(f.is_held());
+        assert_eq!(fx.cpus("os.slice"), "0-14");
+        assert_eq!(f.move_sender(), None);
+        assert_eq!(f.sender_core(), None);
+        let r = f.release().unwrap();
+        assert!(
+            !r.sender_restored,
+            "nothing was moved, so nothing is put back"
+        );
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
     }
 
     #[test]
