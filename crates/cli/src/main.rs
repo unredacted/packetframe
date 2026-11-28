@@ -156,6 +156,8 @@ enum Command {
         /// the routes in the ledger themselves are not wanted, even until
         /// the route source's replay replaces them: say the route
         /// source's own filters changed while PacketFrame was down.
+        /// Refused with `--keep-vpp` while a VPP is on record: the kept
+        /// VPP keeps its routes and the next start adopts them.
         #[arg(long)]
         drop_ledger: bool,
     },
