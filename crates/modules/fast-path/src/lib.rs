@@ -18,6 +18,7 @@ use packetframe_common::module::{
 pub mod probe_authority;
 pub use probe_authority::run_frr_authority_probes;
 
+pub mod attach_pace;
 pub mod breaker;
 pub mod coalesce;
 pub mod dry_run_gate;

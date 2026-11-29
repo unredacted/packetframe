@@ -2036,10 +2036,10 @@ pub fn attach(
     // SPEC.md §11.8, XDP attach on some drivers (rvu-nicpf observed)
     // briefly bounces the link. If multiple attach ifaces share a
     // bridge master, attaching them inside one STP reconvergence
-    // window risks an L2 loop and packet storm. Sleep
-    // `attach_settle_time` between attaches so each link stabilizes
-    // before the next touches the driver. 0s disables (useful on
-    // non-bridge topologies).
+    // window risks an L2 loop and packet storm. `attach_settle_time`
+    // spaces the attaches where that can happen: between ports of one
+    // bridge, and after an attach that disturbed its link (see
+    // `attach_pace`). Every other attach goes straight on. 0s disables.
     // Split tc-datapath attaches from the XDP ones: they use a
     // different program pair, a different attach mechanism (netlink
     // cls_bpf on clsact), and must run after the XDP loop because
@@ -2108,20 +2108,26 @@ pub fn attach(
 
     let prog_id = prog.info().map(|i| i.id()).unwrap_or(0);
 
-    let settle_time = cfg.global.attach_settle_time;
-    let mut attach_count = 0usize;
+    let mut pacer = crate::attach_pace::AttachPacer::new(cfg.global.attach_settle_time);
     for (iface, mode, ifindex) in xdp_dirs.iter() {
-        if attach_count > 0 && !settle_time.is_zero() {
-            info!(
-                settle_secs = settle_time.as_secs_f64(),
-                next_iface = %iface,
-                "waiting for link to settle before next attach (§11.8)"
-            );
-            std::thread::sleep(settle_time);
-        }
-        attach_count += 1;
+        let master = settle_before_attach(&pacer, iface);
+        let carrier_before = crate::attach_pace::carrier_changes(iface);
         let (effective_mode, link) =
             try_attach_with_fallback(prog, *ifindex, iface, *mode, &state.bpffs_root)?;
+        // A native attach reconfigures the driver, and its link may drop
+        // after the attach returns; a generic one disturbed it only if the
+        // counter moved.
+        let disturbed = matches!(effective_mode, AttachMode::Native)
+            || crate::attach_pace::disturbed(
+                carrier_before,
+                crate::attach_pace::carrier_changes(iface),
+            );
+        pacer.attached(
+            iface,
+            master.as_deref(),
+            disturbed,
+            std::time::Instant::now(),
+        );
         let persist = link.persists_across_exit();
         state.links.push(LinkRecord {
             iface: iface.clone(),
@@ -2149,15 +2155,8 @@ pub fn attach(
 
         let mut tc_records = Vec::with_capacity(tc_dirs.len());
         for (iface, _mode, _planning_ifindex) in tc_dirs.iter() {
-            if attach_count > 0 && !settle_time.is_zero() {
-                info!(
-                    settle_secs = settle_time.as_secs_f64(),
-                    next_iface = %iface,
-                    "waiting for link to settle before next attach (§11.8)"
-                );
-                std::thread::sleep(settle_time);
-            }
-            attach_count += 1;
+            let master = settle_before_attach(&pacer, iface);
+            let carrier_before = crate::attach_pace::carrier_changes(iface);
             // Re-resolve the ifindex HERE, not the attach_dirs planning
             // value: tc_attach_iface attaches by NAME, and the planning
             // resolution is separated from this attach by every earlier
@@ -2170,6 +2169,15 @@ pub fn attach(
             // TOCTOU as tc_detach_one's.
             let ifindex = if_nametoindex(iface)?;
             let (priority, handle) = tc_attach_iface(&mut state.ebpf, iface)?;
+            pacer.attached(
+                iface,
+                master.as_deref(),
+                crate::attach_pace::disturbed(
+                    carrier_before,
+                    crate::attach_pace::carrier_changes(iface),
+                ),
+                std::time::Instant::now(),
+            );
             tc_records.push(crate::tc_links::TcLinkRecord {
                 iface: iface.clone(),
                 ifindex,
@@ -3791,6 +3799,30 @@ pub fn enumerate_redirect_targets() -> Vec<(String, u32)> {
         out.push((name, ifindex));
     }
     out
+}
+
+/// Wait out what [`crate::attach_pace::AttachPacer`] says the attach of
+/// `iface` must, logging why; returns `iface`'s bridge master.
+fn settle_before_attach(pacer: &crate::attach_pace::AttachPacer, iface: &str) -> Option<String> {
+    let master = crate::attach_pace::master_of(iface);
+    if let Some((wait, why)) = pacer.wait_before(master.as_deref(), std::time::Instant::now()) {
+        let reason = match &why {
+            crate::attach_pace::SettleReason::SharedBridge { bridge, after } => {
+                format!("{after} on the same bridge {bridge} was just attached")
+            }
+            crate::attach_pace::SettleReason::LinkDisturbed { iface } => {
+                format!("attaching {iface} disturbed its link")
+            }
+        };
+        info!(
+            settle_secs = wait.as_secs_f64(),
+            next_iface = %iface,
+            %reason,
+            "waiting for link to settle before next attach (§11.8)"
+        );
+        std::thread::sleep(wait);
+    }
+    master
 }
 
 /// Emit a warning if two or more of the attach ifaces share a bridge
