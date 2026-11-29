@@ -82,9 +82,12 @@ impl InboundFirst {
                 .steered
                 .as_ref()
                 .map(|m| (self.since_began(m), m.inbound_routes)),
+            // One short line: a refusal's first sentence (the event
+            // carries the whole of it).
             waiting: self
                 .refused
-                .clone()
+                .as_deref()
+                .map(|r| r.split(". ").next().unwrap_or(r).to_string())
                 .or_else(|| self.waiting.as_ref().map(InboundHold::brief)),
             holes: None,
         }
@@ -372,6 +375,13 @@ mod tests {
         let st = s.status(t0 + Duration::from_secs(5));
         assert_eq!(st.ready_after, None);
         assert!(st.waiting.unwrap().contains("attested"));
+        s.refused = Some("refusing to steer: eth3 is dark. A steered packet dies. Retried".into());
+        let st = s.status(t0 + Duration::from_secs(5));
+        assert_eq!(
+            st.waiting.as_deref(),
+            Some("refusing to steer: eth3 is dark")
+        );
+        s.refused = None;
         s.ready = Some(Milestone {
             at: t0 + Duration::from_secs(2),
             routes: 100,
