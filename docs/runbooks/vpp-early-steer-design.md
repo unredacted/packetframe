@@ -370,6 +370,13 @@ trunks are `direction both` and keep the full-table gate.
   meant to fail in. How close the reference deployment's loaded fresh
   load comes to it is unmeasured.
 
+### With IPv4-first
+
+Since IPv4-first (#443) the full verify runs once VPP holds the IPv4
+table, and the IPv6 half of steering follows its own table. The early
+steer's gain is then the IPv4 part of the load: from the moment the
+subset is in to the moment IPv4 is.
+
 ### What only a router with carrier can prove
 
 The lab's member ports have no carrier, so a dark member carrying routes
