@@ -756,7 +756,10 @@ packetframe detach --all
 ```
 
 `detach --all` takes steering down **first**, then kills VPP, then
-unbinds the VFs and restores hugepages. If it refuses, read the message:
+hands each VF back to the kernel's `rvu_nicvf` driver and restores
+hugepages. The VFs stay, one per port (`sriov_numvfs` reads 1), until
+the next reboot, and the next attach adopts them; see [why detach
+leaves the VFs](#why-detach-leaves-the-vfs). If it refuses, read the message:
 a rule the NIC would not delete leaves traffic diverted at a VF the
 teardown is about to unbind, so it stops rather than blackholing. The
 state file names exactly which rules remain; clear them by hand
@@ -771,6 +774,27 @@ the same remedy. That is deliberate: a slot the record names can hold
 somebody else's rule by now, and on a NIC that will not answer, "do not
 delete a stranger's rule" and "do not unbind a VF that may still be
 steered into" point the same way.
+
+### Why detach leaves the VFs
+
+Removing a VF can panic the kernel. The octeontx2 PF driver queues a
+link-event work item for each VF it believes is receiving, 100 ms
+after every link event on the port, and a port without link gets a
+link-down event from the firmware about every 22 s. Writing
+`sriov_numvfs` 0 removes the VFs, waits one second, then unmaps the
+PF-VF mailbox without cancelling that work. An event in the last
+100 ms of that second runs the work on the unmapped mailbox: an oops
+in `otx2_vf_link_event_task` → `otx2_mbox_alloc_msg_rsp`, and the
+box reboots. The PF believes the VF receives from VPP's first port
+start until a VF driver tells it otherwise, and a terminated VPP never
+does, so every removal after VPP has run is exposed. Earlier builds
+removed the VFs at every `detach --all` and at every failed attach.
+
+Nothing in PacketFrame writes `sriov_numvfs` 0 now. A VF that stays
+holds nothing (VPP's queues go with it), and attach adopts a port's
+single VF instead of creating one. Do not remove one by hand on a box
+where VPP has run since boot; a reboot removes them safely. The same
+applies to any VF on these NICs that a userspace driver has started.
 
 ### A state file with no `steer_plans` leaves the exemptions behind
 

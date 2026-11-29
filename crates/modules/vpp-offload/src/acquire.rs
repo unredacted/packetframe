@@ -24,8 +24,8 @@
 use std::path::PathBuf;
 
 use crate::resources::{
-    bind_vfio_in, ensure_vf_in, release_vf_in, reserve_hugepages_in, sweep_stale_hugepage_maps,
-    unbind_vfio_in, verify_port_in, PortState, ResourceState, RestartOnly,
+    bind_vfio_in, ensure_vf_in, reserve_hugepages_in, sweep_stale_hugepage_maps, unbind_vfio_in,
+    verify_port_in, PortState, ResourceState, RestartOnly,
 };
 use crate::runtime::{IdentityStore, ProcessIdentity, ResourceRelease};
 
@@ -341,76 +341,29 @@ pub fn acquire(
     save_or_rollback(&state, "the hugepage reservation")?;
 
     for (iface, cores) in &ports[resume_from..] {
-        // The two steps are separated because their failure cleanups
-        // differ — and because `ensure_vf_in` can fail AFTER creating
-        // the VF (the `virtfn0` readlink). The failed port is not yet
-        // in `state`, so the shared rollback below cannot see it; it
-        // has to be unwound here, or "rolled back" is a false report
-        // and the box keeps a VF nothing tracks.
-        let unwind = |port_cleanup: Result<(), String>, e: String| -> String {
-            let mut msg = match release(paths, state.clone()) {
+        // A failed port is not yet in `state`, so the shared rollback
+        // cannot see it. Nothing of it needs unwinding: `bind_vfio_in`
+        // hands the VF back to the kernel driver on its own failure,
+        // and a VF this step created stays, like every VF `release`
+        // returns (it says why). The next attach adopts it.
+        let unwind = |e: String| -> String {
+            match release(paths, state.clone()) {
                 Ok(()) => format!("acquiring {iface}: {e} (partial acquisition rolled back)"),
                 Err(re) => format!(
                     "acquiring {iface}: {e}; ROLLBACK ALSO FAILED ({re}) — resources \
                      remain held and recorded, run `packetframe detach --all`"
                 ),
-            };
-            if let Err(ce) = port_cleanup {
-                msg.push_str(&format!(
-                    "; ALSO: the failed port's own VF could not be released ({ce})"
-                ));
-            }
-            msg
-        };
-
-        // Whether the cleanup may remove this port's VF is decided by
-        // what was OBSERVED before we touched anything. `ensure_vf_in`
-        // refuses a multi-VF port without mutating it, and adopts a
-        // pre-existing single VF — in both cases a cleanup that writes
-        // `numvfs = 0` would destroy VFs this call never created (in
-        // the multi-VF case, every operator-managed VF on the PF). The
-        // first version of this cleanup did exactly that. Only a
-        // positively-observed `0 → 1` transition is ours to undo; an
-        // unreadable count is treated as not-ours, which at worst
-        // re-leaks what the failure already leaked.
-        let pre_numvfs: u32 = std::fs::read_to_string(
-            paths
-                .sysfs_net
-                .join(iface)
-                .join("device")
-                .join("sriov_numvfs"),
-        )
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(u32::MAX);
-        let cleanup_ours = |paths: &SysPaths| -> Result<(), String> {
-            if pre_numvfs == 0 {
-                release_vf_in(&paths.sysfs_net, iface)
-            } else {
-                Ok(()) // existed before us; not ours to delete
             }
         };
 
-        let vf_pci = match ensure_vf_in(&paths.sysfs_net, iface) {
-            Ok(p) => p,
-            Err(e) => {
-                // The VF may exist even though ensure failed (created,
-                // then the virtfn0 readlink raced or failed) — but only
-                // if WE created it just now.
-                let cleanup = cleanup_ours(paths);
-                return Err(unwind(cleanup, e));
-            }
-        };
+        let vf_pci = ensure_vf_in(&paths.sysfs_net, iface).map_err(unwind)?;
         if let Err(e) = bind_vfio_in(
             &paths.pci_devices,
             &paths.pci_drivers,
             &vf_pci,
             KERNEL_VF_DRIVER,
         ) {
-            // bind_vfio_in restores the kernel driver on its own
-            // failure; the VF is ours to remove only if we created it.
-            let cleanup = cleanup_ours(paths);
-            return Err(unwind(cleanup, e));
+            return Err(unwind(e));
         }
         state.ports.push(PortState {
             iface: iface.clone(),
@@ -436,6 +389,23 @@ pub fn acquire(
 
 /// Release everything `state` records, in reverse acquisition order.
 ///
+/// Each VF goes back to the kernel VF driver and STAYS: nothing here
+/// writes `sriov_numvfs = 0`. On octeontx2 that write can panic the
+/// kernel. The PF driver queues a link-event work item for each VF it
+/// believes is receiving, 100 ms after every link event on the port
+/// (the firmware repeats a link-down event about every 22 s on a port
+/// with no link), and `otx2_sriov_disable` unmaps the PF-VF mailbox
+/// without cancelling it, one second after removing the VFs. An event
+/// in that second's last 100 ms runs the item on the unmapped mailbox
+/// (`otx2_vf_link_event_task`, an oops in `otx2_mbox_alloc_msg_rsp`).
+/// The PF believes our VF receives from VPP's first port start until a
+/// VF driver sends it a stop, and VPP, terminated, never does; the
+/// only other sender is the kernel VF driver closing its netdev, and
+/// opening that netdev disables the PF's channel-default MCAM entries
+/// (`docs/vendor/rvu-af-channel-default-mcam.md`). A VF that stays
+/// costs nothing (VPP's queues went with it), and the next attach
+/// adopts it (`ensure_vf_in`).
+///
 /// Continues past individual failures — a port that refuses to unbind
 /// must not strand the ports after it — and at the end either removes
 /// the state file (everything released) or saves the remainder and
@@ -454,9 +424,8 @@ pub fn release(paths: &SysPaths, state: ResourceState) -> Result<(), String> {
         // and that failure used to retain the port in state FOREVER:
         // hugepages never released, every later `detach --all`
         // refailing on a device that cannot come back. Gone is
-        // released; only the numvfs write below still applies.
-        let vf_present = paths.pci_devices.join(&port.vf_pci).exists();
-        let freed = if vf_present {
+        // released.
+        let freed = if paths.pci_devices.join(&port.vf_pci).exists() {
             unbind_vfio_in(
                 &paths.pci_devices,
                 &paths.pci_drivers,
@@ -465,8 +434,7 @@ pub fn release(paths: &SysPaths, state: ResourceState) -> Result<(), String> {
             )
         } else {
             Ok(())
-        }
-        .and_then(|()| release_vf_in(&paths.sysfs_net, &port.iface));
+        };
         match freed {
             Ok(()) => remaining.ports.retain(|p| p.iface != port.iface),
             Err(e) => errors.push(format!("{}: {e}", port.iface)),
@@ -1114,9 +1082,11 @@ mod tests {
         assert_eq!(on_disk, state);
     }
 
-    /// A failure at the second port must leave the box as acquire
-    /// found it: first port's VF gone, vfio unbound, hugepages
-    /// restored, no state file claiming otherwise.
+    /// A failure at the second port rolls back what was acquired: the
+    /// first port's VF back on the kernel driver, hugepages restored, no
+    /// state file claiming otherwise. Both VFs stay (`release` says
+    /// why), the failed port's included: it was created before the
+    /// `virtfn0` readlink failed, and the next attach adopts it.
     #[test]
     fn a_mid_sequence_failure_rolls_back_what_was_acquired() {
         // eth3 has no PCI fixture → ensure_vf's virtfn0 readlink fails.
@@ -1129,21 +1099,20 @@ mod tests {
         assert!(err.contains("eth3"), "{err}");
         assert!(err.contains("rolled back"), "{err}");
 
-        // eth2's VF released...
+        // eth2's VF handed back to the kernel driver...
         assert_eq!(
-            fs::read_to_string(f.paths.sysfs_net.join("eth2/device/sriov_numvfs")).unwrap(),
-            "0"
+            fs::read_to_string(f.paths.pci_drivers.join(KERNEL_VF_DRIVER).join("bind")).unwrap(),
+            "0002:07:00.0"
         );
-        // ...and the FAILED port's own VF too. ensure_vf created it
-        // (numvfs 0→1) before the virtfn0 readlink failed, and the
-        // first version of this test never looked: the port was not in
-        // `state`, the shared rollback could not see it, and "rolled
-        // back" was a false report over a leaked VF.
-        assert_eq!(
-            fs::read_to_string(f.paths.sysfs_net.join("eth3/device/sriov_numvfs")).unwrap(),
-            "0",
-            "the failed port's VF must not survive the rollback"
-        );
+        // ...and neither VF removed.
+        for iface in ["eth2", "eth3"] {
+            assert_eq!(
+                fs::read_to_string(f.paths.sysfs_net.join(iface).join("device/sriov_numvfs"))
+                    .unwrap(),
+                "1",
+                "{iface}'s VF was removed"
+            );
+        }
         // ...hugepages restored to the prior count...
         assert_eq!(
             fs::read_to_string(f.paths.hugepage_pool.join("nr_hugepages"))
@@ -1521,6 +1490,68 @@ mod tests {
             "the hugepage release must not be blocked by the vanished VF"
         );
     }
+    /// `release` never removes a VF. Writing `sriov_numvfs = 0` can
+    /// panic octeontx2's PF driver (a VF link-event work item outlives
+    /// the PF-VF mailbox it writes), so each VF goes back to the kernel
+    /// VF driver and stays; the next attach adopts it instead of
+    /// creating one.
+    #[cfg(unix)]
+    #[test]
+    fn release_returns_vfs_to_the_kernel_and_the_next_attach_adopts_them() {
+        let f = Fixture::new(
+            "keepvf",
+            &[("eth2", "0002:07:00.0"), ("eth3", "0002:07:00.1")],
+        );
+        let (state, _) = acquire(&f.paths, &two_ports(), 8, ROUTES, &RestartOnly::new()).unwrap();
+        // eth3's VF is on vfio-pci (VPP held it).
+        std::os::unix::fs::symlink(
+            f.paths.pci_drivers.join("vfio-pci"),
+            f.paths.pci_devices.join("0002:07:00.1").join("driver"),
+        )
+        .unwrap();
+
+        release(&f.paths, state).unwrap();
+
+        assert!(ResourceState::load(&f.paths.state_dir).unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(f.paths.pci_drivers.join("vfio-pci").join("unbind")).unwrap(),
+            "0002:07:00.1"
+        );
+        for (iface, pci) in [("eth2", "0002:07:00.0"), ("eth3", "0002:07:00.1")] {
+            let numvfs = f.paths.sysfs_net.join(iface).join("device/sriov_numvfs");
+            assert_eq!(
+                fs::read_to_string(&numvfs).unwrap(),
+                "1",
+                "{iface}'s VF was removed"
+            );
+            assert_eq!(
+                fs::read_to_string(f.paths.pci_devices.join(pci).join("driver_override")).unwrap(),
+                "\n",
+                "{iface}'s VF was not handed back to the kernel driver"
+            );
+        }
+
+        // The next attach adopts both VFs rather than creating them.
+        fs::remove_file(f.paths.pci_devices.join("0002:07:00.1").join("driver")).unwrap();
+        let (again, how) = acquire(&f.paths, &two_ports(), 8, ROUTES, &RestartOnly::new()).unwrap();
+        assert_eq!(how, Acquired::Fresh);
+        assert_eq!(
+            again
+                .ports
+                .iter()
+                .map(|p| p.vf_pci.as_str())
+                .collect::<Vec<_>>(),
+            vec!["0002:07:00.0", "0002:07:00.1"]
+        );
+        for iface in ["eth2", "eth3"] {
+            assert_eq!(
+                fs::read_to_string(f.paths.sysfs_net.join(iface).join("device/sriov_numvfs"))
+                    .unwrap(),
+                "1"
+            );
+        }
+    }
+
     /// A multi-VF refusal must not delete the operator's VFs: ensure_vf
     /// deliberately made no mutation, so there is nothing of OURS to
     /// clean up — the first version of the cleanup wrote numvfs=0
@@ -1696,9 +1727,16 @@ mod tests {
         let (state, _) = acquire(&f.paths, &two_ports(), 8, ROUTES, &RestartOnly::new()).unwrap();
         let mut owner = SharedOwner::new(ResourceOwner::new(state, f.paths.clone()));
 
-        // Make eth2's release fail: remove the netdev dir the numvfs
-        // write targets, leaving eth3 releasable.
-        fs::remove_dir_all(f.paths.sysfs_net.join("eth2")).unwrap();
+        // Make eth2's release fail: its VF is bound to a driver that is
+        // not ours, which the unbind refuses, leaving eth3 releasable.
+        let foreign = f.paths.pci_drivers.join("mlx5_core");
+        fs::create_dir_all(&foreign).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &foreign,
+            f.paths.pci_devices.join("0002:07:00.0").join("driver"),
+        )
+        .unwrap();
 
         let e = owner.release().unwrap_err();
         assert!(e.contains("eth2"), "{e}");
