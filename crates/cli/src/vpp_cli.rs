@@ -336,12 +336,27 @@ fn wanted(name: &str) -> bool {
 }
 
 impl Sample {
-    pub fn from_snapshot(s: &Snapshot) -> Self {
+    /// The entries every view leans on must be there with their type: a
+    /// VPP that renamed or retyped one would otherwise read as no
+    /// interfaces and zero traffic, not as a VPP this cannot read.
+    pub fn from_snapshot(s: &Snapshot) -> Result<Self, String> {
+        let missing =
+            |name: &str| format!("VPP's stats segment has no {name} in the form packetframe reads");
         let mut out = Sample {
-            boottime: s.scalar("/sys/boottime"),
-            names: s.names("/if/names").map(<[_]>::to_vec).unwrap_or_default(),
-            rx: s.combined_total("/if/rx").unwrap_or_default(),
-            tx: s.combined_total("/if/tx").unwrap_or_default(),
+            boottime: Some(
+                s.scalar("/sys/boottime")
+                    .ok_or_else(|| missing("/sys/boottime"))?,
+            ),
+            names: s
+                .names("/if/names")
+                .ok_or_else(|| missing("/if/names"))?
+                .to_vec(),
+            rx: s
+                .combined_total("/if/rx")
+                .ok_or_else(|| missing("/if/rx"))?,
+            tx: s
+                .combined_total("/if/tx")
+                .ok_or_else(|| missing("/if/tx"))?,
             // One row indexed by thread (`vlib/stats/init.c` writes
             // `counters[0][thread]`), validated one longer than VPP has
             // threads; `workers` says how many of it are real.
@@ -352,9 +367,9 @@ impl Sample {
             ..Default::default()
         };
         for c in IF_SIMPLE {
-            if let Some(v) = s.simple_total(&format!("/if/{c}")) {
-                out.if_counters.insert(c, v);
-            }
+            let name = format!("/if/{c}");
+            let v = s.simple_total(&name).ok_or_else(|| missing(&name))?;
+            out.if_counters.insert(c, v);
         }
         let mut error_totals: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
         for (name, target, index) in s.symlinks() {
@@ -401,7 +416,7 @@ impl Sample {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn if_counter(&self, name: &str, i: usize) -> u64 {
@@ -437,7 +452,7 @@ impl Vpp {
 
     fn sample(&self) -> Result<Sample, String> {
         let snap = self.read_segment()?;
-        let mut s = Sample::from_snapshot(&snap);
+        let mut s = Sample::from_snapshot(&snap)?;
         s.at = Some(Instant::now());
         s.main_cpu_ticks = main_thread_ticks(self.pid);
         Ok(s)
@@ -509,7 +524,13 @@ impl Vpp {
         let mut t = self.transport(&["cli_inband", "cli_inband_reply"])?;
         let mut fp = FibFingerprint::default();
         for v6 in [false, true] {
-            fp.absorb(&Self::cli(&mut t, FibFingerprint::command(v6))?);
+            let cmd = FibFingerprint::command(v6);
+            // Every VPP has a default table in each family, so a reply
+            // with no rows is one this cannot read, not an empty FIB (as
+            // the engine's own `fib_fingerprint` treats it).
+            if fp.absorb(&Self::cli(&mut t, cmd)?) == 0 {
+                return Err(format!("`{cmd}`: no table rows packetframe recognises"));
+            }
         }
         Ok(fib_view(&fp.counts))
     }
@@ -1516,6 +1537,9 @@ mod tests {
             Value::Simple(vec![vec![0, 0, scale, 0, 0, 0]]),
         );
         values.insert("/sys/boottime".into(), Value::Scalar(1_700_000_000));
+        for c in ["punt", "rx-no-buf", "rx-error", "tx-error"] {
+            values.insert(format!("/if/{c}"), Value::Simple(vec![vec![0; 6]]));
+        }
         values.insert(
             "/sys/vector_rate_per_worker".into(),
             Value::Simple(vec![vec![0, 12, 3, 0]]),
@@ -1570,10 +1594,10 @@ mod tests {
 
     fn pair() -> (Sample, Sample) {
         let t0 = Instant::now();
-        let mut a = Sample::from_snapshot(&snapshot(1));
+        let mut a = Sample::from_snapshot(&snapshot(1)).unwrap();
         a.at = Some(t0);
         a.main_cpu_ticks = Some(1000);
-        let mut b = Sample::from_snapshot(&snapshot(3));
+        let mut b = Sample::from_snapshot(&snapshot(3)).unwrap();
         b.at = Some(t0 + Duration::from_secs(2));
         b.main_cpu_ticks = Some(1010);
         (a, b)
@@ -1669,6 +1693,24 @@ mod tests {
         );
         // One line per item, nothing wraps into prose.
         assert!(lines.iter().all(|l| l.len() < 80), "{text}");
+    }
+
+    /// A VPP that dropped or retyped an entry the views lean on is one
+    /// this cannot read, not one with no interfaces or no traffic.
+    #[test]
+    fn a_missing_or_retyped_core_entry_is_refused() {
+        let mut snap = snapshot(1);
+        snap.values.remove("/if/rx");
+        let e = Sample::from_snapshot(&snap).unwrap_err();
+        assert!(e.contains("/if/rx"), "{e}");
+        let mut snap = snapshot(1);
+        snap.values
+            .insert("/if/names".into(), Value::Simple(vec![vec![0]]));
+        let e = Sample::from_snapshot(&snap).unwrap_err();
+        assert!(e.contains("/if/names"), "{e}");
+        let mut snap = snapshot(1);
+        snap.values.remove("/if/tx-error");
+        assert!(Sample::from_snapshot(&snap).is_err());
     }
 
     /// VPP validates the per-thread row one longer than it has threads,
