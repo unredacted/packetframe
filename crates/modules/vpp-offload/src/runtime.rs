@@ -676,6 +676,12 @@ struct Core {
     /// otherwise refuse the steer that verify was for. Reset with the hold
     /// by `start_resync`.
     seeded_fresh: bool,
+    /// When a fresh hold last asked the completeness authority for a check
+    /// ([`FRESH_ASK_FLOOR`]). On the core, not the hold: a resync restarted
+    /// by an interruption or a respawned VPP builds a new hold within a
+    /// fraction of a second, and a floor kept per hold would let each one
+    /// ask again (review finding, PR #438).
+    fresh_last_ask: Option<std::time::Instant>,
     /// The kernel rx-mode kick, run per member port after every device
     /// attach. [`NoKick`] until the attach wiring installs
     /// [`AllmultiKick`] on Linux. See [`RxModeKick`] for the incident.
@@ -1174,9 +1180,9 @@ struct FreshHold {
     /// asked for a check ([`FRESH_ASK_FLOOR`]): a mirror that has not
     /// changed since gives a second check nothing new to say.
     asked_at_seq: Option<u64>,
-    /// When it was last asked, and how many times, for the release
-    /// event's `authority_asked`.
-    last_ask: Option<std::time::Instant>,
+    /// How many times this hold asked, for the release event's
+    /// `authority_asked`. When the last ask was is `Core::fresh_last_ask`,
+    /// which outlives the hold.
     asks: u32,
 }
 
@@ -2689,6 +2695,7 @@ impl Runtime {
                 release_walk: None,
                 fresh_hold: None,
                 seeded_fresh: false,
+                fresh_last_ask: None,
                 rx_kick: Box::new(NoKick),
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
@@ -6125,6 +6132,7 @@ impl ObserveView {
             feed_session,
             fresh_hold,
             seeded_fresh,
+            fresh_last_ask,
             last_placement,
             load_progress,
             v4_first,
@@ -6250,7 +6258,7 @@ impl ObserveView {
                 drained,
                 released,
                 hold.asked_at_seq != Some(seq),
-                hold.last_ask,
+                *fresh_last_ask,
                 now,
             ) {
                 if let Some(h) = completeness.as_ref() {
@@ -6265,7 +6273,7 @@ impl ObserveView {
                     }
                 }
                 hold.asked_at_seq = Some(seq);
-                hold.last_ask = Some(now);
+                *fresh_last_ask = Some(now);
             }
             if !released {
                 if !hold.announced {
@@ -7013,7 +7021,6 @@ impl Effects for EffectsView {
                 idle_since: None,
                 sender_moved: None,
                 asked_at_seq: None,
-                last_ask: None,
                 asks: 0,
             });
         }
