@@ -2388,6 +2388,18 @@ impl StatusSnapshot {
             // just moved. The IPv4 clause is read from the same installed
             // rules: a v6-only allowlist beside `v6-divert` diverts no
             // IPv4, and the row must not say it does.
+            // The IPv6 table failed its check, yet v6 rules are still in
+            // the NIC: their removal did not complete, and they divert into
+            // the table the gate rejected (review finding, PR #443).
+            (true, _) if self.v6_half_fault && !self.steer_v6_divert.is_empty() => (
+                HealthState::Degraded,
+                Some(format!(
+                    "IPv6 half held: {}; its rules could not all be removed and still divert \
+                     on {}",
+                    self.v6_half_held.as_deref().unwrap_or_default(),
+                    self.steer_v6_divert.join(", ")
+                )),
+            ),
             // The v6 half held back by the IPv6 table while a fresh VPP
             // loads it: the designed path, not a fault, unless its check
             // found mismatches.
@@ -6254,6 +6266,14 @@ mod tests {
             row_state(&held),
             Some(HealthState::Degraded),
             "a failed IPv6 table check is a fault"
+        );
+        // ... and still one when its v6 rules would not all come out.
+        held.steer_v6_divert = vec!["eth4 vlan 100".into()];
+        assert_eq!(row_state(&held), Some(HealthState::Degraded));
+        let line = steering_line(&held);
+        assert!(
+            line.contains("could not all be removed") && line.contains("eth4 vlan 100"),
+            "{line}"
         );
         let m = render_metrics(&s, "vpp-offload");
         for want in [

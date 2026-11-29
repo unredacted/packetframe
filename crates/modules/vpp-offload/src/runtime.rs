@@ -1255,9 +1255,9 @@ enum V6Held {
     /// not passed yet. Waits as long as the load takes: a load that stops
     /// moving is the drain's fault to report, not this gate's.
     Loading,
-    /// Loaded and checked, but known to be missing routes: unresolvable
-    /// ones no `unresolvable-accept6` names, or ones withheld because the
-    /// IPv6 pool is full (review finding, PR #443). Held for at most
+    /// Loaded and checked, but known to be missing routes
+    /// ([`Core::v6_unresolvable`]: unresolvable, withheld, refused by VPP,
+    /// or link-local only; review findings, PR #443). Held for at most
     /// [`V6_UNRESOLVABLE_GRACE`] from `since`, then let in with them, as
     /// the v6 half always was before this gate: a next hop that never
     /// resolves, or a pool sized too small, must not keep every IPv6 flow
@@ -1374,7 +1374,7 @@ impl V6TableGate {
         Some(match why {
             V6Held::Loading => "loading".to_string(),
             V6Held::Incomplete { since } => format!(
-                "{unresolvable} route(s) unresolvable or withheld; let in anyway in {}s",
+                "{unresolvable} route(s) missing (see fib-v6); let in anyway in {}s",
                 V6_UNRESOLVABLE_GRACE
                     .saturating_sub(now.saturating_duration_since(*since))
                     .as_secs()
@@ -4238,6 +4238,11 @@ impl Core {
     /// and the IPv6 table check's — and hand it to the loop
     /// ([`Runtime::take_refreshed_verify`]).
     fn report_reverify(&mut self, outcome: crate::verify::VerifyOutcome, cause: &str) {
+        // Any verdict that finds IPv6 mismatches shuts the v6 half's gate,
+        // a re-run's as much as a convergence's (review finding, PR #443).
+        if let V6Check::Mismatched(probes) = V6Check::of(outcome.v6.as_ref()) {
+            self.fail_v6_table(probes);
+        }
         let summary = outcome.summary_with(self.engine.v6_ledger().as_ref());
         let kind = if outcome.passed() {
             tracing::info!(outcome = %summary, cause = %cause, "verify re-run: passed");
@@ -4308,10 +4313,17 @@ impl Core {
     }
 
     /// IPv6 routes the table is known to be missing: unresolvable ones no
-    /// `unresolvable-accept6` names, and ones withheld by a full v6 pool.
+    /// `unresolvable-accept6` names, ones withheld by a full v6 pool, ones
+    /// VPP refused (parked out of the active queue), and ones with only
+    /// link-local next hops (review finding, PR #443). Each is a prefix a
+    /// v6 diversion would drop or send down a less specific route, and
+    /// `fib-v6` names every condition.
     fn v6_unresolvable(&self) -> u64 {
         self.engine.counts().v6.map_or(0, |v| {
-            v.unresolvable_unaccepted().saturating_add(v.withheld)
+            v.unresolvable_unaccepted()
+                .saturating_add(v.withheld)
+                .saturating_add(v.rejected)
+                .saturating_add(v.link_local_refused)
         })
     }
 
@@ -4400,7 +4412,7 @@ impl Core {
                 );
                 let ev = if admitted == V6Admitted::Grace {
                     event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_READY).detail(
-                        "the IPv6 table is in but some routes are still unresolvable or withheld; \
+                        "the IPv6 table is in but some routes are still missing (see fib-v6); \
                          the IPv6 half of steering is let in after the grace, and their traffic \
                          drops or takes a less specific route in VPP",
                     )
@@ -7375,7 +7387,7 @@ mod tests {
             held(V6Held::Incomplete { since: now })
                 .describe(3, now)
                 .as_deref(),
-            Some("3 route(s) unresolvable or withheld; let in anyway in 600s")
+            Some("3 route(s) missing (see fib-v6); let in anyway in 600s")
         );
         assert_eq!(
             held(V6Held::Incomplete { since: now }).reason(),
