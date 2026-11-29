@@ -65,9 +65,16 @@ use crate::fib::frr_authority::{FrrAuthorityChecker, FrrAuthorityConfig};
 /// has no such session; config validation refuses the FRR authority
 /// there, so the arm cannot be reached with a `None`. `check_now` is how
 /// the BGP listener's GC hold asks the FRR authority for a check before
-/// its interval; the second tier asks through the same one, installed on
-/// `completeness` ([`TableCompleteness::request_check`]), whichever
-/// authority runs.
+/// its interval; under the FRR authority the second tier asks through the
+/// same one, installed on `completeness`
+/// ([`TableCompleteness::request_check`]).
+///
+/// Only FRR answers such requests. `birdc` has no upstream-readiness
+/// reading: while bird and packetframe cold-start together, a partly
+/// loaded bird and the mirror filling from it can agree on a count, and a
+/// check asked for the moment VPP catches up would attest that
+/// (review finding, PR #438). FRR's check refuses until every declared
+/// upstream has loaded, so an early one can only say no.
 ///
 /// [`TableCompleteness::request_check`]: packetframe_common::fib::TableCompleteness::request_check
 #[allow(clippy::too_many_arguments)]
@@ -83,18 +90,6 @@ fn spawn_authority(
     runtime: &Runtime,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
-    let requests = check_now
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Notify::new()));
-    // A running authority answers the second tier's requests; `notify_one`
-    // is a plain call, so vpp-offload's synchronous loop can make it.
-    let answer_requests =
-        |completeness: &Option<std::sync::Arc<packetframe_common::fib::TableCompleteness>>| {
-            if let Some(h) = completeness {
-                let n = requests.clone();
-                h.set_check_requester(move || n.notify_one());
-            }
-        };
     match spec {
         IntegrityAuthoritySpec::None => {}
         IntegrityAuthoritySpec::Birdc { path } => {
@@ -113,8 +108,6 @@ fn spawn_authority(
             if let Some(h) = completeness.clone() {
                 checker = checker.with_completeness(h);
             }
-            checker = checker.with_check_requests(requests.clone());
-            answer_requests(completeness);
             tasks.push(runtime.spawn(async move { checker.run().await }));
         }
         IntegrityAuthoritySpec::Frr {
@@ -150,8 +143,16 @@ fn spawn_authority(
             if let Some(h) = completeness.clone() {
                 checker = checker.with_completeness(h);
             }
-            checker = checker.with_check_requests(requests.clone());
-            answer_requests(completeness);
+            let requests = check_now
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+            // The second tier's requests reach the same channel; `notify_one`
+            // is a plain call, so vpp-offload's synchronous loop can make it.
+            if let Some(h) = completeness {
+                let n = requests.clone();
+                h.set_check_requester(move || n.notify_one());
+            }
+            checker = checker.with_check_requests(requests);
             tasks.push(runtime.spawn(async move { checker.run().await }));
         }
     }

@@ -237,7 +237,7 @@ pub struct FrrAuthorityChecker {
 }
 
 /// Resolves when a check is requested; never without a handle.
-pub(crate) async fn requested(requests: Option<&tokio::sync::Notify>) {
+async fn requested(requests: Option<&tokio::sync::Notify>) {
     match requests {
         Some(n) => n.notified().await,
         None => std::future::pending().await,
