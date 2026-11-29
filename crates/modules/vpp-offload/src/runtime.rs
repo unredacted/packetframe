@@ -1152,6 +1152,44 @@ struct FreshHold {
     /// ([`crate::fence`]), for the release event's `sender_core` and
     /// `sender_moved_ms`.
     sender_moved: Option<(u16, std::time::Instant)>,
+    /// The authority has been asked for a check in the current idle
+    /// stretch ([`FRESH_ASK_FLOOR`]).
+    asked_in_stretch: bool,
+    /// When it was last asked, and how many times, for the release
+    /// event's `authority_asked`.
+    last_ask: Option<std::time::Instant>,
+    asks: u32,
+}
+
+/// The least time between two checks a fresh hold asks the completeness
+/// authority for ([`packetframe_common::fib::TableCompleteness::request_check`]).
+///
+/// The hold asks once per idle stretch: when VPP holds everything the
+/// mirror does and the source has nothing queued, the authority's next
+/// word is the only thing left to wait for, and at its interval (30 s to
+/// 5 minutes) that word can arrive long after the table did. Once per
+/// stretch, because a stretch with nothing new in it gives a second check
+/// nothing new to say; never more often than this, because a check is not
+/// free (FRR's count walks its whole table) and a source trickling routes
+/// slower than VPP takes them makes a stretch every few hundred
+/// milliseconds.
+const FRESH_ASK_FLOOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a fresh hold asks the authority for a check now: the pass is
+/// one of an idle stretch (VPP holds the mirror, the source has nothing
+/// queued), the hold is not released by it, this stretch has not asked
+/// yet, and the last ask is at least [`FRESH_ASK_FLOOR`] old.
+fn fresh_hold_asks(
+    waiting: bool,
+    released: bool,
+    asked_in_stretch: bool,
+    last_ask: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    waiting
+        && !released
+        && !asked_in_stretch
+        && last_ask.is_none_or(|t| now.saturating_duration_since(t) >= FRESH_ASK_FLOOR)
 }
 
 /// The loaded-and-quiet release of a STEERED adopted stage, with the feed
@@ -5665,6 +5703,9 @@ impl ObserveView {
                 }
                 _ => {}
             }
+            if !waiting {
+                hold.asked_in_stretch = false;
+            }
         }
         if let (Ok(crate::driver::Drain::Idle), Some(hold)) = (&r, fresh_hold.as_mut()) {
             let have = source.route_count();
@@ -5677,6 +5718,31 @@ impl ObserveView {
                     now_unix(),
                 );
             let released = (attested || door) && source.backlog() == 0;
+            // VPP holds the whole mirror and only the authority's word is
+            // missing: ask for it now rather than at its interval
+            // ([`FRESH_ASK_FLOOR`]).
+            let now = std::time::Instant::now();
+            if fresh_hold_asks(
+                source.backlog() == 0,
+                released,
+                hold.asked_in_stretch,
+                hold.last_ask,
+                now,
+            ) {
+                if let Some(h) = completeness.as_ref() {
+                    if h.request_check() {
+                        hold.asks += 1;
+                        tracing::debug!(
+                            have,
+                            asks = hold.asks,
+                            "fresh resync holds the whole mirror; asked the completeness \
+                             authority for a check now"
+                        );
+                    }
+                }
+                hold.asked_in_stretch = true;
+                hold.last_ask = Some(now);
+            }
             if !released {
                 if !hold.announced {
                     hold.announced = true;
@@ -5731,7 +5797,8 @@ impl ObserveView {
                     .field("door", if door { "seeded" } else { "authority" })
                     .field("routes", have)
                     .field("load_ms", load_ms)
-                    .field("source_wait_ms", source_wait_ms);
+                    .field("source_wait_ms", source_wait_ms)
+                    .field("authority_asked", u64::from(hold.asks));
             if let Some((core, at)) = hold.sender_moved {
                 ev = ev.field("sender_core", u64::from(core)).field(
                     "sender_moved_ms",
@@ -6367,6 +6434,9 @@ impl Effects for EffectsView {
                 source_wait: std::time::Duration::ZERO,
                 idle_since: None,
                 sender_moved: None,
+                asked_in_stretch: false,
+                last_ask: None,
+                asks: 0,
             });
         }
         Ok(())
@@ -6620,6 +6690,36 @@ mod tests {
     /// seed, a seed past its max-age, a reconnect, no stream, and an
     /// authority whose latest reading is not "upstreams loading, nothing
     /// else" — or is too old to act on.
+    /// The fresh hold asks the authority once per idle stretch, only while
+    /// it is not released, and never within the floor of the last ask.
+    #[test]
+    fn a_fresh_hold_asks_once_a_stretch_and_never_within_the_floor() {
+        let now = std::time::Instant::now();
+        assert!(
+            fresh_hold_asks(true, false, false, None, now),
+            "first idle pass"
+        );
+        assert!(
+            !fresh_hold_asks(false, false, false, None, now),
+            "VPP is still behind the mirror: nothing new to ask about"
+        );
+        assert!(
+            !fresh_hold_asks(true, true, false, None, now),
+            "released: nothing to wait for"
+        );
+        assert!(
+            !fresh_hold_asks(true, false, true, None, now),
+            "this stretch already asked"
+        );
+        let recent = now - (FRESH_ASK_FLOOR - std::time::Duration::from_secs(1));
+        assert!(
+            !fresh_hold_asks(true, false, false, Some(recent), now),
+            "a new stretch within the floor waits"
+        );
+        let old = now - FRESH_ASK_FLOOR;
+        assert!(fresh_hold_asks(true, false, false, Some(old), now));
+    }
+
     #[test]
     fn the_seeded_fresh_door_needs_a_whole_seed_a_first_stream_and_loading_only() {
         use packetframe_common::fib::{FeedLiveness, STEER_MAX_REPORT_AGE};

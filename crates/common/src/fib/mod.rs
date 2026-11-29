@@ -538,11 +538,51 @@ struct CompletenessState {
 /// consumer reading the two separately can have a publish land between
 /// them and pair one observation's verdict with another's evidence.
 #[derive(Debug, Default)]
-pub struct TableCompleteness(std::sync::RwLock<CompletenessState>);
+pub struct TableCompleteness {
+    state: std::sync::RwLock<CompletenessState>,
+    /// How a reader asks the authority to check now rather than at its
+    /// interval ([`Self::request_check`]).
+    ask: CheckAsk,
+}
+
+/// The authority's "check now" hook, installed by whoever runs the
+/// authority ([`TableCompleteness::set_check_requester`]). A closure
+/// rather than a channel, so this crate needs no async runtime for it.
+#[derive(Default)]
+struct CheckAsk(std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>);
+
+impl std::fmt::Debug for CheckAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = self.0.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_tuple("CheckAsk").field(&set).finish()
+    }
+}
 
 impl TableCompleteness {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install how [`Self::request_check`] reaches the running authority,
+    /// replacing any earlier one. The authority only coalesces requests;
+    /// how often to ask is the reader's to bound.
+    pub fn set_check_requester(&self, ask: impl Fn() + Send + Sync + 'static) {
+        *self.ask.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(ask));
+    }
+
+    /// Ask the authority for a check now, as well as at its interval: for
+    /// a reader holding something back on its word, whose evidence has
+    /// just changed (vpp-offload's fresh hold, once VPP holds the whole
+    /// mirror). Returns whether an authority is listening. Never blocks.
+    pub fn request_check(&self) -> bool {
+        let ask = self.ask.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match ask {
+            Some(ask) => {
+                ask();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Record a comparison from an authority that cannot disqualify.
@@ -556,7 +596,7 @@ impl TableCompleteness {
     /// `integrity-authority` is restart-only), so in practice a handle
     /// written through here has no revocation to leave.
     pub fn publish(&self, report: CompletenessReport) {
-        self.0.write().expect("completeness lock").report = Some(report);
+        self.state.write().expect("completeness lock").report = Some(report);
     }
 
     /// Record one run of an authority that can disqualify the mirror.
@@ -568,7 +608,7 @@ impl TableCompleteness {
     /// right", and a retained report must never become renewed
     /// permission.
     pub fn record(&self, obs: AuthorityObservation) {
-        let mut st = self.0.write().expect("completeness lock");
+        let mut st = self.state.write().expect("completeness lock");
         match obs {
             AuthorityObservation::Clean(report) => {
                 // Judged here rather than by the caller so the clearing
@@ -619,7 +659,7 @@ impl TableCompleteness {
     /// verdict would read a count mismatch as loading. This answers for
     /// the latest reading only.
     pub fn loading_only(&self) -> Option<std::time::Instant> {
-        self.0.read().expect("completeness lock").loading_at
+        self.state.read().expect("completeness lock").loading_at
     }
 
     /// Whether the authority's CURRENT word is yes for a mirror of
@@ -671,7 +711,7 @@ impl TableCompleteness {
     /// verdict, which comes out of the same lock acquisition as the
     /// report it overrides.
     pub fn latest(&self) -> Option<CompletenessReport> {
-        self.0.read().expect("completeness lock").report
+        self.state.read().expect("completeness lock").report
     }
 
     /// The verdict now, under the steering policy.
@@ -689,7 +729,7 @@ impl TableCompleteness {
     /// landing between the two returns a verdict from one report and a
     /// timestamp from the next.
     pub fn latest_verdict(&self) -> (Option<CompletenessReport>, Completeness) {
-        let st = self.0.read().expect("completeness lock");
+        let st = self.state.read().expect("completeness lock");
         let latest = st.report;
         // A revocation outranks the counts, and is read under the same
         // lock acquisition as the report it overrides — the whole
@@ -2048,6 +2088,33 @@ mod tests {
             assert!(h.attests_fed(15), "14 sourced + the fallback default");
             assert!(!h.attests_fed(14), "the feed lost a route");
             assert!(!h.attests_fed(16));
+        }
+
+        /// A request reaches the authority that installed the hook, the
+        /// latest one installed; with none, the reader is told nobody
+        /// listens.
+        #[test]
+        fn a_check_request_reaches_the_latest_requester() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            use std::sync::Arc;
+            let h = TableCompleteness::new();
+            assert!(!h.request_check(), "no authority installed");
+            let first = Arc::new(AtomicU32::new(0));
+            let f = first.clone();
+            h.set_check_requester(move || {
+                f.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(h.request_check());
+            assert!(h.request_check());
+            assert_eq!(first.load(Ordering::Relaxed), 2);
+            let second = Arc::new(AtomicU32::new(0));
+            let s = second.clone();
+            h.set_check_requester(move || {
+                s.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(h.request_check());
+            assert_eq!(first.load(Ordering::Relaxed), 2, "replaced");
+            assert_eq!(second.load(Ordering::Relaxed), 1);
         }
     }
 }

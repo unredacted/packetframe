@@ -4553,6 +4553,15 @@ and do not page on it — the state before this hold existed was seven
 kill-respawn cycles in 31 s over an empty table (w7), and a restart
 re-enters the same dump from zero.
 
+The authority reads its upstreams on an interval (`integrity-authority
+frr ... interval`, 5 minutes for `birdc`), and the hold releases on a
+reading. So it does not wait out that interval once VPP has caught up:
+the moment VPP holds everything the mirror does and the route source has
+nothing queued, the hold asks the authority for a check now. Once per
+such idle stretch, and never twice within 10 s, because a check walks
+FRR's whole table. A check that still says no leaves the rest to the
+interval. `fresh_hold_released` counts the asks (`authority_asked`).
+
 Over a mirror the fast-path seeded from a whole route ledger (after a
 reboot, say), the hold does not wait for the upstreams: [the seeded
 fresh door](#a-fresh-vpp-and-a-seeded-mirror) releases it once VPP holds
@@ -5586,8 +5595,10 @@ to win.
 start to the hold's release. `source_wait_ms` is the part of it during
 which VPP already held everything the mirror did and the hold waited on
 the route source or its authority: a cold start's dump, or a seed's
-replay until the authority vouches for the mirror. The rest is the load
-itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
+replay until the authority vouches for the mirror; since 0.6.7 the hold
+asks the authority for a check as soon as VPP has caught up, so this no
+longer includes most of the authority's interval (`authority_asked`
+counts the asks). The rest is the load itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
 the limit, and a large `sender_wait_ms` a starved sender.
 
 **Release** (`cores_released`), with `reason`:
