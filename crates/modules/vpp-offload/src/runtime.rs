@@ -1253,7 +1253,8 @@ enum V6Held {
     /// `unresolvable-accept6` names. Held for at most
     /// [`V6_UNRESOLVABLE_GRACE`] from `since`, then let in with them, as
     /// the v6 half always was before this gate: a single next hop that
-    /// never resolves must not keep every IPv6 flow off VPP.
+    /// never resolves must not keep every IPv6 flow off VPP. IPv6 work
+    /// owed again sends it back to `Loading`, and a new check.
     Unresolvable { since: std::time::Instant },
     /// The check found VPP disagreeing with the ledger on IPv6 probes.
     /// Held until a rebuild (a VPP restart, which loads afresh): a re-run
@@ -1338,6 +1339,10 @@ fn v6_gate_next(
             Some(V6Check::Matched) if unresolvable == 0 => Err(V6Admitted::Checked),
             Some(V6Check::Matched) => Ok(V6Held::Unresolvable { since: now }),
         },
+        // The table got busy again (a reload while the grace runs): it is
+        // loading, and is checked afresh once it is in (review finding,
+        // PR #443).
+        V6Held::Unresolvable { .. } if !loaded => Ok(V6Held::Loading),
         V6Held::Unresolvable { .. } if unresolvable == 0 => Err(V6Admitted::Resolved),
         V6Held::Unresolvable { since }
             if now.saturating_duration_since(since) >= V6_UNRESOLVABLE_GRACE =>
@@ -3438,6 +3443,7 @@ impl Runtime {
                         .describe(c.v6_unresolvable(), std::time::Instant::now())
                 })
                 .flatten(),
+            v4_only_steered_secs: c.v4_only_steered_at.map(|t| t.elapsed().as_secs()),
             v6_half_fault: c.engine.handback_wanted()
                 && matches!(
                     c.v6_table,
@@ -3726,6 +3732,9 @@ pub struct RuntimeStatus {
     pub v6_half_held: Option<String>,
     /// The hold is a fault: the IPv6 table check found mismatches.
     pub v6_half_fault: bool,
+    /// How long a steer has diverted IPv4 alone while the v6 half waits
+    /// for the IPv6 table, in seconds; `None` when it is not doing so.
+    pub v4_only_steered_secs: Option<u64>,
     /// The IPv6 hand-back path, while it is wanted or built
     /// ([`crate::handback`]).
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -6655,6 +6664,9 @@ impl Effects for EffectsView {
         } else {
             c.note_partial_steer();
         }
+        if matches!(outcome, Ok(SteerOutcome::Steered)) {
+            c.note_v6_half();
+        }
         outcome
     }
 
@@ -7277,6 +7289,11 @@ mod tests {
         assert_eq!(
             v6_gate_next(held, true, None, 2, later(V6_UNRESOLVABLE_GRACE)),
             Err(V6Admitted::Grace)
+        );
+        assert_eq!(
+            v6_gate_next(held, false, None, 0, later(V6_UNRESOLVABLE_GRACE)),
+            Ok(V6Held::Loading),
+            "busy again: neither resolution nor the grace opens it onto a partial table"
         );
         // Mismatch: nothing samples its way out.
         let failed = V6Held::Mismatch { probes: 1 };

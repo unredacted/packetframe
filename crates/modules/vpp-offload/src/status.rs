@@ -377,6 +377,8 @@ pub struct StatusSnapshot {
     pub v6_half_held: Option<String>,
     /// [`crate::runtime::RuntimeStatus::v6_half_fault`].
     pub v6_half_fault: bool,
+    /// [`crate::runtime::RuntimeStatus::v4_only_steered_secs`].
+    pub v4_only_steered_secs: Option<u64>,
     /// The IPv6 hand-back path, while it is wanted or built. See
     /// [`crate::runtime::RuntimeStatus::handback`].
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -614,6 +616,8 @@ pub struct SteerAudit {
     pub v6_half_held: Option<String>,
     /// See [`crate::runtime::RuntimeStatus::v6_half_fault`].
     pub v6_half_fault: bool,
+    /// See [`crate::runtime::RuntimeStatus::v4_only_steered_secs`].
+    pub v4_only_steered_secs: Option<u64>,
     /// See [`crate::runtime::RuntimeStatus::handback`]. Carried here
     /// because it gates the v6 half of the same installed set.
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -732,6 +736,7 @@ impl StatusSnapshot {
             steer_v6_only: audit.v6_only,
             v6_half_held: audit.v6_half_held,
             v6_half_fault: audit.v6_half_fault,
+            v4_only_steered_secs: audit.v4_only_steered_secs,
             handback: audit.handback,
             icmp6_source: audit.icmp6_source,
             mss_clamp: audit.mss_clamp,
@@ -816,6 +821,7 @@ impl StatusSnapshot {
                 v6_only: rs.steer_v6_only,
                 v6_half_held: rs.v6_half_held,
                 v6_half_fault: rs.v6_half_fault,
+                v4_only_steered_secs: rs.v4_only_steered_secs,
                 handback: rs.handback,
                 icmp6_source: rs.icmp6_source,
                 mss_clamp: rs.mss_clamp,
@@ -2392,7 +2398,10 @@ impl StatusSnapshot {
                     HealthState::Healthy
                 },
                 Some(format!(
-                    "IPv4 steered; IPv6 half held: {}",
+                    "IPv4 steered; IPv6 half held{}: {}",
+                    self.v4_only_steered_secs
+                        .map(|s| format!(" for {s}s"))
+                        .unwrap_or_default(),
                     self.v6_half_held.as_deref().unwrap_or_default()
                 )),
             ),
@@ -6235,6 +6244,11 @@ mod tests {
                 .map(|x| x.state)
         };
         assert_eq!(row_state(&held), Some(HealthState::Healthy));
+        held.v4_only_steered_secs = Some(42);
+        assert_eq!(
+            steering_line(&held),
+            "IPv4 steered; IPv6 half held for 42s: loading"
+        );
         held.v6_half_fault = true;
         assert_eq!(
             row_state(&held),

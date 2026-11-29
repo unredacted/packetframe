@@ -1662,6 +1662,10 @@ fn a_fresh_vpp_steers_ipv4_first_and_the_v6_half_follows_its_table() {
     assert_eq!(d.state(), State::Steered);
     rt.set_steered(true);
     assert_eq!(*seen.lock().unwrap(), vec![false], "the v6 half held back");
+    assert!(
+        rt.status().v4_only_steered_secs.is_some(),
+        "the IPv4-only steer is on record, for v6_half_held and the gap"
+    );
 
     // IPv6 loads behind it; once its table is in and checked, the gate
     // opens and the v6 half follows on its own.
@@ -1680,4 +1684,8 @@ fn a_fresh_vpp_steers_ipv4_first_and_the_v6_half_follows_its_table() {
     let st = rt.status();
     assert_eq!(st.counts.v6.expect("v6").installed, u64::from(V6));
     assert_eq!(st.v6_half_held, None);
+    assert_eq!(
+        st.v4_only_steered_secs, None,
+        "the gap closed: v6_half_steered"
+    );
 }

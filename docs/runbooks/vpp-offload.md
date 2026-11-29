@@ -1386,7 +1386,7 @@ stays up until the IPv6 table is in (at most its 10-minute deadline).
 **While the IPv6 half waits:**
 
 ```
-steering   healthy — IPv4 steered; IPv6 half held: loading
+steering   healthy — IPv4 steered; IPv6 half held for 42s: loading
 ```
 
 | Reason in the row | What holds it | What ends it |
