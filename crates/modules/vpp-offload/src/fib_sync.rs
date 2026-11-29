@@ -20,7 +20,7 @@
 //! makes a mid-load transport failure a retry rather than a silently
 //! partial FIB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 use packetframe_common::fib::IpPrefix;
@@ -45,6 +45,52 @@ use crate::vpp_api::{Transport, TransportError};
 /// unacknowledged work — and, more importantly, caps how much has to
 /// be requeued when a drain fails mid-window.
 pub const DEFAULT_WINDOW: usize = 256;
+
+/// Below this many requests in flight the drainer blocks on the next reply
+/// instead of napping ([`Nap`]): the tail of a batch, where a nap would
+/// only wait.
+pub const NAP_FLOOR: usize = 64;
+
+/// How long the drainer sleeps, with requests in flight and no reply to
+/// read, before reading every reply that came in meanwhile
+/// ([`Transport::nap`]).
+///
+/// Fitted to VPP's pace, from what each wake found: fewer than
+/// [`Nap::FEW`] replies and the nap doubles, more than [`Nap::MANY`] and it
+/// halves, to nothing when replies keep up on their own (as from a fast
+/// VPP, or one far behind the drain). Bounded by [`Nap::MAX`], short
+/// against the work it leaves VPP: a nap needs [`NAP_FLOOR`] requests in
+/// flight, a millisecond's work or more at the 20–30 µs a route VPP's main
+/// thread takes on a gateway, so it cannot leave VPP idle there, and on a
+/// faster VPP it shrinks before it would.
+#[derive(Debug, Clone, Copy, Default)]
+struct Nap {
+    len: std::time::Duration,
+    /// Replies read since the drainer last found none waiting.
+    found: usize,
+}
+
+impl Nap {
+    const FIRST: std::time::Duration = std::time::Duration::from_micros(100);
+    const MAX: std::time::Duration = std::time::Duration::from_millis(1);
+    const FEW: usize = 8;
+    const MANY: usize = 64;
+
+    /// The drainer found no reply waiting: judge the last wake, and say
+    /// how long to sleep before the next read (zero: block on it).
+    fn next(&mut self) -> std::time::Duration {
+        if self.found < Self::FEW {
+            self.len = (self.len * 2).clamp(Self::FIRST, Self::MAX);
+        } else if self.found > Self::MANY {
+            self.len /= 2;
+            if self.len < Self::FIRST {
+                self.len = std::time::Duration::ZERO;
+            }
+        }
+        self.found = 0;
+        self.len
+    }
+}
 
 /// Wire limit on paths per route: `n_paths` is a `u8`.
 ///
@@ -570,97 +616,102 @@ impl Drainer {
     ) -> Result<DrainStats, (DrainStats, TransportError)> {
         let mut stats = DrainStats::default();
         let batch = pending.drain_batch(max_ops);
-        let mut inflight: Vec<InFlight> = Vec::with_capacity(self.window);
+        let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(self.window);
         let mut iter = batch.into_iter();
+        // Topped up once half the window is answered, not when all of it
+        // is: refilled only when empty, VPP's queue ran dry at every
+        // window boundary while this thread read the last replies and
+        // classified the next window. The requests a top-up queues go out
+        // in one write, at the read that follows it.
+        let low = self.window / 2;
+        let mut nap = Nap::default();
 
         loop {
-            // Fill the window.
-            while inflight.len() < self.window {
-                let Some((prefix, op)) = iter.next() else {
-                    break;
-                };
-                match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
-                    Ok(Begun::Sent {
-                        context,
-                        op: sent,
-                        derived,
-                        via,
-                    }) => inflight.push(InFlight {
-                        context,
-                        prefix,
-                        sent,
-                        original: op,
-                        derived,
-                        via,
-                    }),
-                    // Nothing to send (withheld, unresolvable,
-                    // out-of-family): already counted, ledger already
-                    // updated.
-                    Ok(Begun::Done) => {}
-                    // `drain_batch` already removed this op, so
-                    // "leave it pending" has to be an explicit
-                    // requeue. Without it a route that arrives before
-                    // its interface index does would vanish for good:
-                    // absent from VPP, absent from the pending map,
-                    // and absent from verification — a silent hole
-                    // that nothing ever reports.
-                    Ok(Begun::Defer) => pending.requeue(prefix, op),
-                    // Parked, not dropped: the ledger keeps only the
-                    // prefix and its Withheld state, so these nexthops
-                    // are the only record of what the route should
-                    // become when headroom returns.
-                    Ok(Begun::Withhold) => pending.withhold(prefix, op),
+            if inflight.len() <= low {
+                while inflight.len() < self.window {
+                    let Some((prefix, op)) = iter.next() else {
+                        break;
+                    };
+                    match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
+                        Ok(Begun::Sent {
+                            context,
+                            op: sent,
+                            derived,
+                            via,
+                        }) => inflight.push_back(InFlight {
+                            context,
+                            prefix,
+                            sent,
+                            original: op,
+                            derived,
+                            via,
+                        }),
+                        // Nothing to send (withheld, unresolvable,
+                        // out-of-family): already counted, ledger already
+                        // updated.
+                        Ok(Begun::Done) => {}
+                        // `drain_batch` already removed this op, so
+                        // "leave it pending" has to be an explicit
+                        // requeue. Without it a route that arrives before
+                        // its interface index does would vanish for good:
+                        // absent from VPP, absent from the pending map,
+                        // and absent from verification — a silent hole
+                        // that nothing ever reports.
+                        Ok(Begun::Defer) => pending.requeue(prefix, op),
+                        // Parked, not dropped: the ledger keeps only the
+                        // prefix and its Withheld state, so these nexthops
+                        // are the only record of what the route should
+                        // become when headroom returns.
+                        Ok(Begun::Withhold) => pending.withhold(prefix, op),
+                        Err(e) => {
+                            self.unwind(pending, ledger, inflight, Some((prefix, op)), iter);
+                            return Err((stats, e));
+                        }
+                    }
+                }
+            }
+            if inflight.len() >= NAP_FLOOR {
+                match transport.reply_ready() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let d = nap.next();
+                        if !d.is_zero() {
+                            transport.nap(d);
+                        }
+                    }
                     Err(e) => {
-                        self.unwind(pending, ledger, inflight, Some((prefix, op)), iter);
+                        self.unwind(pending, ledger, inflight, None, iter);
                         return Err((stats, e));
                     }
                 }
             }
-            if inflight.is_empty() {
+            let Some(f) = inflight.pop_front() else {
                 break;
-            }
+            };
 
-            // Read exactly one reply per request sent, recording
-            // answers before applying any of them. Applying as we go
-            // and bailing on the first error would strand the REST of
-            // the window: their reservations would survive and they
-            // would never be requeued — a silently partial FIB, which
-            // is the failure this whole unwind path exists to prevent.
-            let mut answered: Vec<i32> = Vec::with_capacity(inflight.len());
-            let mut failure: Option<TransportError> = None;
-            for f in inflight.iter() {
-                match transport.recv::<IpRouteAddDelReply>() {
-                    Ok((context, reply)) => {
-                        // Contexts are issued in send order and VPP
-                        // replies in order, so a mismatch means the
-                        // stream desynchronised — not something to
-                        // paper over by scanning ahead.
-                        if context != f.context {
-                            failure = Some(TransportError::ContextMismatch {
-                                expected: f.context,
-                                got: context,
-                            });
-                            break;
-                        }
-                        answered.push(reply.retval);
-                    }
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
-                    }
+            // One reply, applied as it arrives. Contexts are issued in
+            // send order and VPP replies in order, so a mismatch means the
+            // stream desynchronised — not something to paper over by
+            // scanning ahead. A failure unwinds everything not yet
+            // answered, the request it failed on included: the rest of the
+            // window keeps its reservations otherwise and is never
+            // requeued, a silently partial FIB, which is the failure this
+            // whole unwind path exists to prevent.
+            let e = match transport.recv::<IpRouteAddDelReply>() {
+                Ok((context, reply)) if context == f.context => {
+                    self.finish(&f, reply.retval, pending, ledger, &mut stats);
+                    nap.found += 1;
+                    continue;
                 }
-            }
-
-            for (f, retval) in inflight.iter().zip(answered.iter()) {
-                self.finish(f, *retval, pending, ledger, &mut stats);
-            }
-
-            if let Some(e) = failure {
-                let unacked = inflight.split_off(answered.len());
-                self.unwind(pending, ledger, unacked, None, iter);
-                return Err((stats, e));
-            }
-            inflight.clear();
+                Ok((got, _)) => TransportError::ContextMismatch {
+                    expected: f.context,
+                    got,
+                },
+                Err(e) => e,
+            };
+            inflight.push_front(f);
+            self.unwind(pending, ledger, inflight, None, iter);
+            return Err((stats, e));
         }
 
         // Withdrawals during this drain may have freed slots. Release
@@ -733,7 +784,7 @@ impl Drainer {
                 // VPP confirms the delete fixes both: rejection retries,
                 // success records the hole.
                 if resolved.is_empty() && was_installed {
-                    let ctx = transport.send(withdraw_msg(prefix))?;
+                    let ctx = transport.queue(withdraw_msg(prefix))?;
                     return Ok(Begun::Sent {
                         context: ctx,
                         op: PendingOp::Withdraw,
@@ -797,7 +848,7 @@ impl Drainer {
                     },
                 };
                 Ok(Begun::Sent {
-                    context: transport.send(msg)?,
+                    context: transport.queue(msg)?,
                     op: PendingOp::Upsert {
                         nexthops: nexthops.clone(),
                     },
@@ -808,7 +859,7 @@ impl Drainer {
             // An authoritative withdrawal: the route source no longer
             // advertises this prefix at all.
             PendingOp::Withdraw => Ok(Begun::Sent {
-                context: transport.send(withdraw_msg(prefix))?,
+                context: transport.queue(withdraw_msg(prefix))?,
                 op: PendingOp::Withdraw,
                 derived: false,
                 via: None,
@@ -884,7 +935,7 @@ impl Drainer {
         &self,
         pending: &mut PendingMap,
         ledger: &mut RouteLedger,
-        inflight: Vec<InFlight>,
+        inflight: impl IntoIterator<Item = InFlight>,
         current: Option<(IpPrefix, PendingOp)>,
         rest: impl Iterator<Item = (IpPrefix, PendingOp)>,
     ) {
@@ -920,6 +971,42 @@ mod tests {
 
     fn nh(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn the_nap_grows_while_wakes_find_little_and_shrinks_to_nothing_when_replies_keep_up() {
+        use std::time::Duration;
+        let mut nap = Nap::default();
+        // An empty socket on the first look: the shortest nap.
+        assert_eq!(nap.next(), Nap::FIRST);
+        // Wakes that find a handful each double it, up to the cap.
+        let mut last = Nap::FIRST;
+        for _ in 0..10 {
+            nap.found = Nap::FEW - 1;
+            let d = nap.next();
+            assert!(d >= last && d <= Nap::MAX);
+            last = d;
+        }
+        assert_eq!(last, Nap::MAX);
+        // A wake in the band between FEW and MANY keeps the length.
+        nap.found = Nap::FEW;
+        assert_eq!(nap.next(), Nap::MAX);
+        // Wakes that find a crowd halve it, to zero below FIRST: the
+        // drainer then blocks on the next reply instead of sleeping.
+        let mut steps = 0;
+        loop {
+            nap.found = Nap::MANY + 1;
+            let d = nap.next();
+            steps += 1;
+            if d == Duration::ZERO {
+                break;
+            }
+            assert!(d >= Nap::FIRST);
+            assert!(steps < 10, "the nap never reached zero");
+        }
+        // And from zero, a wake that finds little starts it again.
+        nap.found = 0;
+        assert_eq!(nap.next(), Nap::FIRST);
     }
 
     fn ports() -> PortIndex {

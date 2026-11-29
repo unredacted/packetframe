@@ -34,6 +34,7 @@
 //! readback verification, and a rejection unwinds it to whatever is
 //! genuinely still in VPP.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -1282,13 +1283,27 @@ impl RouteLedger {
     /// `keep_via` says that version is still what forwards, unknown
     /// otherwise.
     fn set_slot(&mut self, key: PrefixKey, st: RouteState, via: Option<PathSetId>, keep_via: bool) {
-        let prior_via = self.state.get(&key).map_or(UNKNOWN_PATHS, |s| s.via);
-        let via = match via {
+        // One descent of a table-sized map, not a lookup and an insert:
+        // a fresh load sets every route's slot twice.
+        let pick = |prior: PathSetId| match via {
             Some(v) => v,
-            None if keep_via => prior_via,
+            None if keep_via => prior,
             None => UNKNOWN_PATHS,
         };
-        if let Some(old) = self.state.insert(key, Slot { state: st, via }) {
+        let (old, via) = match self.state.entry(key) {
+            Entry::Occupied(mut e) => {
+                let old = *e.get();
+                let via = pick(old.via);
+                e.insert(Slot { state: st, via });
+                (Some(old), via)
+            }
+            Entry::Vacant(e) => {
+                let via = pick(UNKNOWN_PATHS);
+                e.insert(Slot { state: st, via });
+                (None, via)
+            }
+        };
+        if let Some(old) = old {
             Self::tally(&mut self.counts, &mut self.v6, &key, old.state, false);
             self.via_ref(&key, old.via, false);
         }

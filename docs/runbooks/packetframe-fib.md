@@ -1584,6 +1584,32 @@ source's load is the route source's problem, and the `route-ledger` and
    window was the whole seed: 73 s under load on the reference
    deployment (2026-11-12). The order is taken at read, so a record any
    version wrote seeds this way, and the record's format is unchanged.
+
+   **Batched writes.** Each 2,048-route chunk's FIB entries go to the
+   kernel in one `BPF_MAP_UPDATE_BATCH` per family instead of one
+   syscall per route. The kernel applies a batch in order and stops at
+   the first entry it refuses, which is then written alone for its own
+   outcome, so a failed write fails exactly the route it failed before,
+   and announcements to the second tier keep seed order. Measured on a
+   cn9670 gateway with nothing else running, 1.37M routes (1.1M IPv4,
+   270k IPv6): 13.7 s one write a route, 10.6 s batched; the kernel's
+   LPM insert itself is about 2.2 µs a route, and the rest is the
+   programmer's own bookkeeping (about 5.5 µs a route), the ledger's
+   decode (0.5 s) and the second tier's copy. A start into full traffic
+   takes several times as long, because the seed shares its cores with
+   the kernel path's softirq: 62.6 s on the reference deployment
+   (2026-11-28), almost all of it waiting for a CPU. A kernel without
+   batched LPM updates refuses the first batch, logs `the kernel
+   refuses batched FIB writes` at info, and the seed writes one entry a
+   syscall from there on.
+
+   **When it starts.** After the last port is attached. `attach-settle-time`
+   holds an attach only where §11.8's hazard is: the second and later
+   ports of one bridge, each until the settle time has passed since the
+   bridge's previous one, and any attach after one that disturbed its
+   link (a native attach, or a move in the link's `carrier_changes`).
+   A gateway whose ports are outside any bridge attaches them all within
+   a second; each extra port of a shared bridge adds one settle.
 4. **Lets the live session reconcile it.** A re-advertisement of an
    identical route marks it seen and changes nothing else: no FIB
    write, no destination-cache flush, no route delta to VPP. A route
@@ -1879,7 +1905,8 @@ sudo packetframe detach --all --config /etc/packetframe/packetframe.conf
 # 3. Start the new daemon.
 sudo systemctl start packetframe
 
-# 4. Wait ~2-3 minutes for attach-settle-time × 6 interfaces.
+# 4. Wait for the attaches: attach-settle-time once per extra port of a
+#    shared bridge, nothing for ports outside one.
 # 5. Verify route-source session up:
 #      birdc show protocols packetframe   # or `bmp1`, depending on feed
 #      ss -Htnp state established "( sport = :1179 )"   # or 6543 for BMP
