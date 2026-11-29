@@ -4,13 +4,15 @@ Documentation=https://github.com/unredacted/packetframe
 After=network-online.target
 Wants=network-online.target
 
-# Give up rather than crash-loop. bpffs pins survive SIGTERM by design
-# (SPEC.md §8.5) and fast-path refuses to start over existing pins
-# ("run `packetframe detach --all` before restarting"), so ANY non-clean
-# exit after a successful attach makes every subsequent start fail the
-# same way. Without a cap that is an infinite loop with the dataplane
-# still forwarding on a frozen FIB — the 2026-07-31/08-01 production
-# incident, automated.
+# Give up rather than crash-loop. bpffs pins survive any exit by design
+# (SPEC.md §8.5). A start clears the pins of a daemon that is gone, as
+# `packetframe detach --keep-vpp` would, and attaches afresh, so a crash
+# or `kill -9` comes back on the next restart. A start that cannot clear
+# them (a daemon still running, a VPP this config cannot adopt) fails
+# with the reason, every time, and a daemon that crashes after each
+# start tears down and reattaches each time. Without a cap either is an
+# infinite loop with the dataplane forwarding on a frozen FIB — the
+# 2026-07-31/08-01 production incident, automated.
 #
 # systemd's defaults (5 starts per 10s) cannot fire here: RestartSec=5
 # means at most ~2 starts land in a 10s window, so the counter resets
@@ -18,8 +20,9 @@ Wants=network-online.target
 # anything. 3 starts per 5 minutes gives up ~15s into a hard loop while
 # still auto-recovering a box that trips once every few hours.
 #
-# Recovery from the resulting `failed` state is the documented teardown:
-# `systemctl stop packetframe && packetframe detach --all`, then
+# Recovery from the resulting `failed` state is the documented teardown
+# once the cause is fixed: `systemctl stop packetframe && packetframe
+# detach --all`, then
 # `systemctl reset-failed packetframe && systemctl start packetframe`.
 StartLimitIntervalSec=300
 StartLimitBurst=3
