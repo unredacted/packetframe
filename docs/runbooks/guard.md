@@ -159,8 +159,11 @@ possible outcome.) Monitor mode never produces it.
   vanished"**: the device was deleted; qdisc-lifetime filters die with
   their device, nothing is leaked. Restart after the interface is
   back.
-- **Startup refuses with "existing pins"**: prior invocation's state;
-  run the standard recovery (below). Pins are never adopted in place.
+- **Startup refuses with "existing pins"**: prior invocation's state
+  that the start could not clear itself (a start clears a gone
+  daemon's pins as `detach --keep-vpp` would, and names the reason
+  when it cannot); run the standard recovery (below). Pins are never
+  adopted in place.
 
 ## Recovery / teardown
 

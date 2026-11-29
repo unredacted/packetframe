@@ -223,6 +223,12 @@ fn run_with(config: Config, config_path: &Path) -> Result<(), RunError> {
         }
     }
 
+    // Pins a gone daemon left behind are cleared as `detach --keep-vpp`
+    // would, after the breaker check above (a trip stays sticky) and
+    // before the trial attach below, which would meet the old programs.
+    #[cfg(all(target_os = "linux", feature = "fast-path"))]
+    clear_pins_of_a_gone_daemon(&config, config_path).map_err(RunError::Startup)?;
+
     // Feasibility gate: refuse to attach if any required capability is
     // missing. The per-interface trial-attach probe (§2.3) runs here
     // too, if a specific iface can't receive an XDP program at all,
@@ -259,6 +265,53 @@ fn run_with(config: Config, config_path: &Path) -> Result<(), RunError> {
             "fast-path module is Linux-only; this build cannot run the data plane".into(),
         ))
     }
+}
+
+/// Clear the pins a daemon that is gone left behind, as `packetframe
+/// detach --keep-vpp` would, so the start that follows attaches afresh
+/// and adopts the running VPP.
+///
+/// Pins survive any exit by design (SPEC.md §8.5): XDP keeps forwarding
+/// on them, and VPP keeps forwarding too. Every start used to refuse
+/// them and name the teardown to run by hand, so a daemon killed with
+/// `kill -9`, or one that crashed, never came back: systemd's three
+/// restarts each met the same pins, and nothing supervised the
+/// dataplane until someone ran `detach`. That teardown is what an
+/// operator would do every time, and it runs here only when the
+/// operator's own checks would let it: no daemon is running (positive
+/// evidence of absence, the same test `detach` applies), no breaker
+/// trip flag (checked before this), and a VPP on record that the next
+/// start can adopt under this config (`--keep-vpp`'s preflight). Any of
+/// those failing refuses the start as before, with the reason.
+///
+/// A crash loop stays bounded by the unit's start limit; each round
+/// costs the fast path the same brief detach a restart does.
+#[cfg(all(target_os = "linux", feature = "fast-path"))]
+fn clear_pins_of_a_gone_daemon(config: &Config, config_path: &Path) -> Result<(), String> {
+    let bpffs_root = &config.global.bpffs_root;
+    let fast_path = packetframe_fast_path::pin::has_existing_pins(bpffs_root);
+    #[cfg(feature = "guard")]
+    let guard = packetframe_guard::pin::has_existing_pins(bpffs_root);
+    #[cfg(not(feature = "guard"))]
+    let guard = false;
+    if !fast_path && !guard {
+        return Ok(());
+    }
+    tracing::warn!(
+        fast_path,
+        guard,
+        bpffs_root = %bpffs_root.display(),
+        "pins from a prior invocation are still in place; clearing them as \
+         `packetframe detach --keep-vpp` would, then attaching afresh"
+    );
+    detach_as(Some(config_path), false, true, false, DetachCaller::Start).map_err(|e| {
+        format!(
+            "pins from a prior invocation are still under {} and clearing them as \
+             `packetframe detach --keep-vpp` would was refused or failed: {e}. Run \
+             `packetframe detach --all` (or `--keep-vpp`) by hand before starting",
+            bpffs_root.display()
+        )
+    })
 }
 
 /// Whether a route feed is needed, and whether the config can support one.
@@ -2260,6 +2313,125 @@ pub fn detach(
     keep_vpp: bool,
     drop_ledger: bool,
 ) -> Result<(), String> {
+    let result = detach_as(config, all, keep_vpp, drop_ledger, DetachCaller::Operator);
+    events::shutdown();
+    result
+}
+
+/// Who asked for a detach, as the `detach` event's `trigger` records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetachCaller {
+    /// `packetframe detach`.
+    Operator,
+    /// A starting daemon clearing the pins of one that is gone (a crash,
+    /// `kill -9`, or a stop with no detach after it), as
+    /// `detach --keep-vpp` would — see `clear_pins_of_a_gone_daemon`.
+    Start,
+}
+
+impl DetachCaller {
+    fn label(self) -> &'static str {
+        match self {
+            DetachCaller::Operator => "operator",
+            DetachCaller::Start => "start",
+        }
+    }
+}
+
+/// Whether `presence` lets a detach unlink pins: only positive evidence
+/// that no daemon is running does, because unlinking pins under a live
+/// daemon leaves its programs attached through its open FDs while
+/// reporting success.
+///
+/// One exception, for a starting daemon only: a record naming
+/// `self_pid` is the gone daemon's pid handed to its replacement, which
+/// has written no record of its own yet. Nothing else holds that pid.
+fn detach_allowed(
+    presence: crate::daemon_presence::DaemonPresence,
+    caller: DetachCaller,
+    self_pid: i32,
+) -> Result<(), String> {
+    use crate::daemon_presence::DaemonPresence;
+    match presence {
+        DaemonPresence::Gone { .. } => Ok(()),
+        DaemonPresence::Running { pid } if caller == DetachCaller::Start && pid == self_pid => {
+            Ok(())
+        }
+        DaemonPresence::Running { pid } => Err(format!(
+            "a `packetframe run` daemon is still running (pid {pid}); \
+             stop it first (e.g. `kill {pid}`) before detaching. \
+             Detach unlinks bpffs pins, but the kernel-side bpf_link \
+             holds refs through the daemon's open FDs, both have to \
+             be released for the iface to actually detach."
+        )),
+        DaemonPresence::Unknown { why } => Err(format!(
+            "cannot confirm no `packetframe run` daemon is running ({why}); refusing to \
+             detach. Unlinking pins under a live daemon leaves the program attached \
+             through its open FDs while reporting success. Stop the daemon, or remove \
+             a stale pid file if you have established there is none."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod detach_allowed_tests {
+    use super::{detach_allowed, DetachCaller};
+    use crate::daemon_presence::DaemonPresence;
+
+    fn running(pid: i32) -> DaemonPresence {
+        DaemonPresence::Running { pid }
+    }
+
+    #[test]
+    fn a_gone_daemon_lets_either_caller_detach() {
+        for caller in [DetachCaller::Operator, DetachCaller::Start] {
+            let gone = DaemonPresence::Gone {
+                why: "no such process".into(),
+            };
+            assert!(detach_allowed(gone, caller, 100).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_running_daemon_refuses_either_caller() {
+        for caller in [DetachCaller::Operator, DetachCaller::Start] {
+            let e = detach_allowed(running(42), caller, 100).unwrap_err();
+            assert!(e.contains("pid 42"), "{e}");
+        }
+    }
+
+    #[test]
+    fn unknown_refuses_either_caller() {
+        for caller in [DetachCaller::Operator, DetachCaller::Start] {
+            let unknown = DaemonPresence::Unknown {
+                why: "unreadable".into(),
+            };
+            assert!(detach_allowed(unknown, caller, 100).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_start_may_pass_a_record_naming_itself() {
+        assert!(detach_allowed(running(100), DetachCaller::Start, 100).is_ok());
+        assert!(detach_allowed(running(100), DetachCaller::Operator, 100).is_err());
+    }
+
+    #[test]
+    fn the_event_names_who_asked() {
+        assert_eq!(DetachCaller::Operator.label(), "operator");
+        assert_eq!(DetachCaller::Start.label(), "start");
+    }
+}
+
+/// `detach` without closing the event log at the end, which a daemon
+/// calling it at start still needs.
+fn detach_as(
+    config: Option<&Path>,
+    all: bool,
+    keep_vpp: bool,
+    drop_ledger: bool,
+    caller: DetachCaller,
+) -> Result<(), String> {
     // Refuse to detach while a `packetframe run` daemon is live. The
     // daemon holds PinnedLink FDs in-process; unlinking the bpffs pin
     // paths alone doesn't drop the kernel-side bpf_link refcount, so
@@ -2338,26 +2510,7 @@ pub fn detach(
     let presence = crate::daemon_presence::DaemonPresence::Gone {
         why: "no /proc on this platform; nothing could be attached".into(),
     };
-    match presence {
-        crate::daemon_presence::DaemonPresence::Gone { .. } => {}
-        crate::daemon_presence::DaemonPresence::Running { pid } => {
-            return Err(format!(
-                "a `packetframe run` daemon is still running (pid {pid}); \
-                 stop it first (e.g. `kill {pid}`) before detaching. \
-                 Detach unlinks bpffs pins, but the kernel-side bpf_link \
-                 holds refs through the daemon's open FDs, both have to \
-                 be released for the iface to actually detach."
-            ));
-        }
-        crate::daemon_presence::DaemonPresence::Unknown { why } => {
-            return Err(format!(
-                "cannot confirm no `packetframe run` daemon is running ({why}); refusing to \
-                 detach. Unlinking pins under a live daemon leaves the program attached \
-                 through its open FDs while reporting success. Stop the daemon, or remove \
-                 a stale pid file if you have established there is none."
-            ));
-        }
-    }
+    detach_allowed(presence, caller, std::process::id() as i32)?;
 
     // Where this detach looks, and why: every record it acts on (VPP's
     // state file, the pin registry, the route ledger) is found there.
@@ -2587,8 +2740,8 @@ pub fn detach(
         .field("keep_vpp", keep_vpp)
         .field("vpp", vpp_disposition)
         .field("route_ledger", route_ledger)
+        .field("trigger", caller.label())
         .emit();
-    events::shutdown();
     result
 }
 

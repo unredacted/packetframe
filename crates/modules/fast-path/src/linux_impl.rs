@@ -967,9 +967,11 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
 
     // Refuse startup when pins from a prior invocation survive.
     // SPEC.md §8.5 "exit without detach" leaves pins in bpffs after
-    // SIGTERM; they are not adopted, so the operator must run
-    // `packetframe detach --all` first. Full adoption (zero-disruption
-    // restart) is deferred.
+    // SIGTERM; they are not adopted. `packetframe run` clears a gone
+    // daemon's pins before any module loads (as `detach --keep-vpp`
+    // would), so reaching this means that teardown left some behind or
+    // the module is loaded some other way. Full adoption
+    // (zero-disruption restart) is deferred.
     if pin::has_existing_pins(ctx.bpffs_root) {
         return Err(ModuleError::other(
             MODULE_NAME,

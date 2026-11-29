@@ -2150,23 +2150,28 @@ Reload + restart the units after dropping these files:
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl restart bird
-# If packetframe was already running attached, a plain restart will
-# crash-loop on its own surviving pins (pins are never adopted in place):
-sudo systemctl stop packetframe && sudo packetframe detach --all && sudo systemctl start packetframe
+# If packetframe was already running attached, the start clears its
+# predecessor's pins as `detach --keep-vpp` would; doing it by hand
+# shows the detach output:
+sudo systemctl stop packetframe && sudo packetframe detach --keep-vpp && sudo systemctl start packetframe
 ```
 
 ### Recovering from `failed` after the start limit trips
 
 The unit caps restarts at 3 per 5 minutes (`StartLimitBurst` /
-`StartLimitIntervalSec`). That cap exists because a non-clean exit
-*after* a successful attach leaves the bpffs pins behind, and every
-subsequent start then refuses them — without the cap that is an
+`StartLimitIntervalSec`). Any exit leaves the bpffs pins behind, and
+a start clears a gone daemon's pins itself, as `detach --keep-vpp`
+would (the `detach` event with `trigger: start`), so a crash or a
+`kill -9` comes back on systemd's next restart. The cap is for the
+starts that cannot: a start refused every time (the pins could not be
+cleared, a VPP this config cannot adopt, a circuit-breaker trip flag),
+or a daemon that crashes after each attach. Without it either is an
 infinite loop with the dataplane still forwarding on a frozen FIB.
 
-So `Active: failed (Result: start-limit-hit)` is the guard working, and
-the surviving pins are the thing to clear. Restarting harder will not
-do it: until the limit is reset systemd will not even try, and once it
-does the start fails on the same pins.
+So `Active: failed (Result: start-limit-hit)` is the guard working.
+The journal and `packetframe events --module daemon` name what each
+start refused or where it died; fix that first. Restarting harder will
+not do it: until the limit is reset systemd will not even try.
 
 ```sh
 sudo systemctl stop packetframe &&
