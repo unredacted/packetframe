@@ -1152,9 +1152,10 @@ struct FreshHold {
     /// ([`crate::fence`]), for the release event's `sender_core` and
     /// `sender_moved_ms`.
     sender_moved: Option<(u16, std::time::Instant)>,
-    /// The authority has been asked for a check in the current idle
-    /// stretch ([`FRESH_ASK_FLOOR`]).
-    asked_in_stretch: bool,
+    /// The route source's change sequence when the authority was last
+    /// asked for a check ([`FRESH_ASK_FLOOR`]): a mirror that has not
+    /// changed since gives a second check nothing new to say.
+    asked_at_seq: Option<u64>,
     /// When it was last asked, and how many times, for the release
     /// event's `authority_asked`.
     last_ask: Option<std::time::Instant>,
@@ -1164,31 +1165,34 @@ struct FreshHold {
 /// The least time between two checks a fresh hold asks the completeness
 /// authority for ([`packetframe_common::fib::TableCompleteness::request_check`]).
 ///
-/// The hold asks once per idle stretch: when VPP holds everything the
-/// mirror does and the source has nothing queued, the authority's next
-/// word is the only thing left to wait for, and at its interval (30 s to
-/// 5 minutes) that word can arrive long after the table did. Once per
-/// stretch, because a stretch with nothing new in it gives a second check
-/// nothing new to say; never more often than this, because a check is not
-/// free (FRR's count walks its whole table) and a source trickling routes
-/// slower than VPP takes them makes a stretch every few hundred
-/// milliseconds.
+/// The hold asks when VPP holds everything the mirror does and the source
+/// has nothing queued: the authority's next word is then the only thing
+/// left to wait for, and at its interval (30 s to 5 minutes) that word can
+/// arrive long after the table did. Once per state of the mirror (its
+/// change sequence), because a mirror with nothing new in it gives a
+/// second check nothing new to say, and a feed trickling routes no faster
+/// than VPP takes them leaves every pass idle, so "a new idle stretch"
+/// would never come round again for its last routes (review finding,
+/// PR #438). Never more often than this, because a check is not free
+/// (FRR's count walks its whole table) and such a feed changes the mirror
+/// on every pass.
 const FRESH_ASK_FLOOR: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether a fresh hold asks the authority for a check now: the pass is
-/// one of an idle stretch (VPP holds the mirror, the source has nothing
-/// queued), the hold is not released by it, this stretch has not asked
-/// yet, and the last ask is at least [`FRESH_ASK_FLOOR`] old.
+/// Whether a fresh hold asks the authority for a check now: VPP holds the
+/// mirror and the source has nothing queued (`waiting`), the hold is not
+/// released by this pass, the mirror has changed since the last ask
+/// (`changed`: its change sequence moved, or there was none), and the
+/// last ask is at least [`FRESH_ASK_FLOOR`] old.
 fn fresh_hold_asks(
     waiting: bool,
     released: bool,
-    asked_in_stretch: bool,
+    changed: bool,
     last_ask: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
     waiting
         && !released
-        && !asked_in_stretch
+        && changed
         && last_ask.is_none_or(|t| now.saturating_duration_since(t) >= FRESH_ASK_FLOOR)
 }
 
@@ -5703,9 +5707,6 @@ impl ObserveView {
                 }
                 _ => {}
             }
-            if !waiting {
-                hold.asked_in_stretch = false;
-            }
         }
         if let (Ok(crate::driver::Drain::Idle), Some(hold)) = (&r, fresh_hold.as_mut()) {
             let have = source.route_count();
@@ -5722,10 +5723,11 @@ impl ObserveView {
             // missing: ask for it now rather than at its interval
             // ([`FRESH_ASK_FLOOR`]).
             let now = std::time::Instant::now();
+            let seq = source.change_seq();
             if fresh_hold_asks(
                 source.backlog() == 0,
                 released,
-                hold.asked_in_stretch,
+                hold.asked_at_seq != Some(seq),
                 hold.last_ask,
                 now,
             ) {
@@ -5740,7 +5742,7 @@ impl ObserveView {
                         );
                     }
                 }
-                hold.asked_in_stretch = true;
+                hold.asked_at_seq = Some(seq);
                 hold.last_ask = Some(now);
             }
             if !released {
@@ -6434,7 +6436,7 @@ impl Effects for EffectsView {
                 source_wait: std::time::Duration::ZERO,
                 idle_since: None,
                 sender_moved: None,
-                asked_in_stretch: false,
+                asked_at_seq: None,
                 last_ask: None,
                 asks: 0,
             });
@@ -6690,34 +6692,35 @@ mod tests {
     /// seed, a seed past its max-age, a reconnect, no stream, and an
     /// authority whose latest reading is not "upstreams loading, nothing
     /// else" — or is too old to act on.
-    /// The fresh hold asks the authority once per idle stretch, only while
-    /// it is not released, and never within the floor of the last ask.
+    /// The fresh hold asks the authority once per state of the mirror,
+    /// only while VPP holds it and the hold is not released, and never
+    /// within the floor of the last ask.
     #[test]
-    fn a_fresh_hold_asks_once_a_stretch_and_never_within_the_floor() {
+    fn a_fresh_hold_asks_once_a_mirror_state_and_never_within_the_floor() {
         let now = std::time::Instant::now();
         assert!(
-            fresh_hold_asks(true, false, false, None, now),
+            fresh_hold_asks(true, false, true, None, now),
             "first idle pass"
         );
         assert!(
-            !fresh_hold_asks(false, false, false, None, now),
+            !fresh_hold_asks(false, false, true, None, now),
             "VPP is still behind the mirror: nothing new to ask about"
         );
         assert!(
-            !fresh_hold_asks(true, true, false, None, now),
+            !fresh_hold_asks(true, true, true, None, now),
             "released: nothing to wait for"
         );
         assert!(
-            !fresh_hold_asks(true, false, true, None, now),
-            "this stretch already asked"
+            !fresh_hold_asks(true, false, false, None, now),
+            "the mirror has not changed since the last ask"
         );
         let recent = now - (FRESH_ASK_FLOOR - std::time::Duration::from_secs(1));
         assert!(
-            !fresh_hold_asks(true, false, false, Some(recent), now),
-            "a new stretch within the floor waits"
+            !fresh_hold_asks(true, false, true, Some(recent), now),
+            "a changed mirror within the floor waits"
         );
         let old = now - FRESH_ASK_FLOOR;
-        assert!(fresh_hold_asks(true, false, false, Some(old), now));
+        assert!(fresh_hold_asks(true, false, true, Some(old), now));
     }
 
     #[test]

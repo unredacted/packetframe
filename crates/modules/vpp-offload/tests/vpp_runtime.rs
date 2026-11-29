@@ -3727,7 +3727,7 @@ fn a_fresh_convergence_holds_verify_until_the_authority_confirms_the_table() {
     assert_eq!(
         asks.load(std::sync::atomic::Ordering::Relaxed),
         1,
-        "one ask per idle stretch, however many passes it lasts"
+        "one ask per state of the mirror, however many passes it lasts"
     );
     drop((obs, fx));
 
