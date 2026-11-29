@@ -434,6 +434,12 @@ impl RouteSource for RouteFeed {
         }
     }
 
+    fn route_backlog_family(&self, v6: bool, cap: u64) -> u64 {
+        let g = self.lock();
+        crate::sink::family_len_capped(&g.pending, v6, usize::try_from(cap).unwrap_or(usize::MAX))
+            as u64
+    }
+
     fn route_count(&self) -> u64 {
         // The mirror's own length — O(1), safe to poll every tick while
         // an adopted resync waits for the feed to finish loading.
@@ -539,6 +545,9 @@ impl RouteSource for std::sync::Arc<RouteFeed> {
     }
     fn backlog_split(&self) -> crate::engine::SourceBacklog {
         (**self).backlog_split()
+    }
+    fn route_backlog_family(&self, v6: bool, cap: u64) -> u64 {
+        (**self).route_backlog_family(v6, cap)
     }
     fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
         (**self).for_each_route(visit)

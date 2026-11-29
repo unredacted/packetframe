@@ -1463,3 +1463,221 @@ fn a_v6_diversion_the_gate_opens_inside_the_steer_is_judged_by_the_hold() {
         "the premise: the path turned ready inside this steer"
     );
 }
+
+/// The IPv6 table gate, end to end: a fresh VPP converges with IPv4 and
+/// verifies while IPv6 is still loading; a steer then goes in with the v6
+/// half held back ("loading"); once the IPv6 table is in and its own check
+/// passes, the gate opens, the steered state is asked for a reconcile, and
+/// the v6 half follows — with no lever move.
+#[test]
+fn a_fresh_vpp_steers_ipv4_first_and_the_v6_half_follows_its_table() {
+    use packetframe_common::config::VppSteerDirection;
+    use packetframe_vpp_offload::driver::Driver;
+    use packetframe_vpp_offload::steer::{McamBudget, RuleSet, V6Steering};
+    use packetframe_vpp_offload::supervisor::{Event as SupEvent, State};
+    use std::time::{Duration, Instant};
+
+    const NH6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1));
+    const MAC6: [u8; 6] = [0x02, 0, 0, 0, 0, 0x06];
+    const V4: u8 = 8;
+    // More than one drain batch, so IPv6 is still queued when IPv4 is in.
+    const V6: u16 = 9_000;
+
+    /// A dual-stack mirror the fresh walk reads whole.
+    struct DualStack;
+    impl RouteSource for DualStack {
+        fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
+            for i in 0..V4 {
+                visit(
+                    IpPrefix::V4 {
+                        addr: [198, 51, 100, i],
+                        prefix_len: 32,
+                    },
+                    &[NH4],
+                );
+            }
+            for i in 0..V6 {
+                let [hi, lo] = i.to_be_bytes();
+                visit(
+                    IpPrefix::V6 {
+                        addr: [0x20, 0x01, 0x0d, 0xb8, 0, 1, hi, lo, 0, 0, 0, 0, 0, 0, 0, 0],
+                        prefix_len: 64,
+                    },
+                    &[NH6],
+                );
+            }
+        }
+        fn for_each_neighbour(&self, visit: &mut dyn FnMut(IpAddr, &str, [u8; 6])) {
+            visit(NH4, "eth4", MAC);
+            visit(NH6, "eth4", MAC6);
+        }
+        fn drain_changes(&self, _max: usize) -> SourceChanges {
+            SourceChanges::default()
+        }
+        fn requeue(&self, _changes: SourceChanges) {}
+        fn route_backlog_family(&self, _v6: bool, _cap: u64) -> u64 {
+            0
+        }
+        fn route_count(&self) -> u64 {
+            u64::from(V4) + u64::from(V6)
+        }
+        fn change_seq(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Steering whose target carries the v6 diversion only while the gate
+    /// is open, as `NtupleSteering` does; records the gate at each steer.
+    struct Probe {
+        ready: bool,
+        v4: RuleSet,
+        both: RuleSet,
+        installed: Vec<(String, u32, RuleSet)>,
+        seen: Arc<Mutex<Vec<bool>>>,
+    }
+    impl packetframe_vpp_offload::runtime::Steering for Probe {
+        fn set_v6_ready(&mut self, ready: bool) {
+            self.ready = ready;
+        }
+        fn steer(&mut self) -> Result<SteerOutcome, String> {
+            self.seen.lock().unwrap().push(self.ready);
+            self.installed = self.target_plan();
+            Ok(SteerOutcome::Steered)
+        }
+        fn unsteer(&mut self) -> Result<(), String> {
+            self.installed.clear();
+            Ok(())
+        }
+        fn missing_from_nic(
+            &self,
+        ) -> Result<packetframe_vpp_offload::runtime::SteeringAudit, String> {
+            Ok(packetframe_vpp_offload::runtime::SteeringAudit::clean())
+        }
+        fn installed(&self) -> Vec<(String, u32)> {
+            self.installed
+                .iter()
+                .flat_map(|(p, _, s)| s.locations().into_iter().map(|l| (p.clone(), l)))
+                .collect()
+        }
+        fn installed_plan(&self) -> Vec<(String, u32, RuleSet)> {
+            self.installed.clone()
+        }
+        fn target_plan(&self) -> Vec<(String, u32, RuleSet)> {
+            let set = if self.ready { &self.both } else { &self.v4 };
+            vec![("eth4".into(), 0, set.clone())]
+        }
+        fn retarget(&mut self, _targets: Vec<(String, u32, RuleSet)>) {}
+        fn configured_ports(&self) -> usize {
+            1
+        }
+    }
+
+    let allow = [IpPrefix::V4 {
+        addr: [198, 51, 100, 0],
+        prefix_len: 24,
+    }];
+    let mac = [[0x02, 0, 0, 0, 0, 1]];
+    let v4 = RuleSet::plan(
+        &allow,
+        &[],
+        McamBudget::default(),
+        VppSteerDirection::Src,
+        &mac,
+    )
+    .expect("fits");
+    let both = RuleSet::plan_with_v6(
+        &allow,
+        &[],
+        McamBudget::default(),
+        VppSteerDirection::Src,
+        &mac,
+        &V6Steering {
+            vlans: vec![Some(100)],
+            keeps: vec![],
+        },
+    )
+    .expect("fits");
+    let fake = Fake::start_behaving("hb-v4-first", behaviour());
+    let host = host();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rt = Runtime::new(
+        engine(&fake, &host),
+        Box::new(DualStack),
+        Box::new(Probe {
+            ready: false,
+            v4,
+            both,
+            installed: Vec::new(),
+            seen: seen.clone(),
+        }),
+        Box::new(NullStore),
+        Box::new(NoResources),
+        "/nonexistent/vpp",
+        "/nonexistent/startup.conf",
+    );
+
+    let mut d = Driver::new();
+    let mut now = Instant::now();
+    let (mut obs, mut fx) = rt.views();
+    {
+        use packetframe_vpp_offload::driver::Observe as _;
+        assert!(obs.api_ready());
+    }
+    d.inject(now, SupEvent::Adopted { steered: false }, &mut fx);
+    macro_rules! step {
+        () => {{
+            let t = d.tick(now, &mut obs, &mut fx);
+            for e in rt.take_pending() {
+                d.inject(now, e, &mut fx);
+            }
+            let _ = fake.drain_events();
+            // As the service loop does after every pass.
+            rt.set_steered(d.supervisor().is_steered());
+            now += t
+                .sleep
+                .unwrap_or(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
+        }};
+    }
+
+    // Converged and verified on IPv4, with IPv6 still owed.
+    for _ in 0..256 {
+        if d.state() == State::Ready {
+            break;
+        }
+        step!();
+    }
+    assert_eq!(d.state(), State::Ready, "IPv4 converges and verifies");
+    let st = rt.status();
+    assert_eq!(st.counts.installed, u64::from(V4), "all of IPv4");
+    let v6_installed = st.counts.v6.expect("v6 carried").installed;
+    assert!(
+        v6_installed < u64::from(V6),
+        "the premise: verify came before IPv6 was in ({v6_installed} of {V6})"
+    );
+    assert_eq!(st.v6_half_held.as_deref(), Some("loading"), "{st:?}");
+
+    // The steer: IPv4 only.
+    d.inject(now, SupEvent::SteerRequested, &mut fx);
+    assert_eq!(d.state(), State::Steered);
+    rt.set_steered(true);
+    assert_eq!(*seen.lock().unwrap(), vec![false], "the v6 half held back");
+
+    // IPv6 loads behind it; once its table is in and checked, the gate
+    // opens and the v6 half follows on its own.
+    for _ in 0..512 {
+        if seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        step!();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![false, true],
+        "the v6 half went in once its table was"
+    );
+    assert_eq!(d.state(), State::Steered);
+    let st = rt.status();
+    assert_eq!(st.counts.v6.expect("v6").installed, u64::from(V6));
+    assert_eq!(st.v6_half_held, None);
+}

@@ -599,7 +599,7 @@ impl VerifyOutcome {
                 None => (v6.unresolvable, v6.withheld, String::new(), String::new()),
             };
             s.push_str(&format!(
-                "; IPv6 (loaded, not steered — cannot fail the pass): {}/{} probes matched \
+                "; IPv6 (cannot fail the pass; its own check gates the IPv6 half): {}/{} probes matched \
                  against {} routes, unresolvable={unresolvable}{named}{accepted}, \
                  withheld={withheld}",
                 v6.sampled.saturating_sub(v6.mismatches.len()),
