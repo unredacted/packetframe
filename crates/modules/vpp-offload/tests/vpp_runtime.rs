@@ -8178,7 +8178,9 @@ mod seeded_at_scale {
                 a.inject(now, Event::Adopted { steered: false }, &mut fx);
             }
             let (mut obs, mut fx) = rt.views();
-            while a.state() != State::Ready {
+            // Ready comes once IPv4 is in; IPv6 keeps loading behind it
+            // (the IPv6 table gate), so wait for the drain too.
+            while a.state() != State::Ready || rt.status().pending_ops > 0 {
                 let t = a.tick(now, &mut obs, &mut fx);
                 for e in rt.take_pending() {
                     a.inject(now, e, &mut fx);

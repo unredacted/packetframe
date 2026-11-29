@@ -55,6 +55,29 @@ pub struct PrefixKey {
     len: u8,
 }
 
+impl PrefixKey {
+    /// The lowest IPv6 key: every IPv4 key orders before it, every IPv6
+    /// key at or after it.
+    pub const FIRST_V6: PrefixKey = PrefixKey {
+        family: 6,
+        addr: [0; 16],
+        len: 0,
+    };
+}
+
+/// How many of `map`'s keys are of one family, counting no further than
+/// `cap`: a range over the ordered keys, so the cost is the answer (at
+/// most `cap` + 1), never the map. For a caller that asks "none?" or
+/// "within an allowance?" every tick of a million-route load.
+pub fn family_len_capped<V>(map: &BTreeMap<PrefixKey, V>, v6: bool, cap: usize) -> usize {
+    let take = cap.saturating_add(1);
+    if v6 {
+        map.range(PrefixKey::FIRST_V6..).take(take).count()
+    } else {
+        map.range(..PrefixKey::FIRST_V6).take(take).count()
+    }
+}
+
 impl From<IpPrefix> for PrefixKey {
     fn from(p: IpPrefix) -> Self {
         match p {
@@ -909,6 +932,12 @@ impl PendingMap {
         self.ops.is_empty()
     }
 
+    /// Active ops of one family, counted no further than `cap`
+    /// ([`family_len_capped`]).
+    pub fn family_len_capped(&self, v6: bool, cap: usize) -> usize {
+        family_len_capped(&self.ops, v6, cap)
+    }
+
     pub fn withheld_len(&self) -> usize {
         self.withheld.len()
     }
@@ -945,12 +974,7 @@ impl PendingMap {
     /// at its mark costs nothing per drain however much of it is parked
     /// ([`PrefixKey`] orders every v4 key before every v6 one).
     pub fn release_withheld_family(&mut self, v6: bool) -> usize {
-        let first_v6 = PrefixKey {
-            family: 6,
-            addr: [0; 16],
-            len: 0,
-        };
-        let v6_part = self.withheld.split_off(&first_v6);
+        let v6_part = self.withheld.split_off(&PrefixKey::FIRST_V6);
         let released = if v6 {
             v6_part
         } else {
@@ -2746,5 +2770,53 @@ mod tests {
             m.why_unresolved(&member).starts_with("reachable now"),
             "a reason that no longer holds is not reported as one"
         );
+    }
+
+    /// A family count is a range over the ordered keys, capped: IPv4 and
+    /// IPv6 apart, and never past the cap however many there are.
+    #[test]
+    fn family_counts_split_at_the_first_v6_key_and_stop_at_the_cap() {
+        let mut m = PendingMap::new();
+        for i in 0..5u8 {
+            m.upsert(
+                IpPrefix::V4 {
+                    addr: [198, 51, 100, i],
+                    prefix_len: 32,
+                },
+                vec![],
+            );
+        }
+        for i in 0..3u8 {
+            m.upsert(
+                IpPrefix::V6 {
+                    addr: [0x20, 0x01, 0x0d, 0xb8, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    prefix_len: 48,
+                },
+                vec![],
+            );
+        }
+        // A v4 default route and a v6 one: the edges of each range.
+        m.upsert(
+            IpPrefix::V4 {
+                addr: [0; 4],
+                prefix_len: 0,
+            },
+            vec![],
+        );
+        m.upsert(
+            IpPrefix::V6 {
+                addr: [0; 16],
+                prefix_len: 0,
+            },
+            vec![],
+        );
+        assert_eq!(m.family_len_capped(false, usize::MAX), 6);
+        assert_eq!(m.family_len_capped(true, usize::MAX), 4);
+        assert_eq!(
+            m.family_len_capped(false, 2),
+            3,
+            "cap + 1: enough to say 'over'"
+        );
+        assert_eq!(m.family_len_capped(true, 0), 1, "'none?' costs one key");
     }
 }

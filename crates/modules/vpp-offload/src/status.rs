@@ -373,6 +373,12 @@ pub struct StatusSnapshot {
     /// The installed rules divert IPv6 and no IPv4. See
     /// [`crate::runtime::RuntimeStatus::steer_v6_only`].
     pub steer_v6_only: bool,
+    /// [`crate::runtime::RuntimeStatus::v6_half_held`].
+    pub v6_half_held: Option<String>,
+    /// [`crate::runtime::RuntimeStatus::v6_half_fault`].
+    pub v6_half_fault: bool,
+    /// [`crate::runtime::RuntimeStatus::v4_only_steered_secs`].
+    pub v4_only_steered_secs: Option<u64>,
     /// The IPv6 hand-back path, while it is wanted or built. See
     /// [`crate::runtime::RuntimeStatus::handback`].
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -609,6 +615,13 @@ pub struct SteerAudit {
     pub v6_divert: Vec<String>,
     /// See [`crate::runtime::RuntimeStatus::steer_v6_only`].
     pub v6_only: bool,
+    /// See [`crate::runtime::RuntimeStatus::v6_half_held`]. Carried here
+    /// because it is the v6 half of the same installed set, held back.
+    pub v6_half_held: Option<String>,
+    /// See [`crate::runtime::RuntimeStatus::v6_half_fault`].
+    pub v6_half_fault: bool,
+    /// See [`crate::runtime::RuntimeStatus::v4_only_steered_secs`].
+    pub v4_only_steered_secs: Option<u64>,
     /// See [`crate::runtime::RuntimeStatus::handback`]. Carried here
     /// because it gates the v6 half of the same installed set.
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -725,6 +738,9 @@ impl StatusSnapshot {
             steer_audit_unreadable: audit.unreadable,
             steer_v6_divert: audit.v6_divert,
             steer_v6_only: audit.v6_only,
+            v6_half_held: audit.v6_half_held,
+            v6_half_fault: audit.v6_half_fault,
+            v4_only_steered_secs: audit.v4_only_steered_secs,
             handback: audit.handback,
             icmp6_source: audit.icmp6_source,
             mss_clamp: audit.mss_clamp,
@@ -808,6 +824,9 @@ impl StatusSnapshot {
                 unreadable: rs.steer_audit_error,
                 v6_divert: rs.steer_v6_divert,
                 v6_only: rs.steer_v6_only,
+                v6_half_held: rs.v6_half_held,
+                v6_half_fault: rs.v6_half_fault,
+                v4_only_steered_secs: rs.v4_only_steered_secs,
                 handback: rs.handback,
                 icmp6_source: rs.icmp6_source,
                 mss_clamp: rs.mss_clamp,
@@ -2430,6 +2449,35 @@ impl StatusSnapshot {
                     )),
                 )
             }
+            // The IPv6 table failed its check, yet v6 rules are still in
+            // the NIC: their removal did not complete, and they divert into
+            // the table the gate rejected (review finding, PR #443).
+            (true, _) if self.v6_half_fault && !self.steer_v6_divert.is_empty() => (
+                HealthState::Degraded,
+                Some(format!(
+                    "IPv6 half held: {}; its rules could not all be removed and still divert \
+                     on {}",
+                    self.v6_half_held.as_deref().unwrap_or_default(),
+                    self.steer_v6_divert.join(", ")
+                )),
+            ),
+            // The v6 half held back by the IPv6 table while a fresh VPP
+            // loads it: the designed path, not a fault, unless its check
+            // found mismatches.
+            (true, _) if self.steer_v6_divert.is_empty() && self.v6_half_held.is_some() => (
+                if self.v6_half_fault {
+                    HealthState::Degraded
+                } else {
+                    HealthState::Healthy
+                },
+                Some(format!(
+                    "IPv4 steered; IPv6 half held{}: {}",
+                    self.v4_only_steered_secs
+                        .map(|s| format!(" for {s}s"))
+                        .unwrap_or_default(),
+                    self.v6_half_held.as_deref().unwrap_or_default()
+                )),
+            ),
             (true, _) => (
                 HealthState::Healthy,
                 Some(if self.steer_v6_divert.is_empty() {
@@ -6383,6 +6431,42 @@ mod tests {
         assert_eq!(r.overall, HealthState::Healthy);
         let line = steering_line(&s);
         assert_eq!(line, "IPv4 steered; IPv6 not steered");
+
+        // A config that diverts IPv6, with the v6 half held back while the
+        // IPv6 table loads: the designed path, said as such, not a fault.
+        let mut held = steered(on);
+        held.v6_half_held = Some("loading".into());
+        assert_eq!(
+            steering_line(&held),
+            "IPv4 steered; IPv6 half held: loading"
+        );
+        let row_state = |s: &StatusSnapshot| {
+            s.report()
+                .subsystems
+                .iter()
+                .find(|x| x.name == SUBSYS_STEERING)
+                .map(|x| x.state)
+        };
+        assert_eq!(row_state(&held), Some(HealthState::Healthy));
+        held.v4_only_steered_secs = Some(42);
+        assert_eq!(
+            steering_line(&held),
+            "IPv4 steered; IPv6 half held for 42s: loading"
+        );
+        held.v6_half_fault = true;
+        assert_eq!(
+            row_state(&held),
+            Some(HealthState::Degraded),
+            "a failed IPv6 table check is a fault"
+        );
+        // ... and still one when its v6 rules would not all come out.
+        held.steer_v6_divert = vec!["eth4 vlan 100".into()];
+        assert_eq!(row_state(&held), Some(HealthState::Degraded));
+        let line = steering_line(&held);
+        assert!(
+            line.contains("could not all be removed") && line.contains("eth4 vlan 100"),
+            "{line}"
+        );
         let m = render_metrics(&s, "vpp-offload");
         for want in [
             "packetframe_vpp_routes{module=\"vpp-offload\",state=\"installed\"} 5",

@@ -417,6 +417,23 @@ pub trait RouteSource {
         }
     }
 
+    /// Of the ROUTE changes the source holds, how many are of one family,
+    /// counted no further than `cap`.
+    ///
+    /// What lets a fresh load finish with IPv4 while IPv6 still loads, and
+    /// the IPv6 half of steering wait for its own table (`runtime`'s
+    /// `V6TableGate`).
+    ///
+    /// Default: every route change counts for EITHER family, which can
+    /// only over-count — IPv4 then never looks finished before the whole
+    /// backlog is, and IPv6 waits for the same, today's behaviour. The
+    /// live feed answers from its ordered map, and the delegating
+    /// `Arc<RouteFeed>` forwards it explicitly, as it must every
+    /// defaulted method.
+    fn route_backlog_family(&self, _v6: bool, _cap: u64) -> u64 {
+        self.backlog_split().routes
+    }
+
     /// How many routes the source currently holds.
     ///
     /// Read every tick by two consumers: the adopted-resync deferral,
