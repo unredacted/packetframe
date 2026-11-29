@@ -561,9 +561,12 @@ mod linux {
         }
         // SAFETY: `raw` is a fresh descriptor nobody else owns.
         let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+        // `as _`, not the field types by name: musl's libc deprecates the
+        // `time_t`/`suseconds_t` aliases (they widen in musl 1.2), and
+        // the musl cross-builds deny warnings.
         let tv = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+            tv_sec: timeout.as_secs() as _,
+            tv_usec: timeout.subsec_micros() as _,
         };
         for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
             // SAFETY: `tv` outlives the call; the size is its own.

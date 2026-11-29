@@ -309,20 +309,25 @@ fn check_interface(show_pg: &str, show_local0: &str, min_tx: u64) -> Result<(), 
 }
 
 /// The generator's streams run on the one worker, so its `pg-input` took
-/// every packet sent; the main thread is thread 0.
+/// every packet sent; the main thread is thread 0. `show runtime` leaves
+/// out a node that has never run, so before the first stream the worker
+/// has no `pg-input` row: absent there reads as zero, but the worker
+/// itself must be there.
 fn check_runtime(before: &str, after: &str) -> Result<(), String> {
     let (a, b) = (show_runtime::parse(before), show_runtime::parse(after));
-    match b.first() {
-        Some(t) if t.index == 0 && t.name == "vpp_main" => {}
-        other => return Err(format!("show runtime: thread 0 read as {other:?}")),
+    for (when, threads) in [("before", &a), ("after", &b)] {
+        match threads.first() {
+            Some(t) if t.index == 0 && t.name == "vpp_main" => {}
+            other => return Err(format!("show runtime ({when}): thread 0 read as {other:?}")),
+        }
     }
     let pg = |threads: &[show_runtime::Thread]| {
-        threads
-            .iter()
-            .filter(|t| t.index == 1)
-            .flat_map(|t| t.nodes.iter())
-            .find(|n| n.name == "pg-input")
-            .map(|n| n.vectors)
+        threads.iter().find(|t| t.index == 1).map(|t| {
+            t.nodes
+                .iter()
+                .find(|n| n.name == "pg-input")
+                .map_or(0, |n| n.vectors)
+        })
     };
     let sent = GLEAN4_PKTS + GLEAN6_PKTS + NULL_PKTS;
     match (pg(&a), pg(&b)) {
