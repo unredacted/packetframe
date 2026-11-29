@@ -2264,8 +2264,8 @@ module vpp-offload
   port eth4 cores 1 steer on direction both
 ```
 
-What happens on a fresh load (a VPP swap, a crash, the start after a
-firmware upgrade):
+What happens on a fresh load (a VPP swap, `packetframe vpp restart`, a
+crash, the start after a firmware upgrade):
 1. The routes overlapping a `direction dst` port's allowlist go to VPP
    first.
 2. Once none of them is still to send, in flight, unresolvable or

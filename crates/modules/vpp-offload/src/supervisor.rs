@@ -1748,6 +1748,26 @@ mod tests {
             "nothing to take off"
         );
 
+        // An operator restart (`packetframe vpp restart`) mid-load takes
+        // the early rules off first, keeps the want, and the replacement's
+        // fresh load is gated the same way.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        assert_eq!(s.on(Event::RestartRequested), vec![Action::Unsteer]);
+        let actions = s.on(Event::Unsteered);
+        assert!(actions.contains(&Action::Kill), "{actions:?}");
+        s.on(Event::ConvergenceStopped);
+        s.on(Event::BackoffElapsed);
+        s.on(Event::Spawned);
+        s.on(Event::ApiUp);
+        assert_eq!(s.state(), State::Syncing);
+        assert!(
+            s.inbound_steer_pending(),
+            "the replacement's load is gated too"
+        );
+        assert_eq!(s.on(Event::InboundReady), vec![Action::SteerInbound]);
+
         // Not from an adopted resync, which has its own steering story.
         let mut s = Supervisor::new();
         s.on(Event::Adopted { steered: true });
