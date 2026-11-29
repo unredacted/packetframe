@@ -356,6 +356,12 @@ mod tests {
     #[test]
     fn the_vendored_bundle_matches_itself() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("vpp-api");
+        // A check of the source tree: the hardware-test bundle runs this
+        // binary on a router, where the tree is not there.
+        if !dir.is_dir() {
+            eprintln!("skipped: no source tree at {}", dir.display());
+            return;
+        }
         let on_disk = read_api_dir(&dir).unwrap();
         match judge(&on_disk, &dir) {
             Preflight::Matches { messages, .. } => {
@@ -426,10 +432,9 @@ mod tests {
         std::fs::create_dir_all(tmp.join("share/vpp/api/core")).unwrap();
         assert!(matches!(preflight(&vpp), Preflight::Unchecked(_)));
         // A vendored file with a changed CRC, installed: refused.
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("vpp-api/ip.api.json");
-        let text = std::fs::read_to_string(src)
-            .unwrap()
-            .replace("0xb8ecfe0d", "0x0badc0de");
+        // Embedded, so the test also runs where the source tree is not
+        // (the hardware-test bundle on a router).
+        let text = include_str!("../vpp-api/ip.api.json").replace("0xb8ecfe0d", "0x0badc0de");
         std::fs::write(tmp.join("share/vpp/api/core/ip.api.json"), text).unwrap();
         assert!(matches!(preflight(&vpp), Preflight::Mismatch(_)));
         std::fs::remove_dir_all(&tmp).unwrap();
