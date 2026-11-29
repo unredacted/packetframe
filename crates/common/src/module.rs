@@ -283,6 +283,22 @@ pub trait Module: Send + Sync {
     /// `wan-egress` policy rules in place: they serve kernel forwarding,
     /// which the breaker hands traffic back to.
     fn breaker_tripping(&mut self) {}
+    /// An operator asked for this module's dataplane process to be
+    /// replaced by a fresh one while the daemon keeps running
+    /// (`packetframe vpp restart`); `request` names the request in the
+    /// event log. Returns once the old process is stopped, saying what
+    /// follows; `Err` when nothing was changed.
+    ///
+    /// Additive, with a default that refuses, like
+    /// [`Self::exit_preserving`]: only vpp-offload supervises a process
+    /// outside the kernel.
+    fn restart_dataplane(&mut self, request: &str) -> ModuleResult<String> {
+        let _ = request;
+        Err(ModuleError::other(
+            self.name(),
+            "supervises no dataplane process to restart",
+        ))
+    }
 
     fn sample_metrics(&self, out: &mut MetricsWriter<'_>) -> ModuleResult<()>;
 

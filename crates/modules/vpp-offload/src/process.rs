@@ -1006,8 +1006,7 @@ pub fn adopt_or_spawn(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Disposition {
-    /// The process is gone. VF unbind, numvfs=0, and hugepage release
-    /// are safe.
+    /// The process is gone. VF unbind and hugepage release are safe.
     SafeToRelease,
     /// The process may still be alive and DMA-capable. Resources MUST
     /// be leaked rather than released.

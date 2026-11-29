@@ -154,6 +154,15 @@ const PRESERVE_BUDGET: Duration = Duration::from_secs(5);
 /// Poll granularity while waiting for the loop to answer.
 const STEERING_POLL: Duration = Duration::from_millis(5);
 
+/// How long [`SupervisionService::request_restart`] waits for the loop to
+/// take an operator restart and stop the old VPP.
+///
+/// The tick in progress (up to a steered tick's API calls, or a resync
+/// batch), the pre-flight read of the API files, the unsteer, and the
+/// kill: 500 ms of SIGTERM grace plus a bounded SIGKILL wait. The fresh
+/// load after it is not waited on; the event log follows it.
+pub(crate) const RESTART_BUDGET: Duration = Duration::from_secs(10);
+
 /// A steering change on its way from `Module::reconfigure` to the loop.
 ///
 /// Carries the whole target rather than a delta. The loop applies it
@@ -421,6 +430,29 @@ struct Shared {
     /// and its publish — a seqlock over `latest`, read by
     /// [`SupervisionService::resend_advice`].
     pass_seq: AtomicU64,
+    /// An operator restart waiting for the loop: `(seq, request id)`.
+    /// At most one, like the steering slot.
+    restart_request: Mutex<Option<(u64, String)>>,
+    /// What the loop made of restart `seq`.
+    restart_result: Mutex<Option<(u64, Result<String, String>)>>,
+    restart_seq: AtomicU64,
+}
+
+impl Shared {
+    fn new(latest: Option<Published>, pass_seq: u64) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            preserve: AtomicBool::new(false),
+            latest: Mutex::new(latest),
+            steering_request: Mutex::new(None),
+            steering_result: Mutex::new(None),
+            steering_seq: AtomicU64::new(0),
+            pass_seq: AtomicU64::new(pass_seq),
+            restart_request: Mutex::new(None),
+            restart_result: Mutex::new(None),
+            restart_seq: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The one place a shutdown that did not complete is turned into a snapshot.
@@ -594,15 +626,7 @@ impl SupervisionService {
     /// synchronously, as the attach failure it is, rather than as a
     /// mysteriously dead thread discovered on the first health check.
     pub fn start(module: &'static str, factory: LoopFactory) -> Result<Self, String> {
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            preserve: AtomicBool::new(false),
-            latest: Mutex::new(None),
-            steering_request: Mutex::new(None),
-            steering_result: Mutex::new(None),
-            steering_seq: AtomicU64::new(0),
-            pass_seq: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::new(None, 0));
         let looped = Arc::clone(&shared);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let thread = std::thread::Builder::new()
@@ -924,6 +948,88 @@ impl SupervisionService {
         }
     }
 
+    /// Ask the loop to replace the running VPP with a fresh process
+    /// (`packetframe vpp restart`) and wait until the old one is stopped.
+    ///
+    /// `Ok` says steering is down and the old VPP gone, and what follows
+    /// (or that the loop is still inside the request: then the events say
+    /// how it ended);
+    /// the fresh load is not waited on — the event log records its
+    /// milestones under `id`. `Err` says nothing was changed (a refusal:
+    /// no VPP to replace, an installed package whose API we cannot speak,
+    /// a refused unsteer), or that the loop did not take the request in
+    /// time, in which case it was withdrawn.
+    pub fn request_restart(&self, id: &str) -> Result<String, String> {
+        if !self.is_alive() {
+            return Err("vpp-offload's supervision has ended; there is no VPP to replace".into());
+        }
+        let seq = self.shared.restart_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let displaced = self
+            .shared
+            .restart_request
+            .lock()
+            .expect("restart lock")
+            .replace((seq, id.to_string()));
+        if let Some((older, _)) = displaced {
+            *self.shared.restart_result.lock().expect("restart lock") = Some((
+                older,
+                Err("a newer restart request replaced this one before the loop saw it".into()),
+            ));
+        }
+        let deadline = Instant::now() + RESTART_BUDGET;
+        loop {
+            let answer = self
+                .shared
+                .restart_result
+                .lock()
+                .expect("restart lock")
+                .clone();
+            if let Some((answered, outcome)) = answer {
+                if answered == seq {
+                    return outcome;
+                }
+            }
+            if Instant::now() >= deadline {
+                let withdrawn = {
+                    let mut slot = self.shared.restart_request.lock().expect("restart lock");
+                    let ours = slot.as_ref().is_some_and(|(s, _)| *s == seq);
+                    if ours {
+                        *slot = None;
+                    }
+                    ours
+                };
+                if withdrawn {
+                    return Err(format!(
+                        "the supervision loop did not pick up the restart within \
+                         {RESTART_BUDGET:?}; it was withdrawn and nothing was changed. \
+                         `packetframe status` reports what the module is doing"
+                    ));
+                }
+                let answer = self
+                    .shared
+                    .restart_result
+                    .lock()
+                    .expect("restart lock")
+                    .clone();
+                if let Some((answered, outcome)) = answer {
+                    if answered == seq {
+                        return outcome;
+                    }
+                }
+                // Taken and not yet answered: the loop is inside it, and
+                // finishes it — refusals are decided before the teardown,
+                // in the same synchronous step, so all that is unknown is
+                // which. The events say.
+                return Ok(format!(
+                    "the supervision loop took the restart and had not finished stopping the \
+                     old VPP after {RESTART_BUDGET:?}; it goes ahead unless refused, and \
+                     `packetframe events` records which under request {id}"
+                ));
+            }
+            std::thread::sleep(STEERING_POLL);
+        }
+    }
+
     /// What to do with a re-send of the steering request the loop holds
     /// — the loop's own [`ResendVerdict`], read so it is trusted no
     /// further than it deserves.
@@ -993,15 +1099,7 @@ impl SupervisionService {
         mid_pass: bool,
         answer_as: Option<State>,
     ) -> (Self, TakenLog) {
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            preserve: AtomicBool::new(false),
-            latest: Mutex::new(Some(published)),
-            steering_request: Mutex::new(None),
-            steering_result: Mutex::new(None),
-            steering_seq: AtomicU64::new(0),
-            pass_seq: AtomicU64::new(u64::from(mid_pass)),
-        });
+        let shared = Arc::new(Shared::new(Some(published), u64::from(mid_pass)));
         let taken = Arc::new(Mutex::new(Vec::new()));
         let looped = Arc::clone(&shared);
         let record = Arc::clone(&taken);
@@ -1501,6 +1599,196 @@ fn apply_steering(
     Ok(())
 }
 
+/// Begin an operator restart from inside the loop: refuse it untouched,
+/// or take steering down, stop the old VPP, and return what follows with
+/// the watch that records it.
+///
+/// Refused untouched where there is no process to replace and where the
+/// API files the installed package ships disagree with ours — the old
+/// VPP is still forwarding then, and stopping it for a VPP we cannot
+/// speak to would leave nothing to forward. The supervisor refuses the
+/// rest itself (a removal the NIC declined), which is read back from the
+/// state: a process still there means nothing was stopped.
+fn begin_restart(
+    driver: &mut Driver,
+    runtime: &Runtime,
+    fx: &mut dyn crate::executor::Effects,
+    id: &str,
+) -> Result<(String, crate::restart::RestartWatch), String> {
+    use crate::restart::{preflight, Preflight, RestartWatch};
+    use packetframe_common::events::{kind, Event as LogEvent};
+
+    let started = Instant::now();
+    let refuse = |why: String| -> Result<(String, RestartWatch), String> {
+        tracing::warn!(request = id, reason = %why, "VPP restart refused; nothing was changed");
+        LogEvent::warn(crate::MODULE_NAME, kind::VPP_RESTART)
+            .field("request", id.to_string())
+            .field("outcome", "refused")
+            .field("done", true)
+            .detail(&why)
+            .emit();
+        Err(why)
+    };
+    let state = driver.state();
+    if !state.has_process() {
+        return refuse(match state {
+            State::Backoff => "no VPP is running: the supervisor is already restarting it, and \
+                               its next spawn runs the VPP binary now on disk"
+                .into(),
+            _ => format!("vpp-offload is {state:?}: there is no VPP to replace"),
+        });
+    }
+    let binary = runtime.vpp_binary();
+    // The spawn after the kill must be able to happen at all: a package
+    // that left the binary missing or unexecutable would otherwise trade
+    // a forwarding VPP for a supervisor retrying a spawn that cannot work.
+    if let Err(why) = crate::bringup::binary_runnable(&binary) {
+        return refuse(format!(
+            "{why}. Nothing was changed: the running VPP keeps forwarding"
+        ));
+    }
+    let check = preflight(&binary);
+    if let Preflight::Mismatch(why) = &check {
+        return refuse(format!(
+            "{why}. Nothing was changed: the running VPP keeps forwarding. Install a VPP \
+             whose API matches this PacketFrame, or upgrade PacketFrame first"
+        ));
+    }
+    let was_steered = driver.supervisor().is_steered();
+    let old_pid = runtime.vpp_pid();
+    let tick = driver.inject(started, Event::RestartRequested, fx);
+    if driver.state().has_process() {
+        let failures = fmt_failures(&tick.outcome);
+        return refuse(format!(
+            "steering could not be taken off VPP ({}); VPP was not restarted and traffic \
+             stays on it",
+            if failures.is_empty() {
+                "no detail recorded".to_string()
+            } else {
+                failures.join("; ")
+            }
+        ));
+    }
+    let sup = driver.supervisor();
+    let will_steer = sup.steer_intended();
+    let stopped_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let undead = sup.is_undead();
+    let failures = sup.failures();
+    tracing::info!(
+        request = id,
+        was_steered,
+        will_steer,
+        old_pid = ?old_pid,
+        binary = %binary.display(),
+        api_check = %check.describe(),
+        stopped_ms,
+        undead,
+        "VPP restart begun: steering is down and the old VPP stopped; a fresh VPP spawns from \
+         the binary on disk and loads from the route mirror"
+    );
+    LogEvent::info(crate::MODULE_NAME, kind::VPP_RESTART)
+        .field("request", id.to_string())
+        .field("outcome", "begun")
+        .field("done", false)
+        .field("was_steered", was_steered)
+        .field("will_steer", will_steer)
+        .field("old_pid", old_pid.map_or(-1, i64::from))
+        .field("binary", binary.display().to_string())
+        .field("api_check", check.describe())
+        .field("stopped_ms", stopped_ms)
+        .field("undead", undead)
+        .emit();
+    let mut message = format!(
+        "steering {}; the old VPP{} is stopped and a fresh one spawns from {} ({}). It loads \
+         from the route mirror{}",
+        if was_steered { "is down" } else { "was not on" },
+        old_pid.map(|p| format!(" (pid {p})")).unwrap_or_default(),
+        binary.display(),
+        check.describe(),
+        if will_steer {
+            ", then steering comes back once it verifies"
+        } else {
+            "; nothing is steered after it"
+        }
+    );
+    if undead {
+        message.push_str(
+            ". The old process has not exited yet (SIGKILL did not bite); the fresh one waits \
+             for it",
+        );
+    }
+    Ok((
+        message,
+        RestartWatch::new(id.to_string(), started, will_steer, failures),
+    ))
+}
+
+/// One restart milestone, in the event log and the journal.
+fn emit_restart_milestone(
+    w: &crate::restart::RestartWatch,
+    m: &crate::restart::Milestone,
+    now: Instant,
+) {
+    use crate::restart::Milestone;
+    use packetframe_common::events::{kind, Event as LogEvent};
+
+    let at = w.elapsed_ms(now);
+    let mut ev = match m {
+        Milestone::Failed(_) | Milestone::Incomplete | Milestone::Superseded(_) => {
+            LogEvent::warn(crate::MODULE_NAME, kind::VPP_RESTART)
+        }
+        _ => LogEvent::info(crate::MODULE_NAME, kind::VPP_RESTART),
+    }
+    .field("request", w.id.clone())
+    .field("outcome", m.outcome())
+    .field("done", m.done());
+    if let Some(v) = w.api_ms {
+        ev = ev.field("api_ms", v);
+    }
+    if let Some(v) = w.ready_ms {
+        ev = ev.field("ready_ms", v);
+    }
+    match m {
+        Milestone::Steered => {
+            ev = ev.field("steered_ms", at);
+            tracing::info!(request = %w.id, steered_ms = at, "VPP restart done: steering is back on the fresh VPP");
+        }
+        Milestone::Loaded { done } => {
+            tracing::info!(
+                request = %w.id,
+                ready_ms = at,
+                done,
+                "VPP restart: the fresh VPP verified its load"
+            );
+        }
+        Milestone::SteerWithdrawn => {
+            ev = ev.detail("steering was withdrawn during the load; nothing more to steer");
+        }
+        Milestone::Incomplete => {
+            tracing::warn!(
+                request = %w.id,
+                ready_ms = at,
+                "VPP restart: the fresh VPP is up but its verify was incomplete; nothing is \
+                 steered onto it until a verify is clean"
+            );
+            ev = ev.detail(
+                "the fresh VPP is up but its verify was incomplete (`packetframe status`, \
+                 fib-synced); nothing is steered onto it until a verify is clean",
+            );
+        }
+        Milestone::Superseded(by) => {
+            ev = ev
+                .field("superseded_by", by.clone())
+                .detail(format!("replaced by restart {by} before it was done"));
+        }
+        Milestone::Failed(why) => {
+            tracing::warn!(request = %w.id, reason = %why, "VPP restart: the fresh VPP did not come up");
+            ev = ev.detail(why);
+        }
+    }
+    ev.emit();
+}
+
 fn run_loop(
     module: &'static str,
     factory: LoopFactory,
@@ -1538,6 +1826,8 @@ fn run_loop(
     // `VerifyOutcome` deliberately carries no clock, hence the pair.
     let mut last_verify: Option<crate::verify::VerifyOutcome> = None;
     let mut last_verify_at: Option<Instant> = None;
+    // The operator restart in progress, followed to its last milestone.
+    let mut restart_watch: Option<crate::restart::RestartWatch> = None;
 
     // The initial injection is a real attach step, and its failures are
     // no less actionable than an ordinary tick's — a `StartRequested`
@@ -1678,6 +1968,39 @@ fn run_loop(
             );
             *shared.steering_result.lock().expect("steering lock") = Some((req.seq, outcome));
         }
+        // An operator restart, after steering and for the same reasons:
+        // the caller is waiting, and the tick has nothing to do with it.
+        let restart = shared.restart_request.lock().expect("restart lock").take();
+        if let Some((seq, id)) = restart {
+            let outcome = match begin_restart(&mut driver, &runtime, &mut fx, &id) {
+                Ok((message, watch)) => {
+                    // An earlier restart still loading is replaced by this
+                    // one, and its request is told so rather than left to
+                    // wait out its follow.
+                    if let Some(old) = restart_watch.replace(watch) {
+                        emit_restart_milestone(
+                            &old,
+                            &crate::restart::Milestone::Superseded(id.clone()),
+                            Instant::now(),
+                        );
+                    }
+                    Ok(message)
+                }
+                Err(e) => Err(e),
+            };
+            runtime.set_steered(driver.supervisor().is_steered());
+            publish(
+                &driver,
+                &runtime,
+                &last_verify,
+                &last_verify_at,
+                &terminal,
+                &[],
+                false,
+                &last_failures,
+            );
+            *shared.restart_result.lock().expect("restart lock") = Some((seq, outcome));
+        }
 
         let now = Instant::now();
         let tick = driver.tick(now, &mut obs, &mut fx);
@@ -1700,6 +2023,25 @@ fn run_loop(
                 // definitely completed and definitely failed.
                 last_verify = runtime.status().last_verify;
                 last_verify_at = Some(Instant::now());
+                // The restart's loaded moment, before the injection that
+                // may steer inside it. A failed verify is the failure
+                // count's to report.
+                if !matches!(e, Event::VerifyFailed) {
+                    if let Some(w) = restart_watch.as_mut() {
+                        let now = Instant::now();
+                        let m = if matches!(e, Event::VerifyIncomplete) {
+                            w.verified_incomplete(now)
+                        } else {
+                            w.verified(now)
+                        };
+                        if let Some(m) = m {
+                            emit_restart_milestone(w, &m, now);
+                            if m.done() {
+                                restart_watch = None;
+                            }
+                        }
+                    }
+                }
             }
             // The injected event's actions run synchronously HERE, and
             // its failures exist only in this Tick. Discarding it lost a
@@ -1792,6 +2134,17 @@ fn run_loop(
                     .as_deref()
                     .unwrap_or("(no detail recorded)")
             ));
+            if let Some(w) = restart_watch.take() {
+                emit_restart_milestone(
+                    &w,
+                    &crate::restart::Milestone::Failed(format!(
+                        "{}; supervision ends and the eBPF tier forwards. Install a VPP whose \
+                         API matches and restart PacketFrame",
+                        terminal.as_deref().unwrap_or_default()
+                    )),
+                    Instant::now(),
+                );
+            }
             break;
         }
         // The stop flag is rechecked HERE, not only at the top of the loop.
@@ -1820,6 +2173,22 @@ fn run_loop(
         if episode_over {
             last_failures.clear();
         }
+        if let Some(w) = restart_watch.as_mut() {
+            let sup = driver.supervisor();
+            let now = Instant::now();
+            if let Some(m) = w.observe(
+                sup.state(),
+                sup.is_steered(),
+                sup.steer_intended(),
+                sup.failures(),
+                now,
+            ) {
+                emit_restart_milestone(w, &m, now);
+                if m.done() {
+                    restart_watch = None;
+                }
+            }
+        }
         shared.pass_seq.fetch_add(1, Ordering::SeqCst);
 
         match tick.sleep {
@@ -1832,6 +2201,16 @@ fn run_loop(
         }
     }
 
+    // A restart still loading ends with the loop; its request is told so.
+    if let Some(w) = restart_watch.take() {
+        emit_restart_milestone(
+            &w,
+            &crate::restart::Milestone::Failed(
+                "supervision ended before the fresh VPP was ready".into(),
+            ),
+            Instant::now(),
+        );
+    }
     // However supervision ends, preserving or not, the rest of the box
     // gets VPP's cores back now: a fence is for a load this loop watches.
     runtime.release_core_fence("shutdown");
@@ -2088,15 +2467,7 @@ mod tests {
         let _ = live.stop();
 
         let dead = SupervisionService {
-            shared: Arc::new(Shared {
-                stop: AtomicBool::new(false),
-                preserve: AtomicBool::new(false),
-                latest: Mutex::new(Some(steered)),
-                steering_request: Mutex::new(None),
-                steering_result: Mutex::new(None),
-                steering_seq: AtomicU64::new(0),
-                pass_seq: AtomicU64::new(1),
-            }),
+            shared: Arc::new(Shared::new(Some(steered), 1)),
             thread: None,
         };
         assert!(!dead.is_alive());

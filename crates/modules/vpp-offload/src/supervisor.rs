@@ -590,6 +590,24 @@ pub enum Event {
     UnsteerRequested,
     /// Operator asked for a clean stop.
     StopRequested,
+    /// The operator asked for the running VPP to be replaced by a fresh
+    /// process while the daemon keeps running (`packetframe vpp
+    /// restart`): typically a newly installed VPP package.
+    ///
+    /// The crash path made deliberate, and different from it in two
+    /// respects. It is not a failure, so the consecutive-failure count
+    /// and its backoff are untouched. And the old process is alive and
+    /// may be carrying traffic, so the kill waits for the unsteer to be
+    /// ACKNOWLEDGED: a refused unsteer cancels the restart and leaves VPP
+    /// running and steered, where the crash path kills regardless (its
+    /// process is already gone). Rule 2 applies in its strict form here.
+    ///
+    /// The want is carried as it stands: wanted now means steered again
+    /// once the fresh load verifies, through every gate a first steer
+    /// passes. Unlike a crash it is never inferred from rules in place,
+    /// which outlive a `steer off` the NIC refused. Legal wherever a process exists; elsewhere
+    /// the supervisor is already about to spawn the binary on disk.
+    RestartRequested,
 }
 
 /// What the caller must do. Ordering within a single transition is
@@ -706,6 +724,11 @@ pub struct Supervisor {
     /// (`fail()`, a stop, a verdict), and never by a state change alone:
     /// the interruption holds the state where it is, which is the point.
     interrupted: Option<ConvergenceStep>,
+    /// An operator restart ordered the unsteer and waits for its
+    /// acknowledgement before killing ([`Event::RestartRequested`]).
+    /// Cleared by the acknowledgement either way, and by anything that
+    /// tears the process down first.
+    restart_pending: bool,
 }
 
 impl Default for Supervisor {
@@ -726,6 +749,7 @@ impl Supervisor {
             converging: false,
             undead: false,
             interrupted: None,
+            restart_pending: false,
         }
     }
 
@@ -1344,6 +1368,36 @@ impl Supervisor {
                 vec![]
             }
 
+            // --- operator restart ---
+            //
+            // Steering first, and the kill only on its acknowledgement:
+            // the process is alive and may be carrying traffic, so a
+            // removal the NIC refused must leave it running rather than
+            // kill it under live rules. The want is left exactly as it
+            // is — not resurrected from `steered` as a crash does — so
+            // the replacement re-steers once it verifies only if steering
+            // is wanted, and a refused restart changes nothing (a refused
+            // `steer off` leaves rules in place with the want retired,
+            // and a restart must not bring the want back).
+            (s, RestartRequested) if s.has_process() => {
+                if self.steered {
+                    self.restart_pending = true;
+                    vec![Action::Unsteer]
+                } else {
+                    self.replace()
+                }
+            }
+            (s, Unsteered) if self.restart_pending && s.has_process() => {
+                self.steered = false;
+                self.replace()
+            }
+            // Refused: nothing else moves. Still steered, still running,
+            // the want as it was; the caller reports the refusal.
+            (_, UnsteerFailed) if self.restart_pending => {
+                self.restart_pending = false;
+                vec![]
+            }
+
             // --- steering acknowledgements ---
             (_, Unsteered) => {
                 self.steered = false;
@@ -1401,6 +1455,7 @@ impl Supervisor {
                 actions.push(Action::ReleaseResources);
                 self.state = Stopped;
                 self.interrupted = None;
+                self.restart_pending = false;
                 self.steer_wanted = false;
                 self.steer_from_start = false;
                 self.failures = 0;
@@ -1421,8 +1476,10 @@ impl Supervisor {
     /// steered packet is going to a VF nothing is servicing.
     fn fail(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
-        // A held addition belongs to the process going away.
+        // A held addition belongs to the process going away, and so does
+        // a restart still waiting on its unsteer.
         self.addition_held = false;
+        self.restart_pending = false;
         // Unsteer FIRST and unconditionally on the current fact, not on
         // the lifecycle state: until the MCAM rules are gone, every
         // steered packet is going to a VF nothing is servicing.
@@ -1450,6 +1507,31 @@ impl Supervisor {
         self.state = State::Backoff;
         actions.push(Action::ArmBackoff(delay));
         actions
+    }
+
+    /// An operator restart's teardown, with steering already down: the
+    /// crash path's ordering through the same backoff, so a process that
+    /// survives the kill (`TerminationFailed`) and a convergence still
+    /// unwinding hold the spawn back exactly as they do after a crash —
+    /// but at the base delay and without counting a failure, because
+    /// nothing failed.
+    fn replace(&mut self) -> Vec<Action> {
+        self.restart_pending = false;
+        self.addition_held = false;
+        self.interrupted = None;
+        let mut actions = Vec::new();
+        if self.converging {
+            actions.push(Action::AbortConvergence);
+        }
+        actions.push(Action::Kill);
+        self.state = State::Backoff;
+        actions.push(Action::ArmBackoff(BASE_BACKOFF));
+        actions
+    }
+
+    /// Whether an operator restart is waiting on its unsteer.
+    pub fn restart_pending(&self) -> bool {
+        self.restart_pending
     }
 
     /// Whether a resync or verify is still running.
@@ -3276,5 +3358,205 @@ mod tests {
             s.phase_with(Duration::from_secs(1)),
             Some((PhaseKind::Convergence, CONVERGENCE_BUDGET))
         );
+    }
+
+    // --- operator restart (`packetframe vpp restart`) ---
+
+    /// Walk a replacement from the restart's backoff to a verified FIB.
+    fn converge_replacement(s: &mut Supervisor) -> Vec<Action> {
+        assert_eq!(s.on(Event::BackoffElapsed), vec![Action::Spawn]);
+        s.on(Event::Spawned);
+        assert_eq!(
+            s.on(Event::ApiUp),
+            vec![Action::AttachDevices, Action::StartResync]
+        );
+        assert_eq!(s.on(Event::SyncComplete), vec![Action::StartVerify]);
+        s.on(Event::VerifyPassed)
+    }
+
+    /// Steering comes down first, and only its acknowledgement kills:
+    /// unsteer, then the crash path's kill through the base backoff, and
+    /// the replacement re-steers at the end of its verified load.
+    #[test]
+    fn a_steered_restart_unsteers_then_replaces_and_re_steers() {
+        let mut s = running_and_steered();
+        assert_eq!(s.on(Event::RestartRequested), vec![Action::Unsteer]);
+        assert!(s.restart_pending());
+        assert_eq!(s.state(), State::Steered, "nothing moves before the ack");
+        assert_eq!(
+            s.on(Event::Unsteered),
+            vec![Action::Kill, Action::ArmBackoff(BASE_BACKOFF)]
+        );
+        assert!(!s.restart_pending());
+        assert!(!s.is_steered());
+        assert_eq!(s.state(), State::Backoff);
+        assert!(s.steer_intended(), "the want survives the replacement");
+        assert_eq!(converge_replacement(&mut s), vec![Action::Steer]);
+        s.on(Event::Steered);
+        assert_eq!(s.state(), State::Steered);
+    }
+
+    /// A refused unsteer cancels the restart: the process keeps running
+    /// with its rules, because killing it under them is the blackhole
+    /// rule 2 exists to prevent.
+    #[test]
+    fn a_refused_unsteer_cancels_the_restart_and_kills_nothing() {
+        let mut s = running_and_steered();
+        s.on(Event::RestartRequested);
+        assert!(s.on(Event::UnsteerFailed).is_empty());
+        assert!(!s.restart_pending());
+        assert_eq!(s.state(), State::Steered);
+        assert!(s.is_steered());
+        // A later ordinary acknowledgement is just that, not a late kill.
+        assert!(s.on(Event::Unsteered).is_empty());
+        assert_eq!(s.state(), State::Steered);
+    }
+
+    /// Rules left by a `steer off` the NIC refused are taken down by the
+    /// restart, and the retired want stays retired: neither a refused
+    /// restart nor the replacement brings it back.
+    #[test]
+    fn a_restart_never_resurrects_a_retired_want() {
+        let mut s = running_and_steered();
+        s.on(Event::UnsteerRequested);
+        s.on(Event::UnsteerFailed);
+        assert!(s.is_steered() && !s.steer_retry_pending());
+        s.on(Event::RestartRequested);
+        s.on(Event::UnsteerFailed);
+        assert!(s.is_steered(), "refused: rules still in");
+        assert_eq!(s.on(Event::RestartRequested), vec![Action::Unsteer]);
+        s.on(Event::Unsteered);
+        assert!(!s.steer_intended(), "the want stayed retired");
+        assert!(
+            converge_replacement(&mut s).is_empty(),
+            "nothing re-steered"
+        );
+    }
+
+    /// Not a failure: no count, no escalated backoff — a second restart
+    /// right after the first waits the same base delay.
+    #[test]
+    fn a_restart_is_not_counted_as_a_failure() {
+        let mut s = ready_unsteered();
+        for _ in 0..3 {
+            assert_eq!(
+                s.on(Event::RestartRequested),
+                vec![Action::Kill, Action::ArmBackoff(BASE_BACKOFF)]
+            );
+            assert_eq!(s.failures(), 0);
+            assert!(converge_replacement(&mut s).is_empty());
+            assert_eq!(s.state(), State::Ready);
+        }
+    }
+
+    /// The staging state stays the staging state: a VPP nobody steered
+    /// is not steered by being replaced.
+    #[test]
+    fn an_unsteered_restart_does_not_steer_the_replacement() {
+        let mut s = ready_unsteered();
+        s.on(Event::RestartRequested);
+        assert!(converge_replacement(&mut s).is_empty());
+        assert!(!s.steer_intended());
+    }
+
+    /// A want recorded but not yet in place (`steer-at-start`, a held
+    /// steer) is carried to the replacement as it stands.
+    #[test]
+    fn a_pending_want_is_carried_to_the_replacement() {
+        let mut s = Supervisor::new();
+        s.on(Event::SteerWantedAtStart);
+        s.on(Event::StartRequested);
+        s.on(Event::Spawned);
+        s.on(Event::ApiUp);
+        s.on(Event::SyncComplete);
+        assert_eq!(s.on(Event::VerifyPassed), vec![Action::Steer]);
+        s.on(Event::SteerFailed {
+            rules_remain: false,
+        });
+        assert_eq!(
+            s.on(Event::RestartRequested),
+            vec![Action::Kill, Action::ArmBackoff(BASE_BACKOFF)]
+        );
+        assert!(s.steer_from_start());
+        assert_eq!(converge_replacement(&mut s), vec![Action::Steer]);
+    }
+
+    /// Mid-convergence the in-flight work is aborted first, and the
+    /// spawn waits for it to wind down (rule 4), as after a crash.
+    #[test]
+    fn a_restart_mid_convergence_aborts_and_waits_for_the_unwind() {
+        let mut s = Supervisor::new();
+        s.on(Event::StartRequested);
+        s.on(Event::Spawned);
+        s.on(Event::ApiUp);
+        assert_eq!(
+            s.on(Event::RestartRequested),
+            vec![
+                Action::AbortConvergence,
+                Action::Kill,
+                Action::ArmBackoff(BASE_BACKOFF)
+            ]
+        );
+        assert!(!s.may_restart(), "the resync is still unwinding");
+        s.on(Event::ConvergenceStopped);
+        assert!(s.may_restart());
+    }
+
+    /// A steered adoption mid-deferral unsteers first, like any steered
+    /// process, before the convergence is aborted and the process killed.
+    #[test]
+    fn a_steered_adoptee_mid_resync_unsteers_before_the_abort() {
+        let mut s = Supervisor::new();
+        s.on(Event::Adopted { steered: true });
+        assert_eq!(s.on(Event::RestartRequested), vec![Action::Unsteer]);
+        assert_eq!(
+            s.on(Event::Unsteered),
+            vec![
+                Action::AbortConvergence,
+                Action::Kill,
+                Action::ArmBackoff(BASE_BACKOFF)
+            ]
+        );
+    }
+
+    /// A process that survives the kill holds the spawn back until its
+    /// exit is seen, exactly as after a crash.
+    #[test]
+    fn an_undead_old_process_blocks_the_replacement() {
+        let mut s = ready_unsteered();
+        s.on(Event::RestartRequested);
+        s.on(Event::TerminationFailed);
+        assert!(!s.may_restart());
+        s.on(Event::ProcessExited { status: None });
+        assert!(s.may_restart());
+        assert_eq!(s.failures(), 0, "the late exit is not a new failure");
+    }
+
+    /// Nothing to replace: the request is a no-op where no process
+    /// exists, so it can never spawn a second VPP beside a pending one.
+    #[test]
+    fn a_restart_without_a_process_does_nothing() {
+        let mut s = Supervisor::new();
+        assert!(s.on(Event::RestartRequested).is_empty());
+        assert_eq!(s.state(), State::Stopped);
+        let mut s = ready_unsteered();
+        s.on(Event::ProcessExited { status: None });
+        assert_eq!(s.state(), State::Backoff);
+        assert!(s.on(Event::RestartRequested).is_empty());
+        assert_eq!(s.failures(), 1);
+    }
+
+    /// A death between the request and its acknowledgement is a death:
+    /// the pending restart goes with the process, and a later ack does
+    /// not kill again.
+    #[test]
+    fn a_death_while_the_restart_waits_on_its_unsteer_is_the_crash_path() {
+        let mut s = running_and_steered();
+        s.on(Event::RestartRequested);
+        let actions = s.on(Event::ProcessExited { status: Some(139) });
+        assert_eq!(actions[0], Action::Unsteer);
+        assert!(!s.restart_pending());
+        assert!(s.on(Event::Unsteered).is_empty());
+        assert_eq!(s.failures(), 1);
     }
 }

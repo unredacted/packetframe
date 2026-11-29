@@ -17,8 +17,8 @@
 //!   release can clear them even when the in-memory module never saw
 //!   them — MCAM outlives both the VPP process and the daemon), then
 //!   the VPP process (slice 4), then vfio unbind → rebind to the
-//!   kernel VF driver → `sriov_numvfs = 0` → hugepage release. The
-//!   inverse of acquisition, always.
+//!   kernel VF driver → hugepage release. The inverse of acquisition,
+//!   except that the VF stays (`acquire::release` says why).
 //! - **Every sysfs mutation takes a base-path parameter** so ordering
 //!   and error paths are unit-testable on host CI against a tempdir
 //!   (the `validate_interfaces_in` pattern). The `/`-rooted wrappers
@@ -657,7 +657,9 @@ pub fn ensure_vf_in(sysfs_net: &Path, iface: &str) -> Result<String, String> {
         n => {
             return Err(format!(
                 "{iface} has sriov_numvfs={n}; vpp-offload manages exactly one VF per port \
-                 and refuses to guess which of {n} is ours — clear them and re-attach"
+                 and refuses to guess which of {n} is ours — reboot to clear them (removing \
+                 VFs by hand after a userspace driver started one can panic the octeontx2 PF \
+                 driver), or set `sriov_numvfs` to 0 before anything uses them, and re-attach"
             ));
         }
     }
@@ -674,16 +676,6 @@ pub fn ensure_vf_in(sysfs_net: &Path, iface: &str) -> Result<String, String> {
         .ok_or_else(|| format!("unparseable virtfn0 target {}", target.display()))?
         .to_string();
     Ok(pci)
-}
-
-/// Remove the port's VFs. Ignores an already-zero count.
-pub fn release_vf_in(sysfs_net: &Path, iface: &str) -> Result<(), String> {
-    let numvfs_path = sysfs_net.join(iface).join("device").join("sriov_numvfs");
-    let current: u32 = read_trim(&numvfs_path)?.parse().unwrap_or(0);
-    if current == 0 {
-        return Ok(());
-    }
-    write_str(&numvfs_path, "0")
 }
 
 /// Bind `vf_pci` to vfio-pci via driver_override, unbinding from the
@@ -754,8 +746,8 @@ pub fn unbind_vfio_in(
     // Symmetric with the acquisition-side refusal: a VF bound to
     // something that is neither vfio-pci nor the expected kernel
     // driver is not ours. Previously any non-None driver fell through
-    // to "clear override + return Ok", and the caller then proceeded
-    // to `sriov_numvfs = 0` — destroying a VF another driver owns.
+    // to "clear override + return Ok", and the caller then dropped the
+    // port from its record — forgetting a VF another driver owns.
     match current_driver(&dev).as_deref() {
         Some("vfio-pci") => {
             write_str(&sysfs_pci_drivers.join("vfio-pci").join("unbind"), vf_pci)?;
@@ -774,10 +766,17 @@ pub fn unbind_vfio_in(
     if current_driver(&dev).is_none() {
         // drivers_probe reattaches the default driver without needing
         // to name it; fall back to an explicit bind if probe is absent
-        // (tests) or ineffective.
+        // (tests) or ineffective. A successful write to it proves
+        // nothing (it succeeds when no driver claims the device), so the
+        // driver link is read back: the caller forgets a VF this returns
+        // `Ok` for, and a driverless VF that stays must not be reported
+        // as handed back. An explicit bind's write fails when the probe
+        // does.
         let probe = sysfs_pci_drivers.parent().map(|b| b.join("drivers_probe"));
         let probed = match probe {
-            Some(p) if p.exists() => write_str(&p, vf_pci).is_ok(),
+            Some(p) if p.exists() => {
+                write_str(&p, vf_pci).is_ok() && current_driver(&dev).is_some()
+            }
             _ => false,
         };
         if !probed {
@@ -1507,11 +1506,6 @@ mod tests {
         fs::write(dev.join("sriov_numvfs"), "3").unwrap();
         let err = ensure_vf_in(&net, "eth4").unwrap_err();
         assert!(err.contains("refuses to guess"), "{err}");
-
-        // Release: 3→0 write; 0 is a no-op.
-        release_vf_in(&net, "eth4").unwrap();
-        assert_eq!(fs::read_to_string(dev.join("sriov_numvfs")).unwrap(), "0");
-        release_vf_in(&net, "eth4").unwrap();
     }
 
     #[test]
@@ -1600,6 +1594,40 @@ mod tests {
         }
     }
 
+    /// A `drivers_probe` write that binds nothing is not a hand-back:
+    /// the explicit bind follows, and its failure is reported, so the
+    /// caller never forgets a VF left driverless.
+    #[cfg(unix)]
+    #[test]
+    fn an_ineffective_probe_falls_back_to_the_explicit_bind() {
+        let base = tmpdir();
+        let devices = base.join("devices");
+        let drivers = base.join("drivers");
+        let dev = devices.join("0002:07:00.1");
+        fs::create_dir_all(&dev).unwrap();
+        fs::create_dir_all(drivers.join("vfio-pci")).unwrap();
+        fs::create_dir_all(drivers.join("rvu_nicvf")).unwrap();
+        // Accepts the write and binds nothing, as the kernel's does when
+        // no driver claims the device.
+        fs::write(base.join("drivers_probe"), "").unwrap();
+
+        unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").unwrap();
+        assert_eq!(
+            fs::read_to_string(base.join("drivers_probe")).unwrap(),
+            "0002:07:00.1"
+        );
+        assert_eq!(
+            fs::read_to_string(drivers.join("rvu_nicvf").join("bind")).unwrap(),
+            "0002:07:00.1",
+            "the explicit bind must follow a probe that bound nothing"
+        );
+
+        // And a refused explicit bind is an error, not a hand-back.
+        fs::remove_file(drivers.join("rvu_nicvf").join("bind")).unwrap();
+        fs::create_dir_all(drivers.join("rvu_nicvf").join("bind")).unwrap();
+        assert!(unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").is_err());
+    }
+
     #[test]
     fn teardown_refuses_foreign_driver() {
         let base = tmpdir();
@@ -1613,7 +1641,7 @@ mod tests {
         #[cfg(unix)]
         {
             // A VF another driver owns must NOT be torn down — the
-            // caller would go on to destroy it via sriov_numvfs=0.
+            // caller would go on to forget it.
             std::os::unix::fs::symlink(drivers.join("mlx5_core"), dev.join("driver")).unwrap();
             let err = unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").unwrap_err();
             assert!(err.contains("another driver owns"), "{err}");

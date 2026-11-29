@@ -4202,4 +4202,59 @@ mod tests {
         assert!(t.outcome.failures.iter().any(|(a, _)| *a == Action::Spawn));
         assert_eq!(d.state(), State::Backoff, "a failed spawn retries");
     }
+
+    /// An operator restart through the loop: steering down, then the old
+    /// process killed, then — one base backoff later, not a failure's —
+    /// a fresh spawn whose verified load re-steers.
+    #[test]
+    fn an_operator_restart_unsteers_kills_and_respawns_through_the_loop() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            batches: 1,
+            ..Default::default()
+        };
+        steered_and_answering(t0, &mut d, &mut w, &mut fx);
+        fx.calls.clear();
+        let t = d.inject(at(t0, 600), Event::RestartRequested, &mut fx);
+        assert_eq!(fx.calls, vec!["unsteer", "kill", "backoff"]);
+        assert!(t.outcome.failures.is_empty(), "{:?}", t.outcome.failures);
+        assert_eq!(d.state(), State::Backoff);
+        assert_eq!(d.supervisor().failures(), 0);
+
+        fx.calls.clear();
+        let t = d.tick(at(t0, 600 + 250), &mut w, &mut fx);
+        assert!(t.events.contains(&Event::BackoffElapsed), "{:?}", t.events);
+        assert_eq!(fx.calls, vec!["spawn"]);
+        settle(&mut d, at(t0, 900), &mut w, &mut fx);
+        fx.calls.clear();
+        d.inject(at(t0, 2_000), Event::VerifyPassed, &mut fx);
+        assert_eq!(fx.calls, vec!["steer"]);
+        assert_eq!(d.state(), State::Steered);
+    }
+
+    /// The NIC refusing the removal leaves the old VPP running and
+    /// steered: no kill, no backoff, and the refusal is in the outcome
+    /// for the caller to report.
+    #[test]
+    fn a_restart_whose_unsteer_is_refused_kills_nothing() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            batches: 1,
+            ..Default::default()
+        };
+        steered_and_answering(t0, &mut d, &mut w, &mut fx);
+        fx.calls.clear();
+        fx.unsteer_refusals = 1;
+        let t = d.inject(at(t0, 600), Event::RestartRequested, &mut fx);
+        assert_eq!(fx.calls, vec!["unsteer"]);
+        assert!(!t.outcome.failures.is_empty());
+        assert_eq!(d.state(), State::Steered);
+        assert!(d.supervisor().is_steered());
+    }
 }
