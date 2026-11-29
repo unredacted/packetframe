@@ -35,6 +35,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use packetframe_common::fib::{IpPrefix, NeighEvent, PeerId, RouteEvent};
+use packetframe_fast_path::fib::neigh_supervision::Phase;
 use packetframe_fast_path::fib::netlink_neigh::{
     FallbackDefaultSpec, LocalPrefixSpec, NetlinkNeighborResolver,
 };
@@ -229,6 +230,36 @@ fn collect_events_with(
     configure: impl FnOnce(NetlinkNeighborResolver, FibProgrammerHandle) -> NetlinkNeighborResolver,
     body: impl FnOnce(&str),
 ) -> (Vec<RouteEvent>, Vec<NeighEvent>) {
+    collect_events_until(netns, configure, body, |_| true)
+}
+
+/// How long the resolver may take to subscribe, read the kernel and
+/// seed before a test gives up on it. Generous: reaching it is a
+/// failure, not a wait the passing path pays.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long [`collect_events_until`] keeps waiting for `settled` after
+/// the fixed settle. Only a failing run waits this long.
+const SETTLE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// [`collect_events_with`], then keep collecting until the recorded
+/// events satisfy `settled` (or [`SETTLE_DEADLINE`] passes; the test's
+/// own assertions then report what was missing).
+///
+/// For a test whose `body` raises several notifications in sequence:
+/// the fixed settle after `body` is only an allowance, and on a loaded
+/// box the last of them can still be in the multicast socket when it
+/// ends. `settled` names the end state the test expects, so the
+/// collection ends when the resolver has got there rather than when a
+/// timer says it should have. The fixed settle still runs first, so a
+/// wrong event the resolver sends after the expected ones is caught as
+/// before.
+fn collect_events_until(
+    netns: &str,
+    configure: impl FnOnce(NetlinkNeighborResolver, FibProgrammerHandle) -> NetlinkNeighborResolver,
+    body: impl FnOnce(&str),
+    settled: impl Fn(&[RouteEvent]) -> bool,
+) -> (Vec<RouteEvent>, Vec<NeighEvent>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -238,20 +269,44 @@ fn collect_events_with(
         let shutdown = CancellationToken::new();
         let (resolver, mut events_rx, _resolve_handle) =
             NetlinkNeighborResolver::new(shutdown.clone());
+        let status = resolver.status();
         let (prog, log): (_, RouteEventLog) = recording_handle();
         let resolver = configure(resolver, prog);
 
         let task = tokio::spawn(resolver.run());
 
-        // Let the RTM_GETLINK / RTM_GETNEIGH dumps land and the
-        // multicast socket bind before mutating neighbour state.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Mutate nothing until the resolver has subscribed, read the
+        // kernel's links and neighbours and run its startup seeds:
+        // `Phase::Running` is published only after all three. A fixed
+        // sleep here was a race. When `body` ran first (a loaded box,
+        // the whole binary's tests in parallel), the dumps saw its
+        // changes as the starting state: the iface-recreate tests'
+        // seed found the *recreated* iface and injected the /0 under
+        // the new ifindex, so the premise "the seed used the old one"
+        // failed although the resolver did nothing wrong.
+        let deadline = tokio::time::Instant::now() + STARTUP_DEADLINE;
+        loop {
+            let phase = status.snapshot().phase;
+            if phase == Phase::Running {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the resolver did not reach Running within {STARTUP_DEADLINE:?}; \
+                 phase {phase:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         body(netns);
 
         // Give the multicast path time to deliver and the emission path
         // time to dispatch into the recording handle.
         tokio::time::sleep(Duration::from_millis(600)).await;
+        let deadline = tokio::time::Instant::now() + SETTLE_DEADLINE;
+        while !settled(&log.events()) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -833,6 +888,21 @@ fn defaults_held(events: &[RouteEvent]) -> Vec<(PeerId, Vec<IpAddr>)> {
     held
 }
 
+/// Whether `events` leave a programmer holding exactly the /0 the
+/// `fallback-default` on `iface` should give it now: one, under the
+/// peer of the iface's current ifindex. The settle condition of the
+/// tests below; their assertions then say what differed.
+fn default_follows(events: &[RouteEvent], iface: &str) -> bool {
+    let c = CString::new(iface).expect("iface name with NUL");
+    let ifindex = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    ifindex != 0
+        && defaults_held(events)
+            == vec![(
+                PeerId::local_arp(ifindex),
+                vec![IpAddr::V4(FALLBACK_NEXTHOP)],
+            )]
+}
+
 /// The `fallback-default` iface does not exist when the resolver
 /// starts, so the startup seed cannot inject the /0. The iface's
 /// `RTM_NEWLINK` must, or the default is missing for the daemon's life.
@@ -852,10 +922,11 @@ fn fallback_default_injected_when_its_iface_appears_after_startup() {
         iface: names.fallback.clone(),
         nexthop: FALLBACK_NEXTHOP,
     };
-    let (events, _) = collect_events_with(
+    let (events, _) = collect_events_until(
         &names.netns,
         |r, prog| r.with_fallback_default(spec, prog),
         |ns| add_dummy(ns, &names.fallback),
+        |events| default_follows(events, &names.fallback),
     );
     let ifindex = if_nametoindex(&names.fallback);
 
@@ -887,7 +958,7 @@ fn fallback_default_survives_iface_recreate(local_prefix_too: bool) {
         nexthop: FALLBACK_NEXTHOP,
     };
     let local = vec![spec("192.0.2.0", 24, &names.fallback)];
-    let (events, _) = collect_events_with(
+    let (events, _) = collect_events_until(
         &names.netns,
         // Builder order as in `controller.rs`.
         |r, prog| {
@@ -902,6 +973,7 @@ fn fallback_default_survives_iface_recreate(local_prefix_too: bool) {
             ns_run(ns, &["ip", "link", "del", &names.fallback]);
             add_dummy(ns, &names.fallback);
         },
+        |events| default_follows(events, &names.fallback),
     );
     let new_ifindex = if_nametoindex(&names.fallback);
 
