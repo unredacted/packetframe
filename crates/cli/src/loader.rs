@@ -3216,6 +3216,19 @@ pub fn status(config_path: &Path) -> Result<(), String> {
         print_module_health(&config.global.state_dir);
     }
 
+    // After module health, which says whether vpp-offload is healthy:
+    // these are what its VPP is doing. Takes a one-second sample.
+    #[cfg(feature = "vpp-offload")]
+    {
+        let lines = crate::vpp_cli::status_lines(&config, config_path);
+        if !lines.is_empty() {
+            println!();
+            for l in lines {
+                println!("{}", scrub_for_terminal(&l));
+            }
+        }
+    }
+
     #[cfg(feature = "neigh-snoop")]
     print_neigh_snoop_cache(&config);
 

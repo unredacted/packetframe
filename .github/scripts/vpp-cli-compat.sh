@@ -4,7 +4,8 @@
 #   .github/scripts/vpp-cli-compat.sh
 #
 # vpp-offload parses the text of a few CLI commands (the FIB summaries,
-# `show errors`, `show ip neighbor-stats`, `show interface`), and a VPP
+# `show errors`, `show ip neighbor-stats`, `show interface`, `show
+# runtime`) and reads VPP's stats segment by entry name, and a VPP
 # release can change those formats with no binary-API change, so
 # vpp-api-drift.sh cannot see it. This starts a scratch VPP with no NIC
 # (4 KiB pages, dpdk disabled, one worker for the packet generator) and
@@ -23,6 +24,7 @@ cargo test "${test_args[@]}" --no-run
 work=$(mktemp -d)
 api=$work/api.sock
 cli=$work/cli.sock
+stats=$work/stats.sock
 vpp_pid=
 cleanup() {
   if [ -n "$vpp_pid" ]; then kill "$vpp_pid" 2>/dev/null && wait "$vpp_pid" 2>/dev/null || true; fi
@@ -36,7 +38,7 @@ socksvr { socket-name $api }
 cpu { main-core 0 corelist-workers 1 }
 memory { main-heap-size 1G main-heap-page-size 4k }
 buffers { buffers-per-numa 16384 page-size 4k }
-statseg { size 64M page-size 4k }
+statseg { size 64M page-size 4k socket-name $stats }
 plugins { plugin dpdk_plugin.so { disable } }
 EOF
 vpp -c "$work/startup.conf" > "$work/vpp.out" 2>&1 &
@@ -51,7 +53,7 @@ done
 vpp --version
 
 rc=0
-PACKETFRAME_VPP_CLI_SOCK=$api cargo test "${test_args[@]}" -- --ignored --nocapture || rc=$?
+PACKETFRAME_VPP_CLI_SOCK=$api PACKETFRAME_VPP_STATS_SOCK=$stats cargo test "${test_args[@]}" -- --ignored --nocapture || rc=$?
 if [ "$rc" != 0 ]; then
   kill -0 "$vpp_pid" 2>/dev/null || echo "::error::VPP died during the test"
   cat "$work/vpp.out"

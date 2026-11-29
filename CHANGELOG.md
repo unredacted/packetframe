@@ -45,6 +45,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **CLI and operations**
 
+- `packetframe vpp` reads the statistics of the VPP vpp-offload runs without clearing or changing anything: `summary` (the default), `interfaces`, `errors`, `runtime`, `buffers`, `memory`, `fib` and `mss-clamp`, with rates from two reads `--interval` apart and `--json` for scripts. Interfaces, errors, buffers and heaps come from VPP's stats segment, so they answer while VPP's main thread is busy loading routes. `packetframe status` adds the summary when VPP is running, which takes a one-second sample. [#440](https://github.com/unredacted/packetframe/pull/440)
 - `packetframe detach` keeps the fast-path route ledger, `--all` included, so the start after `detach --all` (changing VPP's version, a recovery) seeds its route table instead of loading it cold. That start still refuses a ledger that is past `max-age`, from another route source or forwarding mode, damaged, or not root's own. `detach --drop-ledger` removes it for a cold load (refused with `--keep-vpp` while a VPP is on record, since that VPP keeps its routes), and the `detach` event's `route_ledger` field says what happened to it. VPP's route ledger is unchanged: `--all` still removes it. [#435](https://github.com/unredacted/packetframe/pull/435), [#437](https://github.com/unredacted/packetframe/pull/437)
 
 ## [0.6.6] - 2026-11-28
