@@ -236,6 +236,15 @@ pub trait Observe {
     /// gate exists for on the retry (`Core::fib_fit_to_steer`).
     fn steer_permitted(&mut self, steered: bool) -> bool;
 
+    /// Whether a fresh load's inbound-first steer is armed, not yet in
+    /// place, and its gate passes — the observation behind
+    /// [`Event::InboundReady`]. Asked only in `Syncing` with a want
+    /// recorded, at most every [`STEER_RETRY_EVERY`] once an attempt was
+    /// made. The default is never: a runtime that arms none.
+    fn inbound_permitted(&mut self) -> bool {
+        false
+    }
+
     /// Whether VPP's FIB holds no installed routes right now. Read every
     /// tick while steered, so a lock and a count at most — see
     /// [`Event::TableEmptied`].
@@ -344,6 +353,10 @@ pub struct Driver {
     /// the next one: a refusal that arrives a minute after the last
     /// success is looked at on the very next tick.
     last_steer_retry: Option<Instant>,
+    /// When the last [`Event::InboundReady`] was injected: the pacing of
+    /// the inbound-first steer's retries, as `last_steer_retry` paces the
+    /// steer's.
+    last_inbound_try: Option<Instant>,
     /// When the empty-table unsteer was last attempted from `Ready`, so
     /// a NIC that keeps refusing the removal is re-asked on
     /// [`STEER_RETRY_EVERY`], not every tick. See `poll_emptied`.
@@ -396,6 +409,7 @@ impl Driver {
             reconnect_wanted: false,
             detector: None,
             last_steer_retry: None,
+            last_inbound_try: None,
             last_empty_unsteer: None,
             resume: None,
             drain_gate: None,
@@ -771,6 +785,7 @@ impl Driver {
             }
             events.extend(self.poll_emptied(now, obs));
             events.extend(self.poll_steer_retry(now, drain_proved_idle, obs));
+            events.extend(self.poll_inbound(now, obs));
             self.poll_reverify(now, drain_proved_idle, obs);
         }
 
@@ -1220,6 +1235,43 @@ impl Driver {
         vec![Event::SteerUnblocked]
     }
 
+    /// The inbound-first steer's trigger: while a fresh VPP loads with a
+    /// steer wanted, ask the runtime whether the `direction dst` ports'
+    /// routes are all in, and inject [`Event::InboundReady`] when they
+    /// are (`docs/runbooks/vpp-early-steer-design.md`, last section).
+    ///
+    /// Level-triggered and paced like [`Self::poll_steer_retry`]: the
+    /// first attempt goes the tick the gate opens, a refused one (the
+    /// subset verify, a dark member) waits [`STEER_RETRY_EVERY`]. No
+    /// drained-idle precondition, because the drain is never idle during
+    /// the load this exists for; the runtime's gate reads what is still
+    /// owed for the subset instead. VPP must have answered the last probe,
+    /// for the reason `poll_steer_retry` gives.
+    fn poll_inbound(&mut self, now: Instant, obs: &mut dyn Observe) -> Vec<Event> {
+        if !self.sup.inbound_steer_pending() {
+            self.last_inbound_try = None;
+            return Vec::new();
+        }
+        if !self
+            .detector
+            .as_ref()
+            .is_some_and(|d| d.answered_last_probe())
+        {
+            return Vec::new();
+        }
+        if self
+            .last_inbound_try
+            .is_some_and(|t| now.duration_since(t) < STEER_RETRY_EVERY)
+        {
+            return Vec::new();
+        }
+        if !obs.inbound_permitted() {
+            return Vec::new();
+        }
+        self.last_inbound_try = Some(now);
+        vec![Event::InboundReady]
+    }
+
     /// Offer the runtime its chance to re-run a stale verdict
     /// ([`Observe::poll_reverify`]) — only where nothing is converging and
     /// this tick proved there is nothing to send and a VPP to ask.
@@ -1402,6 +1454,9 @@ mod tests {
         /// gate ever being consulted.
         steer_permitted: bool,
         steer_gate_reads: usize,
+        /// What the inbound-first gate says, and how often it was asked.
+        inbound_permitted: bool,
+        inbound_reads: usize,
         /// What each gate read was told about the supervisor's state.
         steer_gate_steered: Vec<bool>,
         /// Whether the FIB reads empty. Default `false`: a populated
@@ -1490,6 +1545,10 @@ mod tests {
             self.steer_gate_steered.push(steered);
             self.steer_permitted
         }
+        fn inbound_permitted(&mut self) -> bool {
+            self.inbound_reads += 1;
+            self.inbound_permitted
+        }
         fn fib_empty(&mut self) -> bool {
             self.fib_empty
         }
@@ -1533,6 +1592,9 @@ mod tests {
         /// The steer path refusing on its own terms — the completeness
         /// gate, or a NIC that will not take the insert.
         steer_fails: bool,
+        /// The inbound-first steer held inside the effect (its subset
+        /// verify, a dark member).
+        inbound_held: bool,
         /// How many upcoming unsteers the NIC refuses.
         unsteer_refusals: usize,
         /// Upcoming attaches that lose the binary API. The resync behind
@@ -1572,6 +1634,13 @@ mod tests {
             self.calls.push("steer");
             if self.steer_fails {
                 return Err("refusing to steer: the mirror is still loading".into());
+            }
+            Ok(SteerOutcome::Steered)
+        }
+        fn steer_inbound(&mut self) -> Result<SteerOutcome, String> {
+            self.calls.push("steer-inbound");
+            if self.inbound_held {
+                return Ok(SteerOutcome::Held("the subset verify disagreed".into()));
             }
             Ok(SteerOutcome::Steered)
         }
@@ -3557,6 +3626,64 @@ mod tests {
         assert!(fx.calls.contains(&"steer"), "{:?}", fx.calls);
         assert_eq!(d.state(), State::Steered);
         assert!(!d.supervisor().steer_retry_pending(), "nothing outstanding");
+    }
+
+    /// The inbound-first trigger: asked only in `Syncing` with a want,
+    /// injected the tick the gate opens, paced like the steer retry once an
+    /// attempt is made, and never asked again once the steer landed.
+    #[test]
+    fn the_inbound_first_steer_is_asked_only_while_a_wanted_load_runs() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            batches: 10_000,
+            inbound_permitted: true,
+            ..Default::default()
+        };
+        d.inject(t0, Event::StartRequested, &mut fx);
+        d.tick(at(t0, 0), &mut w, &mut fx);
+        assert_eq!(d.state(), State::Syncing);
+        // No want: the gate is never asked.
+        for ms in (100..2_000).step_by(100) {
+            let t = d.tick(at(t0, ms), &mut w, &mut fx);
+            assert!(!t.events.contains(&Event::InboundReady));
+        }
+        assert_eq!(w.inbound_reads, 0);
+
+        // Wanted, and held inside the effect: one attempt, then the pace.
+        d.inject(at(t0, 2_000), Event::SteerWantedAtStart, &mut fx);
+        fx.inbound_held = true;
+        let t = d.tick(at(t0, 2_100), &mut w, &mut fx);
+        assert!(t.events.contains(&Event::InboundReady), "{:?}", t.events);
+        assert_eq!(
+            fx.calls.iter().filter(|c| **c == "steer-inbound").count(),
+            1
+        );
+        for ms in (2_200..32_000).step_by(500) {
+            let t = d.tick(at(t0, ms), &mut w, &mut fx);
+            assert!(!t.events.contains(&Event::InboundReady), "paced at {ms}");
+        }
+        // A closed gate is not an attempt: nothing is spent on it.
+        w.inbound_permitted = false;
+        d.tick(at(t0, 32_200), &mut w, &mut fx);
+        assert_eq!(
+            fx.calls.iter().filter(|c| **c == "steer-inbound").count(),
+            1
+        );
+        // Open again, past the pace: the steer lands, the load goes on.
+        w.inbound_permitted = true;
+        fx.inbound_held = false;
+        let t = d.tick(at(t0, 32_300), &mut w, &mut fx);
+        assert!(t.events.contains(&Event::InboundReady));
+        assert!(d.supervisor().is_steered());
+        assert_eq!(d.state(), State::Syncing);
+        let reads = w.inbound_reads;
+        for ms in (32_400..70_000).step_by(500) {
+            d.tick(at(t0, ms), &mut w, &mut fx);
+        }
+        assert_eq!(w.inbound_reads, reads, "steered: nothing left to ask");
     }
 
     /// The retry tells the gates whether a steer that LANDED is in place

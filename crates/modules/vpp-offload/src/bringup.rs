@@ -983,6 +983,7 @@ pub fn bring_up(
         Arc::new(crate::mss_clamp::MssClamps::new(cfg.mss_clamps.clone())),
         sampler_dir,
         cfg.steer_at_start,
+        cfg.steer_inbound_first,
     ) {
         Ok(attached) => Ok(attached),
         // A supervision panic is the one failure that must NOT roll back.
@@ -1097,6 +1098,7 @@ fn finish(
     mss_clamps: Arc<crate::mss_clamp::MssClamps>,
     sampler_dir: crate::sampler::SamplerDir,
     steer_at_start: bool,
+    steer_inbound_first: bool,
 ) -> Result<Attached, String> {
     // --- startup.conf. Written before any process could read it, and
     // rewritten on every attach: it is a pure function of config, and
@@ -1658,6 +1660,7 @@ fn finish(
         if let Some(handle) = feed_session {
             runtime.feed_session(handle);
         }
+        runtime.steer_inbound_first(steer_inbound_first);
         if let Some(handle) = sampler_ports {
             runtime.publish_sampler_ports(handle);
         }
@@ -2086,6 +2089,7 @@ mod completeness_gate_tests {
             hugepages: None,
             require_table_complete: require,
             steer_at_start: false,
+            steer_inbound_first: false,
             steer_exempts: vec![],
             local_routes: vec![],
             local_routes6: vec![],

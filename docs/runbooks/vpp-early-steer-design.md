@@ -1,6 +1,7 @@
 # Design: steering a fresh VPP before its table is complete
 
-Status: **proposal, not built.** The go/no-go is the operator's call. This
+Status: **proposal, not built.** (A narrower case, steering `direction dst`
+ports first, is built: see [the last section](#a-different-case-steering-direction-dst-ports-first).) The go/no-go is the operator's call. This
 page sets out what the change would be, what it would cost, and what could
 go wrong.
 
@@ -244,3 +245,143 @@ If the operator wants it built regardless, the order would be:
 4. The hand-back default.
 5. The subset verify (6), with the FIB dump.
 6. A coverage gate (2).
+
+## A different case: steering `direction dst` ports first
+
+Status: **built, behind `steer-inbound-first on` (default `off`).** The
+proposal above stays rejected. This section is about a narrower one that
+needs none of its machinery.
+
+### Why it is a different case
+
+The proposal above steers a port whose rules match *any* destination
+(`direction src` or `both`, or a `v6-divert`, which matches frames, not
+addresses). Such a packet can need any route in the table, which is why
+it needed a hand-back default and every hazard that comes with one.
+
+A port steered `direction dst` diverts only packets whose
+**destination** is inside the allowlist: one IPv4 rule per allowlisted
+prefix, matching `dst`. Every packet VPP receives from such a port is
+forwarded by a route that overlaps an allowlisted prefix:
+- a route **inside** it: a more-specific from the route source, a
+  `local-prefix` host route;
+- a route **covering** it: the allowlisted prefix's own route, an
+  aggregate, the `fallback-default` 0/0 or a learned default;
+- or one VPP holds before the load starts: a `local-route` attached
+  prefix (installed at attach), delivered through VPP's own glean.
+
+Whatever the rest of the table holds cannot change the longest match for
+such a destination: any route that contains the address overlaps the
+allowlisted prefix that contains it. So once VPP holds every route that
+overlaps an allowlisted prefix, with the neighbours they resolve
+through, it forwards that port's traffic exactly as it will with the full
+table. No hand-back default, no frontier, and nothing goes through the
+kernel. On the reference deployment about three quarters of ingress
+packets arrive on its two transit ports, steered `direction dst`; its
+trunks are `direction both` and keep the full-table gate.
+
+### What it does
+
+1. **Order.** A fresh load sends the routes overlapping an allowlisted
+   prefix first: the pending map drains those before the rest
+   (`PendingMap::set_priority`). Neighbours and `local-route` attached
+   prefixes already go in before the first route.
+2. **Gate.** While a fresh VPP is still `Syncing` and steering is wanted
+   (`steer-at-start`, or a want a crash or swap carried over), the
+   inbound subset is ready when:
+   - the route mirror is attested: the completeness authority's word, or
+     the seeded fresh door, the same evidence the fresh hold releases on;
+   - the route source holds no neighbour change and no more route
+     changes than the first-steer hold's allowance, and the last drain
+     landed;
+   - no route overlapping an allowlisted prefix is still pending,
+     installing, unresolvable, withheld or refused, no unexempted
+     kernel-delivered subnet overlaps one, and no `mss-clamp vlan` is
+     missing.
+3. **Subset verify.** The verify's own probe: up to 64 installed routes
+   drawn from that subset, looked up exactly in VPP, each with a path on
+   an owned interface; plus one longest-match lookup per allowlisted
+   prefix, which must find a route with paths. It is kept apart from the
+   full verify's record, so it vouches for nothing else.
+4. **Steer.** Only ports whose plan diverts IPv4 by destination alone
+   steer, and only those rules: their `direction dst` diversions and
+   their keeps. A port with a `src` diversion waits. The link gate
+   applies as for every steer (a dark member carrying routes refuses
+   it). The steer goes through the supervisor, so every teardown removes
+   it as it removes any steer.
+5. **Then the full table.** The full verify runs when the load is done,
+   as before. If it passes, the ordinary steer adds everything else, the
+   trunks and the IPv6 diversions, through the first-steer hold. If it
+   fails, the teardown unsteers as for any failed verify. If it is
+   incomplete, the inbound rules stay and the rest waits as before.
+6. **Seen.** An `inbound_first_steered` event (routes installed, how
+   many overlap the allowlist, ports, time since the load began) and an
+   `inbound_first_verified` event when the full verify follows; status
+   shows the inbound-first state while the load runs.
+
+### Risks, and what covers each
+
+- **ICMP VPP originates toward a source** (TTL exceeded, IPv4
+  fragmentation needed). The source is outside the allowlist, so its
+  route may not be loaded yet. A `fallback-default` 0/0, or a learned
+  default, overlaps every allowlisted prefix and so loads first: VPP
+  sends the error toward the transit next hop, as it will with the full
+  table. Without a default, VPP drops the error until the table is in: a
+  traceroute misses a hop, and a sender relying on PMTUD toward an
+  allowlisted host whose egress MTU is smaller than the ingress port's
+  stalls for the window. TCP through an `mss-clamp vlan` is clamped in
+  VPP (the gate requires the clamp present).
+- **IPv6.** A `v6-divert` matches TCP and UDP frames by MAC and VLAN,
+  whatever their destination, so it can need any v6 route. The early
+  plan leaves every IPv6 rule out; it goes in with the full steer.
+- **`mss-clamp`.** Config validation (#430) judges a `direction dst`
+  port the same whenever it steers, and a missing `mss-clamp vlan` holds
+  the early steer as it holds the first steer.
+- **Steer guard and dark ports.** The early steer goes through the same
+  link gate; a dark member carrying routes refuses it.
+- **One-way fast paths.** The window moves inbound traffic for the
+  allowlist from the eBPF tier to VPP while the replies stay on the eBPF
+  tier. Neither tier passes through the kernel's conntrack when it
+  forwards, so this adds no split the steady state of a `direction dst`
+  port does not already have.
+- **A route unresolvable at that moment.** Inside an allowlisted prefix,
+  it holds the gate: traffic for it would follow a covering route the
+  wrong way, exactly hazard 1 above. Outside, it cannot carry this
+  port's traffic and does not hold it.
+- **Routes learned during the window.** A delta arrives in the pending
+  map and, overlapping the allowlist, drains first. The source's backlog
+  is held to the first-steer hold's allowance at the moment of the steer,
+  the same tolerance the full steer has.
+- **A steering change during the window.** Waiting for `Ready` would
+  leave a prefix just removed from the allowlist diverted for the rest of
+  the load. The change is taken at once: if the early rules already
+  divert exactly what the narrowed new target would, nothing moves;
+  otherwise they come off, the want stays, and the gate re-arms for the
+  new target.
+- **The full load fails.** A failed full verify or a phase timeout tears
+  down as it always has; the teardown removes the early rules first,
+  because the supervisor counts them as steered.
+- **The liveness budget.** From the early steer on, VPP carries traffic,
+  so the rest of the load runs under the steered API budget (1.5 s), not
+  the loading one (10 s), as a steered adoption's resync does. VPP's
+  main thread answers between route batches (at most 256 in flight), and
+  any answer counts as liveness; a main thread starved past 1.5 s is torn
+  down and the eBPF tier takes the traffic, the direction the budget is
+  meant to fail in. How close the reference deployment's loaded fresh
+  load comes to it is unmeasured.
+
+### With IPv4-first
+
+Since IPv4-first (#443) the full verify runs once VPP holds the IPv4
+table, and the IPv6 half of steering follows its own table. The early
+steer's gain is then the IPv4 part of the load: from the moment the
+subset is in to the moment IPv4 is.
+
+### What only a router with carrier can prove
+
+The lab's member ports have no carrier, so a dark member carrying routes
+refuses every steer there, early or not. The lab proves the order, the
+subset verify and the gate decisions, and the full-table rig shows when
+a `direction dst` port would be allowed to steer against when the full
+verify passes. That steered traffic is forwarded correctly during the
+window (and the ICMP behaviour above) needs a router with carrier.

@@ -64,6 +64,7 @@ pub mod feed;
 pub mod fence;
 pub mod fib_sync;
 pub mod handback;
+pub mod inbound;
 pub mod irq_guard;
 pub mod kernel_path;
 pub mod ledger_record;
@@ -120,6 +121,10 @@ pub struct VppOffloadConfig {
     /// `steer-at-start`: a configured `steer on` is a want from the start
     /// ([`crate::supervisor::Event::SteerWantedAtStart`]). Read at attach.
     pub steer_at_start: bool,
+    /// `steer-inbound-first`: a fresh load steers its `direction dst`
+    /// ports once VPP holds every route their traffic can match
+    /// ([`crate::inbound`]). Read at attach.
+    pub steer_inbound_first: bool,
     /// The address VPP's loopback holds; every member port is
     /// unnumbered to it.
     ///
@@ -335,6 +340,7 @@ impl VppOffloadConfig {
                 ModuleDirective::VppSteerCapacity(n) => out.steer_capacity = Some(*n),
                 ModuleDirective::VppRequireTableComplete(v) => out.require_table_complete = *v,
                 ModuleDirective::VppSteerAtStart(v) => out.steer_at_start = *v,
+                ModuleDirective::VppSteerInboundFirst(v) => out.steer_inbound_first = *v,
                 ModuleDirective::VppV6(v) => out.v6 = *v,
                 ModuleDirective::VppLoopbackAddress(p) => out.loopback_address = Some(*p),
                 ModuleDirective::VppLoopbackAddress6(a) => out.loopback_address6 = Some(*a),
@@ -505,6 +511,19 @@ impl VppOffloadConfig {
                 "the `local-route6` lines changed ({:?} → {:?}); the attached route and the \
                  interface it lands on are installed at attach — restart to apply",
                 self.local_routes6, new.local_routes6
+            ));
+        }
+        // Read at attach into the runtime. A reload that took it would
+        // report success while the running loop kept the old value, and
+        // turning it OFF is the one change an operator relies on.
+        if self.steer_inbound_first != new.steer_inbound_first {
+            let onoff = |v: bool| if v { "on" } else { "off" };
+            return Err(format!(
+                "`steer-inbound-first` changed ({} → {}); it is read at attach, so the running \
+                 daemon would keep the old value — restart to apply. `steer off` on the ports \
+                 takes steering off at any time, early or not",
+                onoff(self.steer_inbound_first),
+                onoff(new.steer_inbound_first)
             ));
         }
         // Restart-only for a different reason than everything above:
@@ -2783,6 +2802,7 @@ mod tests {
             hugepages: None,
             require_table_complete: true,
             steer_at_start: false,
+            steer_inbound_first: false,
             steer_exempts: vec![],
             local_routes: vec![],
             local_routes6: vec![],
@@ -2861,6 +2881,26 @@ mod tests {
         // The positive control: same value, no refusal. Without this the
         // test above passes just as well against a function that refuses
         // every reload.
+        on.restart_only_delta(&on.clone())
+            .expect("an unchanged directive is not a change");
+    }
+
+    /// `steer-inbound-first` is read at attach: a reload that changes it
+    /// is refused in both directions, never accepted over no change.
+    #[test]
+    fn toggling_steer_inbound_first_is_a_restart() {
+        let off = cfg(&[("eth4", 1, false)], 1_600_000);
+        let mut on = off.clone();
+        on.steer_inbound_first = true;
+        for (before, after, from, to) in [(&off, &on, "off", "on"), (&on, &off, "on", "off")] {
+            let e = before.restart_only_delta(after).expect_err("must refuse");
+            assert!(
+                e.contains("`steer-inbound-first` changed")
+                    && e.contains(&format!("({from} → {to})")),
+                "{e}"
+            );
+            assert!(e.contains("restart to apply"), "{e}");
+        }
         on.restart_only_delta(&on.clone())
             .expect("an unchanged directive is not a change");
     }

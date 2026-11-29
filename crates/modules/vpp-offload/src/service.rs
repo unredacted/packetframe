@@ -1368,6 +1368,28 @@ fn apply_steering(
     fx: &mut dyn crate::executor::Effects,
     req: &SteeringRequest,
 ) -> Result<(), String> {
+    // An inbound-first steer in place while a fresh VPP still loads
+    // (`Syncing`, steered): the change cannot wait for `Ready`, or a
+    // prefix just removed from the allowlist keeps being diverted for the
+    // rest of the load. The target is taken now; if the early rules
+    // divert exactly what the narrowed new target would, nothing changes.
+    // Otherwise they come off (the want stays), and the inbound-first gate
+    // re-arms for the new target and steers it once its routes are in.
+    if req.want_steer && driver.state() == State::Syncing && driver.supervisor().is_steered() {
+        runtime.retarget(req.targets.clone());
+        runtime.set_steer_exempts(req.scope.exempts.clone());
+        runtime.stage_drift_scope(req.scope.clone());
+        if runtime.steering_target_installed() {
+            return Ok(());
+        }
+        let t = driver.inject(Instant::now(), Event::InboundRetargeted, fx);
+        if let Some((_, why)) = t.outcome.failures.first() {
+            return Err(format!(
+                "the inbound-first steer could not be taken off for the new target: {why}"
+            ));
+        }
+        return Ok(());
+    }
     if let Some(why) = refusal(driver.state(), req.want_steer) {
         return Err(why);
     }

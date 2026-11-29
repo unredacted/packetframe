@@ -2243,6 +2243,76 @@ itemises them per direction (divert + keep counts against the free
 slots). The exemptions install on every steered port, so
 internet→gateway traffic stays kernel-side on the transit ports too.
 
+### steer-inbound-first: dst ports steer before the table is in
+
+A fresh VPP loads the whole table before anything steers, and on a full
+table that is minutes. A port steered `direction dst` does not need the
+whole table: its rules divert only packets whose destination is inside
+the allowlist, and those can match only a route that overlaps an
+allowlisted prefix (one inside it, one covering it such as the
+`fallback-default`, or a `local-route` VPP holds from attach). With
+`steer-inbound-first on`, such a port steers as soon as VPP holds all of
+those. The design and its risks are the last section of
+[the early-steer design](vpp-early-steer-design.md#a-different-case-steering-direction-dst-ports-first).
+
+```
+module vpp-offload
+  steer-at-start on
+  steer-inbound-first on
+  port eth2 cores 1 steer on direction dst
+  port eth3 cores 1 steer on direction dst
+  port eth4 cores 1 steer on direction both
+```
+
+What happens on a fresh load (a VPP swap, `packetframe vpp restart`, a
+crash, the start after a firmware upgrade):
+1. The routes overlapping a `direction dst` port's allowlist go to VPP
+   first.
+2. Once none of them is still to send, in flight, unresolvable or
+   withheld, the completeness authority (or the seeded fresh door)
+   attests the mirror, and the route source is caught up, the
+   `inbound_first_ready` event says so.
+3. A subset verify probes up to 64 of those routes and looks up each
+   allowlisted prefix; the link gate runs as for any steer. Then the
+   `direction dst` ports steer their IPv4 rules (`inbound_first_steered`,
+   and `steering_up` with `inbound_first=true`). A refusal is
+   `inbound_first_held`, retried every `STEER_RETRY_EVERY`.
+4. The load goes on. The full verify runs at its end
+   (`inbound_first_verified`, with `ready_ms` and `steered_ms`), and the
+   ordinary steer adds the `src` and `both` ports and every `v6-divert`
+   through the first-steer hold.
+
+It acts only on a steer already wanted: `steer-at-start on`, or the want
+a crash or a teardown carried over. It never steers a first attach on
+its own. A port with any `src` diversion (`direction src` or `both`)
+always waits for the full table, and so does all IPv6.
+
+While it waits, the `steering` row reads `steer-at-start: wanted, not in
+place; waiting for first convergence; inbound-first: …` with what holds
+it. Once steered, the `steering` row reads `inbound-first: IPv4 by
+destination steered on eth2, eth3; …` and the `fib-synced` row says how
+far into the load it steered and over how many routes; both are designed
+states, not pages.
+
+Things to know:
+- **The liveness budget tightens.** From the early steer to the end of
+  the load VPP carries traffic, so the API is judged by the steered
+  budget (1.5 s), not the loading one (10 s), as during a steered
+  adoption. A main thread starved long enough to miss that is torn down,
+  and the eBPF tier takes the traffic.
+- **ICMP errors VPP sends.** A source outside the allowlist may have no
+  route yet. With a `fallback-default` (or a learned default), which
+  loads first, the error leaves toward the transit next hop. Without one
+  it is dropped until the table is in: a traceroute through the router
+  misses a hop for the window.
+- **A dark member that carries routes** refuses the early steer as it
+  refuses any steer.
+- **A `reconfigure` during the window** is taken, not refused: if it
+  changes what the early rules divert, they come off and the ports steer
+  the new target once its routes are in.
+- **Rollback:** `steer-inbound-first off` and a restart. `steer off` on
+  the ports takes steering off at any time, early or not.
+
 ### Bridge neighbours: placed per neighbour from the FDB
 
 A next hop on a bridge VLAN — an IX peer on `br3998`, a service host on

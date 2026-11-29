@@ -5101,6 +5101,55 @@ impl ConvergenceEngine {
         }
     }
 
+    /// Drain the routes overlapping `destinations` before every other:
+    /// the inbound-first steer's order
+    /// ([`crate::sink::PendingMap::set_priority`]). Empty restores key
+    /// order.
+    pub fn set_inbound_first(&mut self, destinations: Vec<IpPrefix>) {
+        self.pending.set_priority(destinations);
+    }
+
+    /// Route ops still owed for prefixes overlapping `destinations`,
+    /// active or parked.
+    pub fn owed_within(&self, destinations: &[IpPrefix]) -> u64 {
+        self.pending.owed_within(destinations)
+    }
+
+    /// The ledger's routes overlapping `destinations`, by state.
+    pub fn subset_counts(&self, destinations: &[IpPrefix]) -> crate::sink::SubsetCounts {
+        self.ledger.subset_counts(destinations)
+    }
+
+    /// The inbound-first steer's subset verify
+    /// ([`crate::verify::verify_inbound`]). Kept out of `last_verify`: it
+    /// vouches for the subset only, and the first-steer hold reads that
+    /// record for the whole table.
+    pub fn run_inbound_verify(
+        &mut self,
+        destinations: &[IpPrefix],
+    ) -> Result<VerifyOutcome, EngineError> {
+        self.arm_timeout();
+        self.verify_seed = next_seed(self.verify_seed);
+        let seed = self.verify_seed;
+        let Some(t) = self.transport.as_mut() else {
+            return Err(EngineError::NotConnected);
+        };
+        match crate::verify::verify_inbound(
+            t,
+            &self.ledger,
+            &self.port_index,
+            destinations,
+            DEFAULT_SAMPLE,
+            seed,
+        ) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => {
+                self.disconnect();
+                Err(EngineError::Transport(e))
+            }
+        }
+    }
+
     /// Readback verification against a fresh random sample.
     pub fn run_verify(&mut self) -> Result<Verdict, EngineError> {
         self.run_verify_paths(false)
