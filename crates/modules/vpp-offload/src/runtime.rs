@@ -3206,10 +3206,11 @@ impl Runtime {
             // `want` is the authority's own count so the status row can
             // say how far along the dump is; 0 until its first report,
             // which the row words for separately.
-            inbound_first: c
-                .inbound
-                .as_ref()
-                .map(|i| i.status(std::time::Instant::now())),
+            inbound_first: c.inbound.as_ref().map(|i| {
+                let mut st = i.status(std::time::Instant::now());
+                st.holes = c.inbound_holes().map(|h| h.brief());
+                st
+            }),
             fresh_hold: c.fresh_hold.as_ref().map(|_| {
                 (
                     c.source.route_count(),
@@ -4079,6 +4080,24 @@ impl Core {
             .collect();
         inputs.mss_clamps_missing = self.engine.counts().mss_clamps_missing;
         crate::inbound::judge_subset(&inputs)
+    }
+
+    /// What the subset of a landed inbound-first steer lacks now
+    /// ([`crate::inbound::judge_holes`]), for the status.
+    fn inbound_holes(&self) -> Option<crate::inbound::InboundHold> {
+        let i = self.inbound.as_ref().filter(|i| i.steered.is_some())?;
+        let dests = &i.destinations;
+        crate::inbound::judge_holes(&crate::inbound::GateInputs {
+            attested: true,
+            subset: self.engine.subset_counts(dests),
+            unexempted: self
+                .engine
+                .unexempted_local()
+                .into_iter()
+                .filter(|p| crate::sink::overlaps_any(*p, dests))
+                .collect(),
+            ..Default::default()
+        })
     }
 
     /// A point in the load, for the inbound-first events.
@@ -6262,6 +6281,7 @@ impl Effects for EffectsView {
                 "refusing the inbound-first steer: {hold}"
             )));
         }
+        let mut sampled = 0usize;
         let refusal = match c.engine.run_inbound_verify(&dests) {
             Err(e) => Some(format!(
                 "the inbound-first subset verify could not ask VPP ({e})"
@@ -6275,6 +6295,7 @@ impl Effects for EffectsView {
                 v.mismatches.first()
             )),
             Ok(v) => {
+                sampled = v.sampled;
                 tracing::info!(
                     sampled = v.sampled,
                     subset = v.table,
@@ -6327,6 +6348,7 @@ impl Effects for EffectsView {
                         .field("load_ms", load_ms)
                         .field("routes", m.routes)
                         .field("inbound_routes", m.inbound_routes)
+                        .field("sampled", sampled as u64)
                         .emit();
                 }
             }

@@ -511,6 +511,19 @@ impl VppOffloadConfig {
                 self.local_routes6, new.local_routes6
             ));
         }
+        // Read at attach into the runtime. A reload that took it would
+        // report success while the running loop kept the old value, and
+        // turning it OFF is the one change an operator relies on.
+        if self.steer_inbound_first != new.steer_inbound_first {
+            let onoff = |v: bool| if v { "on" } else { "off" };
+            return Err(format!(
+                "`steer-inbound-first` changed ({} → {}); it is read at attach, so the running \
+                 daemon would keep the old value — restart to apply. `steer off` on the ports \
+                 takes steering off at any time, early or not",
+                onoff(self.steer_inbound_first),
+                onoff(new.steer_inbound_first)
+            ));
+        }
         // Restart-only for a different reason than everything above:
         // VPP has never heard of this directive. What is fixed is the
         // WIRING — the attach sequence installs or withholds the
@@ -2853,6 +2866,26 @@ mod tests {
         // The positive control: same value, no refusal. Without this the
         // test above passes just as well against a function that refuses
         // every reload.
+        on.restart_only_delta(&on.clone())
+            .expect("an unchanged directive is not a change");
+    }
+
+    /// `steer-inbound-first` is read at attach: a reload that changes it
+    /// is refused in both directions, never accepted over no change.
+    #[test]
+    fn toggling_steer_inbound_first_is_a_restart() {
+        let off = cfg(&[("eth4", 1, false)], 1_600_000);
+        let mut on = off.clone();
+        on.steer_inbound_first = true;
+        for (before, after, from, to) in [(&off, &on, "off", "on"), (&on, &off, "on", "off")] {
+            let e = before.restart_only_delta(after).expect_err("must refuse");
+            assert!(
+                e.contains("`steer-inbound-first` changed")
+                    && e.contains(&format!("({from} → {to})")),
+                "{e}"
+            );
+            assert!(e.contains("restart to apply"), "{e}");
+        }
         on.restart_only_delta(&on.clone())
             .expect("an unchanged directive is not a change");
     }

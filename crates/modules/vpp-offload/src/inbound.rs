@@ -81,6 +81,7 @@ impl InboundFirst {
                 .refused
                 .clone()
                 .or_else(|| self.waiting.as_ref().map(InboundHold::brief)),
+            holes: None,
         }
     }
 }
@@ -95,6 +96,10 @@ pub struct InboundFirstStatus {
     /// Steered this far into the load, over this many inbound routes.
     pub steered: Option<(Duration, u64)>,
     pub waiting: Option<String>,
+    /// Once steered: what the subset lacks NOW, read at every publish
+    /// ([`judge_holes`]). The gate passed at the steer; this is what keeps
+    /// the status from vouching for the subset after it stopped holding.
+    pub holes: Option<String>,
 }
 
 /// Why the inbound-first steer must wait.
@@ -221,6 +226,23 @@ pub fn judge_source(i: &GateInputs) -> Option<InboundHold> {
     None
 }
 
+/// What makes a steered subset unsound after the steer: a route in it
+/// unresolvable or withheld, or an unexempted kernel-delivered subnet in
+/// it. Not what is owed or in flight, which ordinary churn produces and
+/// the next drain takes.
+pub fn judge_holes(i: &GateInputs) -> Option<InboundHold> {
+    let settled = GateInputs {
+        owed: 0,
+        subset: SubsetCounts {
+            installing: 0,
+            ..i.subset
+        },
+        mss_clamps_missing: 0,
+        ..i.clone()
+    };
+    judge_subset(&settled)
+}
+
 /// The gate's legs over the routes overlapping the allowlist.
 pub fn judge_subset(i: &GateInputs) -> Option<InboundHold> {
     if i.subset.unresolvable > 0 || i.subset.withheld > 0 {
@@ -319,6 +341,22 @@ mod tests {
         let mut i = ready();
         i.mss_clamps_missing = 1;
         assert_eq!(judge(&i), Some(InboundHold::MssClampMissing(1)));
+    }
+
+    #[test]
+    fn holes_ignore_churn_but_not_what_cannot_forward() {
+        let mut i = ready();
+        i.owed = 7;
+        i.subset.installing = 3;
+        assert_eq!(judge_holes(&i), None, "churn the next drain takes");
+        i.subset.unresolvable = 1;
+        assert!(matches!(judge_holes(&i), Some(InboundHold::Holes { .. })));
+        let mut i = ready();
+        i.unexempted = vec![IpPrefix::V4 {
+            addr: [192, 0, 2, 0],
+            prefix_len: 24,
+        }];
+        assert!(judge_holes(&i).is_some());
     }
 
     #[test]

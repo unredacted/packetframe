@@ -1820,6 +1820,14 @@ impl StatusSnapshot {
                     )),
                 )
             }
+            FibSync::NeverVerified if self.steered && self.inbound_holes().is_some() => (
+                HealthState::Unhealthy,
+                Some(format!(
+                    "direction dst ports steered inbound-first, and the allowlist's routes no \
+                     longer hold: {}",
+                    self.inbound_holes().expect("checked above")
+                )),
+            ),
             FibSync::NeverVerified if self.steered => (
                 HealthState::Unhealthy,
                 Some("traffic steered into an unverified FIB".into()),
@@ -2523,8 +2531,22 @@ impl StatusSnapshot {
     /// keys on it, then says what it is waiting for.
     /// How far into the load an inbound-first steer landed, and over how
     /// many inbound routes, while the load it belongs to runs.
+    ///
+    /// `None` once the subset has a hole: the steer was sound when it
+    /// landed, and stops being vouched for the moment it is not.
     fn inbound_steered(&self) -> Option<(std::time::Duration, u64)> {
-        self.inbound_first.as_ref().and_then(|i| i.steered)
+        self.inbound_first
+            .as_ref()
+            .filter(|i| i.holes.is_none())
+            .and_then(|i| i.steered)
+    }
+
+    /// What a landed inbound-first steer's subset lacks now, if anything.
+    fn inbound_holes(&self) -> Option<&str> {
+        self.inbound_first
+            .as_ref()
+            .filter(|i| i.steered.is_some())
+            .and_then(|i| i.holes.as_deref())
     }
 
     fn steering_wanted_at_start(&self) -> (HealthState, Option<String>) {
@@ -5673,6 +5695,7 @@ mod tests {
             waiting: Some(
                 "12 route(s) overlapping the allowlist still to send, 0 in flight".into(),
             ),
+            holes: None,
         };
         let mut snap = snap_of(&sup, &led, api, FibSync::NeverVerified, ports_up());
         snap.inbound_first = Some(waiting.clone());
@@ -5716,6 +5739,17 @@ mod tests {
             msg.contains("eth2, eth3") && msg.contains("full verify"),
             "{msg}"
         );
+
+        // A hole in the subset after the steer revokes the exemption,
+        // and the row names it.
+        let mut holed = snap.clone();
+        if let Some(i) = holed.inbound_first.as_mut() {
+            i.holes = Some("1 unresolvable and 0 withheld route(s) overlap the allowlist".into());
+        }
+        let fib = row(&holed, SUBSYS_FIB);
+        assert_eq!(fib.state, HealthState::Unhealthy);
+        assert!(fib.message.unwrap().contains("unresolvable"));
+        assert_eq!(holed.report().overall, HealthState::Unhealthy);
 
         // Steered before a verify WITHOUT an inbound-first steer is still
         // the page it always was.
