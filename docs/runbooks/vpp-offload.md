@@ -370,7 +370,7 @@ packetframe vpp mss-clamp              # the MSS clamps VPP holds
 
 | view | source | answers while VPP's main thread is busy? |
 |---|---|---|
-| summary, interfaces, errors, buffers, memory | VPP's stats segment (shared memory, `stats.sock` in VPP's runtime directory) | yes |
+| summary, interfaces, errors, buffers, memory | VPP's stats segment: shared memory, mapped from VPP's own descriptor in `/proc/<pid>/fd`; `stats.sock` in VPP's runtime directory when that cannot be opened | yes (through `stats.sock` the handshake waits on the main thread, up to 5 s) |
 | runtime | `show runtime` over the binary API (`cli_inband`); the per-node counters are in the stats segment only under `statseg { per-node-counters on }`, which PacketFrame does not set | no: it waits behind a table load, up to 5 s |
 | fib | `show ip fib summary` and `show ip6 fib summary` over the binary API | no |
 | mss-clamp | `mss_clamp_get` over the binary API; needs VPP's mss_clamp plugin | no |

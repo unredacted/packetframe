@@ -4,8 +4,10 @@
 //! Sources, in order of preference:
 //! - VPP's stats segment ([`packetframe_vpp_offload::statseg`]) for
 //!   interfaces, errors, buffers, heaps and per-thread loop figures. It is
-//!   shared memory, so reading it costs VPP nothing, and it is answered
-//!   while VPP's main thread is busy (a table load).
+//!   shared memory, mapped from VPP's own descriptor in `/proc/<pid>/fd`,
+//!   so reading it asks nothing of VPP and answers while VPP's main
+//!   thread is busy (a table load). The stats socket is the fallback; its
+//!   handshake waits on that main thread.
 //! - The binary API (`cli_inband`, `mss_clamp_get`) for what the segment
 //!   does not hold: per-node runtime (only in the segment under `statseg
 //!   { per-node-counters on }`, which PacketFrame does not set), FIB route
@@ -299,8 +301,11 @@ pub struct Sample {
     pub buffers: BTreeMap<String, (u64, u64, u64)>,
     /// heap → (total, used, free).
     pub heaps: BTreeMap<String, (u64, u64, u64)>,
-    /// Indexed by thread, 0 being the main thread.
+    /// Indexed by thread, 0 being the main thread; past the last thread
+    /// it holds VPP's padding, not a thread.
     pub vector_rate: Vec<u64>,
+    /// `/sys/num_worker_threads`: threads 1..=workers are workers.
+    pub workers: u64,
     /// The main thread's utime + stime, in clock ticks.
     pub main_cpu_ticks: Option<u64>,
 }
@@ -337,9 +342,13 @@ impl Sample {
             names: s.names("/if/names").map(<[_]>::to_vec).unwrap_or_default(),
             rx: s.combined_total("/if/rx").unwrap_or_default(),
             tx: s.combined_total("/if/tx").unwrap_or_default(),
+            // One row indexed by thread (`vlib/stats/init.c` writes
+            // `counters[0][thread]`), validated one longer than VPP has
+            // threads; `workers` says how many of it are real.
             vector_rate: s
                 .simple_total("/sys/vector_rate_per_worker")
                 .unwrap_or_default(),
+            workers: s.scalar("/sys/num_worker_threads").unwrap_or(0),
             ..Default::default()
         };
         for c in IF_SIMPLE {
@@ -408,7 +417,13 @@ impl Vpp {
     fn read_segment(&self) -> Result<Snapshot, String> {
         #[cfg(target_os = "linux")]
         {
-            let m = statseg::connect(&self.stats_socket, TIMEOUT).map_err(|e| e.to_string())?;
+            // `locate` checked `pid` is the VPP on record; a VPP that
+            // restarted since has no such pid, or a new boottime.
+            let m = match statseg::open_process(self.pid as u32) {
+                Ok(m) => m,
+                Err(direct) => statseg::connect(&self.stats_socket, TIMEOUT)
+                    .map_err(|e| format!("{direct}; {e}"))?,
+            };
             statseg::read(&m, wanted).map_err(|e| e.to_string())
         }
         #[cfg(not(target_os = "linux"))]
@@ -474,9 +489,11 @@ impl Vpp {
     fn runtime(&self, interval: Duration, all: bool) -> Result<RuntimeView, String> {
         use packetframe_vpp_offload::show_runtime;
         let mut t = self.transport(&["cli_inband", "cli_inband_reply"])?;
+        let a = show_runtime::parse(&Self::cli(&mut t, "show runtime")?);
+        // After the first reply, not before: a busy main thread can hold
+        // that request for seconds the counter delta does not cover.
         let cpu0 = main_thread_ticks(self.pid);
         let start = Instant::now();
-        let a = show_runtime::parse(&Self::cli(&mut t, "show runtime")?);
         std::thread::sleep(interval);
         let b = show_runtime::parse(&Self::cli(&mut t, "show runtime")?);
         let secs = start.elapsed().as_secs_f64();
@@ -676,7 +693,13 @@ fn summary(vpp: &Vpp, a: &Sample, b: &Sample) -> Summary {
         rx_miss_per_sec: total_rate(a, b, "rx-miss", secs),
         rx_no_buf_per_sec: total_rate(a, b, "rx-no-buf", secs),
         main_thread_cpu_pct: cpu_pct(a.main_cpu_ticks, b.main_cpu_ticks, secs),
-        worker_vectors_per_call: b.vector_rate.iter().skip(1).copied().collect(),
+        worker_vectors_per_call: b
+            .vector_rate
+            .iter()
+            .skip(1)
+            .take(usize::try_from(b.workers).unwrap_or(0))
+            .copied()
+            .collect(),
         buffers_used: used,
         buffers_total: total,
         heap_used: heap.map(|h| h.1),
@@ -1495,8 +1518,9 @@ mod tests {
         values.insert("/sys/boottime".into(), Value::Scalar(1_700_000_000));
         values.insert(
             "/sys/vector_rate_per_worker".into(),
-            Value::Simple(vec![vec![0, 12, 3]]),
+            Value::Simple(vec![vec![0, 12, 3, 0]]),
         );
+        values.insert("/sys/num_worker_threads".into(), Value::Scalar(2));
         values.insert(
             "/node/errors".into(),
             Value::Simple(vec![vec![0, 7 * scale, 0], vec![0, 3 * scale, 0]]),
@@ -1645,6 +1669,20 @@ mod tests {
         );
         // One line per item, nothing wraps into prose.
         assert!(lines.iter().all(|l| l.len() < 80), "{text}");
+    }
+
+    /// VPP validates the per-thread row one longer than it has threads,
+    /// so a VPP with no workers still has a second element: padding.
+    #[test]
+    fn a_vpp_without_workers_shows_no_workers_row() {
+        let (mut a, mut b) = pair();
+        for s in [&mut a, &mut b] {
+            s.vector_rate = vec![1, 0];
+            s.workers = 0;
+        }
+        let s = summary(&vpp(), &a, &b);
+        assert!(s.worker_vectors_per_call.is_empty());
+        assert!(!render_summary(&s).contains("workers"));
     }
 
     #[test]

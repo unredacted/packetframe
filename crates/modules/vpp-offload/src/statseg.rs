@@ -79,6 +79,13 @@ pub trait Memory {
     /// The aligned 8-byte word at `off`; `None` outside the segment or
     /// misaligned.
     fn u64_at(&self, off: usize) -> Option<u64>;
+    /// [`Memory::u64_at`] as an acquire load: for the header's
+    /// `in_progress`, which VPP clears with a release store
+    /// (`vlib_stats_segment_unlock`), so the directory it published is
+    /// visible to reads after this one.
+    fn u64_acquire(&self, off: usize) -> Option<u64> {
+        self.u64_at(off)
+    }
 }
 
 impl Memory for [u8] {
@@ -272,9 +279,16 @@ impl<M: Memory + ?Sized> Seg<'_, M> {
     fn wait_idle(&self) -> Result<u64, StatsError> {
         let start = Instant::now();
         loop {
-            let epoch = self.word(OFF_EPOCH)?;
-            if self.word(OFF_IN_PROGRESS)? == 0 {
-                return Ok(epoch);
+            // `in_progress` first, acquiring: VPP bumps the epoch before
+            // its release store clears the flag, so the epoch read after
+            // it is the one that update left.
+            if self
+                .mem
+                .u64_acquire(OFF_IN_PROGRESS)
+                .ok_or(StatsError::Truncated)?
+                == 0
+            {
+                return self.word(OFF_EPOCH);
             }
             if start.elapsed() > BUSY_WAIT {
                 return Err(StatsError::Busy(BUSY_WAIT));
@@ -283,7 +297,11 @@ impl<M: Memory + ?Sized> Seg<'_, M> {
         }
     }
 
+    /// The seqlock's closing check. The fence keeps every read of the
+    /// snapshot before these two, so an update that overlapped any of
+    /// them shows here as a moved epoch or a set flag.
     fn unchanged_since(&self, epoch: u64) -> bool {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         matches!(
             (self.mem.u64_at(OFF_EPOCH), self.mem.u64_at(OFF_IN_PROGRESS)),
             (Some(e), Some(0)) if e == epoch
@@ -489,13 +507,14 @@ pub fn socket_from_startup_conf(startup_conf: &str) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{connect, Mapping};
+pub use linux::{connect, open_process, Mapping};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{Memory, StatsError};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     /// The segment, mapped read-only.
@@ -512,12 +531,25 @@ mod linux {
             self.len
         }
         fn u64_at(&self, off: usize) -> Option<u64> {
+            Some(self.atomic(off)?.load(Ordering::Relaxed))
+        }
+        fn u64_acquire(&self, off: usize) -> Option<u64> {
+            Some(self.atomic(off)?.load(Ordering::Acquire))
+        }
+    }
+
+    impl Mapping {
+        /// The word at `off` as an atomic: VPP writes this memory
+        /// concurrently, and only atomic loads are ordered against its
+        /// release store. Loads only, of a lock-free 8-byte atomic, so a
+        /// read-only mapping is fine.
+        fn atomic(&self, off: usize) -> Option<&AtomicU64> {
             if !off.is_multiple_of(8) || off.checked_add(8)? > self.len {
                 return None;
             }
-            // SAFETY: in bounds and aligned (the mapping is page-aligned),
-            // and volatile because VPP writes this memory concurrently.
-            Some(unsafe { std::ptr::read_volatile(self.ptr.add(off) as *const u64) })
+            // SAFETY: in bounds and 8-aligned (the mapping is
+            // page-aligned), and the mapping outlives the reference.
+            Some(unsafe { AtomicU64::from_ptr(self.ptr.add(off) as *mut u64) })
         }
     }
 
@@ -599,6 +631,47 @@ mod linux {
             path: path.display().to_string(),
             msg,
         })?;
+        map(&fd, path)
+    }
+
+    /// The memfd VPP names its segment with (`vlib/stats/init.c`), as
+    /// `/proc/<pid>/fd` shows it.
+    const MEMFD_LINK: &str = "/memfd:stat segment";
+
+    /// Map the segment straight from VPP's own descriptor table,
+    /// `/proc/<pid>/fd`, with nothing asked of VPP. The stats socket's
+    /// descriptor comes from VPP's main thread, which a route load can
+    /// keep busy past any timeout worth waiting; this path needs only
+    /// the ptrace-read access root has. The caller has checked that
+    /// `pid` is the VPP it means.
+    pub fn open_process(pid: u32) -> Result<Mapping, StatsError> {
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}/fd"));
+        let entries = std::fs::read_dir(&dir).map_err(|e| StatsError::Socket {
+            path: dir.display().to_string(),
+            msg: e.to_string(),
+        })?;
+        for entry in entries.flatten() {
+            let Ok(link) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let link = link.to_string_lossy();
+            if link != MEMFD_LINK && !link.starts_with(&format!("{MEMFD_LINK} ")) {
+                continue;
+            }
+            let file = std::fs::File::open(entry.path()).map_err(|e| StatsError::Socket {
+                path: entry.path().display().to_string(),
+                msg: e.to_string(),
+            })?;
+            return map(&OwnedFd::from(file), &entry.path());
+        }
+        Err(StatsError::Socket {
+            path: dir.display().to_string(),
+            msg: format!("no {MEMFD_LINK} descriptor"),
+        })
+    }
+
+    /// Map the whole segment behind `fd` read-only.
+    fn map(fd: &OwnedFd, path: &Path) -> Result<Mapping, StatsError> {
         // SAFETY: fstat into a zeroed struct.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
