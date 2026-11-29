@@ -3673,6 +3673,14 @@ fn a_fresh_convergence_holds_verify_until_the_authority_confirms_the_table() {
     );
     let handle = std::sync::Arc::new(TableCompleteness::new());
     rt.require_table_complete(handle.clone());
+    // Every check the hold asks the authority for.
+    let asks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    {
+        let asks = asks.clone();
+        handle.set_check_requester(move || {
+            asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
 
     let mut d = Driver::new();
     let mut now = Instant::now();
@@ -3713,6 +3721,13 @@ fn a_fresh_convergence_holds_verify_until_the_authority_confirms_the_table() {
         d.state(),
         State::Syncing,
         "holding IS the fix: no verify, no teardown, VPP untouched"
+    );
+    // VPP held all of the (empty) mirror for the whole window: the hold
+    // asked the authority once, not once a tick.
+    assert_eq!(
+        asks.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "one ask per state of the mirror, however many passes it lasts"
     );
     drop((obs, fx));
 

@@ -4609,6 +4609,19 @@ and do not page on it — the state before this hold existed was seven
 kill-respawn cycles in 31 s over an empty table (w7), and a restart
 re-enters the same dump from zero.
 
+The FRR authority reads its upstreams on an interval (`integrity-authority
+frr ... interval`), and the hold releases on a reading. So it does not
+wait out that interval once VPP has caught up:
+the moment VPP holds everything the mirror does and the route source has
+nothing queued, the hold asks the authority for a check now, and again
+whenever the mirror has changed since it last asked (a feed trickling
+its last routes), never twice within 10 s, because a check walks FRR's
+whole table. While the mirror stays as it was, a check that said no
+leaves the rest to the interval. `fresh_hold_released` counts the asks (`authority_asked`). The
+`birdc` authority is not asked early: it has no reading of bird's own
+upstreams, so a partly loaded bird and a mirror filling from it can agree
+on a count, and only its interval spaces those checks out.
+
 Over a mirror the fast-path seeded from a whole route ledger (after a
 reboot, say), the hold does not wait for the upstreams: [the seeded
 fresh door](#a-fresh-vpp-and-a-seeded-mirror) releases it once VPP holds
@@ -5665,7 +5678,9 @@ CPU and little else.
 start to the hold's release. `source_wait_ms` is the part of it during
 which VPP already held everything the mirror did and the hold waited on
 the route source or its authority: a cold start's dump, or a seed's
-replay until the authority vouches for the mirror. The rest is the load
+replay until the authority vouches for the mirror. Since 0.6.7 the hold asks the FRR authority
+for a check as soon as VPP has caught up, so this no longer includes
+most of the authority's interval (`authority_asked` counts the asks). The rest is the load
 itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
 the limit, and a large `sender_wait_ms` a starved sender. `drain_ms` is
 the part the supervision thread spent sending the table, and
@@ -5673,7 +5688,6 @@ the part the supervision thread spent sending the table, and
 them: `load_ms` well above `drain_ms` is time outside the drain, and an
 `api_wait_ms` far above `vpp_main_cpu_ms + vpp_main_wait_ms` is VPP
 neither running nor runnable while the sender waited on it.
-
 
 **Release** (`cores_released`), with `reason`:
 - `loaded`: VPP left `Syncing` with its table;
