@@ -32,10 +32,9 @@
 //! convergence budget was measured separately (gate 0b, 40.32 s of 60 s)
 //! by a bench driving the same engine, not by this module.
 //!
-//! **Stats-segment gauges** are deliberately absent rather than stubbed:
-//! they need a shared-memory parser that does not exist, and a field
-//! reporting "unavailable" forever would be a shim for a hypothetical
-//! state.
+//! **Stats-segment reads** ([`statseg`]) serve the CLI (`packetframe
+//! vpp`, the VPP lines of `packetframe status`); the daemon's own gauges
+//! do not read the segment.
 //!
 //! MCAM steering is real ([`steer`] plans, [`ntuple`] installs and reads
 //! back), and [`Module::reconfigure`] turns it on and off under a
@@ -80,8 +79,10 @@ pub mod runtime;
 pub mod sampler;
 pub mod schedule;
 pub mod service;
+pub mod show_runtime;
 pub mod sink;
 pub mod startup_conf;
+pub mod statseg;
 pub mod status;
 pub mod steer;
 pub mod supervisor;

@@ -68,12 +68,14 @@ pub struct GlobalConfig {
     pub log_level: LogLevel,
     pub bpffs_root: PathBuf,
     pub state_dir: PathBuf,
-    /// Pause between per-iface attaches during `packetframe run` to let
-    /// each link settle before the next attach touches the driver. See
-    /// SPEC.md §11.8, on some drivers (rvu-nicpf observed) XDP attach
-    /// briefly bounces the link, and attaching two bridge slaves of the
-    /// same bridge inside one STP reconvergence window can trigger an
-    /// L2 loop. Default 2s. `0s` disables.
+    /// How long an attach during `packetframe run` waits for an earlier
+    /// one's link to settle. See SPEC.md §11.8, on some drivers
+    /// (rvu-nicpf observed) XDP attach briefly bounces the link, and
+    /// attaching two bridge slaves of the same bridge inside one STP
+    /// reconvergence window can trigger an L2 loop. So it spaces the
+    /// ports of one bridge, and follows an attach that disturbed its link;
+    /// other attaches do not wait (fast-path's `attach_pace`). Default 2s.
+    /// `0s` disables.
     #[serde(with = "duration_seconds_serde")]
     pub attach_settle_time: Duration,
     /// `event-log <path>|off`: where the persistent event log lives

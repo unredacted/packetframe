@@ -284,6 +284,31 @@ whether the offload is working — so a crash-looping *unsteered* VPP is
 `Degraded` (the eBPF tier has the traffic) while a *steered* VPP that
 cannot forward is `Unhealthy`.
 
+While VPP runs, `packetframe status` ends with what it is doing, from a
+one-second sample of VPP's stats segment (`packetframe vpp` prints the
+same block; see [Everyday inspection commands](#everyday-inspection-commands)):
+
+```text
+VPP: pid 23456, up 3h (1.0s sample)
+  eth2         steered  rx 412 kpps 3.10 Gb/s  tx 398 kpps 2.95 Gb/s
+  eth3         off      rx 0 pps 0 b/s  tx 0 pps 0 b/s
+  drops        2/s, rx-miss 0/s, no-buf 0/s
+  main thread  4% CPU
+  workers      3, 0 vectors/call
+  buffers      2048 of 220752 in use (1%)
+  main heap    459M of 1.0G used (45%)
+```
+
+One row per port vpp-offload gave VPP, with the rates of that port's VPP
+interface; its VLAN sub-interfaces have rows of their own in
+`packetframe vpp interfaces`. `drops`, `rx-miss` and `no-buf` are summed over every VPP
+interface: `rx-miss` is the NIC's ring overflowing because a worker did
+not keep up, `no-buf` is VPP out of buffers. `workers` is each worker's
+recent vectors per call, VPP's own load figure: it nears 256 as a worker
+saturates. `main thread` is VPP's main thread's CPU over the sample; it
+runs the binary API and route loads, not packets. With VPP not running
+the block is one line saying why.
+
 For the Prometheus surface, the `packetframe_vpp_*` gauges land in the
 same textfile as the fast-path counters:
 
@@ -325,6 +350,38 @@ the second is the table having outgrown the box.
 
 ## Everyday inspection commands
 
+`packetframe vpp` reads what VPP is doing without changing anything.
+Never `clear interfaces`, `clear errors` or `clear runtime` on a
+forwarding box to get a rate: every other reader of those counters
+loses theirs. These commands take two reads `--interval` apart (1 s by
+default) instead.
+
+```bash
+packetframe vpp                        # the summary `packetframe status` also prints
+packetframe vpp interfaces             # per interface: packets and bits/s each way, drops, punt, rx-miss, no-buf, errors
+packetframe vpp errors --interval 10s  # VPP's non-zero error counters by node, with their rate
+packetframe vpp runtime                # per thread: core, loops/s, vectors/call, main-thread CPU; per node: vectors/s
+packetframe vpp buffers                # buffer pools: in use, cached, free
+packetframe vpp memory                 # VPP's heaps, its stats segment, the hugepage pool
+packetframe vpp fib                    # routes per table and family
+packetframe vpp mss-clamp              # the MSS clamps VPP holds
+```
+
+`--json` prints the same data for scripts. Where each view reads from:
+
+| view | source | answers while VPP's main thread is busy? |
+|---|---|---|
+| summary, interfaces, errors, buffers, memory | VPP's stats segment: shared memory, mapped from VPP's own descriptor in `/proc/<pid>/fd`; `stats.sock` in VPP's runtime directory when that cannot be opened | yes (through `stats.sock` the handshake waits on the main thread, up to 5 s) |
+| runtime | `show runtime` over the binary API (`cli_inband`); the per-node counters are in the stats segment only under `statseg { per-node-counters on }`, which PacketFrame does not set | no: it waits behind a table load, up to 5 s |
+| fib | `show ip fib summary` and `show ip6 fib summary` over the binary API | no |
+| mss-clamp | `mss_clamp_get` over the binary API; needs VPP's mss_clamp plugin | no |
+
+The main thread's CPU is read from `/proc`. `interfaces` names each
+interface's port: `eth2 steered`, `eth2 sub-if` for a VLAN
+sub-interface, `hand-back` for the IPv6 hand-back path. The `runtime`
+view's `clocks` column is VPP's own average since it started (or since
+someone ran `clear runtime`); its rates are over the interval.
+
 ```bash
 # Is VPP the process we think it is?
 cat /var/lib/packetframe/state/vpp-offload.json | jq '{vpp_pid, vpp_start_ticks, steer_rules}'
@@ -356,7 +413,7 @@ vppctl -s /run/packetframe/vpp/api.sock.cli show ip fib summary
 # used to receive-and-drop diverts to the VF) — these counters are
 # where it went. Worth reading before the first steer: flood absorbed
 # by poll-mode workers is CPU the canary should account for.
-vppctl -s /run/packetframe/vpp/api.sock.cli show interface
+packetframe vpp interfaces --interval 10s
 ```
 
 ```bash
@@ -2219,13 +2276,12 @@ which the PF counters never see. Measured on the primary (w25,
 carried ~261 MB/s — same wire, different ledger.
 
 The counters to trust while steered: `packetframe_vpp_*` gauges and
-`vppctl show interface` for the offloaded share; kernel counters for
-the exempt/kernel-side residual. Two-sample rate check:
+`packetframe vpp interfaces` for the offloaded share; kernel counters
+for the exempt/kernel-side residual. A rate per VPP interface over 10 s,
+without clearing VPP's counters:
 
 ```sh
-vppctl -s /run/packetframe/vpp/api.sock.cli show interface \
-  | tr -d '\r' | awk '/^octeon/{i=$1} /tx bytes/{print i, $NF}'
-# wait 10s, run again; delta/10 = B/s per VPP interface
+packetframe vpp interfaces --interval 10s
 ```
 
 ### Tunnel-bound destinations MUST be steer-exempted
@@ -5673,8 +5729,31 @@ Measured on the lab, a fresh VPP respawned over a full mirror:
 the sender changed nothing under softirq (35.4 s against 37.1 s), and
 moving it from the start made an idle load 12.9 s. Under softirq the load
 now takes about the two threads' CPU time added together, about twice
-VPP's alone: the sender's own CPU (about 25 µs a route) is what is left
-to win.
+VPP's alone, so the sender's own CPU is what is left to win.
+
+**The sender's cost per route.** VPP's API socket writes every reply with
+its own `write()`, so a sender blocked reading the next reply wakes once
+a route: in kernel socket code more than in its own, and on a core shared
+with VPP's main thread each wake is a switch away from VPP. From 0.6.7
+the sender writes a window of requests in one `write()`, reads every
+reply already in the socket in one `read()`, and, with at least 64
+requests in flight and no reply waiting, sleeps up to 1 ms before reading
+instead of waking per reply. The sleep is fitted to how many replies each
+wake finds and falls to nothing when replies keep up on their own, so it
+cannot leave VPP without work queued. Measured on the lab, a fresh VPP
+respawned over a synthetic full table of 1.36M routes:
+
+| | Idle: load | sender CPU | VPP main CPU | Softirq: load | sender CPU | VPP main CPU |
+|---|---|---|---|---|---|---|
+| 0.6.6 | 50.8 s | 33.7 s | 43.5 s | 142.7 s | 62.4 s | 70.0 s |
+| 0.6.7 | 42.9 s | 16.1 s | 37.7 s | 65.9 s | 18.6 s | 41.4 s |
+
+The sender woke 0.49 times a route idle and 0.99 under softirq before,
+0.07 and 0.06 after. Under softirq, where the two threads share VPP's
+main core, both threads' CPU nearly doubled before at the same
+instructions per cycle: the extra was the switching itself, not memory
+pressure, and it is mostly gone. An idle load is now VPP's main thread's
+CPU and little else.
 
 **Reading `fresh_hold_released`.** `load_ms` runs from the fresh resync's
 start to the hold's release. `source_wait_ms` is the part of it during
@@ -5682,7 +5761,13 @@ which VPP already held everything the mirror did and the hold waited on
 the route source or its authority: a cold start's dump, or a seed's
 replay until the authority vouches for the mirror. The rest is the load
 itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
-the limit, and a large `sender_wait_ms` a starved sender.
+the limit, and a large `sender_wait_ms` a starved sender. `drain_ms` is
+the part the supervision thread spent sending the table, and
+`api_wait_ms` the part of that blocked on VPP's replies or sleeping for
+them: `load_ms` well above `drain_ms` is time outside the drain, and an
+`api_wait_ms` far above `vpp_main_cpu_ms + vpp_main_wait_ms` is VPP
+neither running nor runnable while the sender waited on it.
+
 
 **Release** (`cores_released`), with `reason`:
 - `loaded`: VPP left `Syncing` with its table;
