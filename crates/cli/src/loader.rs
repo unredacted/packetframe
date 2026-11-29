@@ -281,17 +281,29 @@ fn run_with(config: Config, config_path: &Path) -> Result<(), RunError> {
 /// operator's own checks would let it: no daemon is running (positive
 /// evidence of absence, the same test `detach` applies), no breaker
 /// trip flag (checked before this), and a VPP on record that the next
-/// start can adopt under this config (`--keep-vpp`'s preflight). Any of
-/// those failing refuses the start as before, with the reason.
+/// start can adopt under this config (`--keep-vpp`'s preflight; with no
+/// VPP on record there is nothing to keep, and nothing is refused). Any
+/// of those failing refuses the start as before, with the reason.
+///
+/// The trigger is the pins or a tc attachment record: a teardown that
+/// could not remove a tc filter keeps its record for a retry, and the
+/// next start retries it rather than attaching over the old filter.
 ///
 /// A crash loop stays bounded by the unit's start limit; each round
 /// costs the fast path the same brief detach a restart does.
 #[cfg(all(target_os = "linux", feature = "fast-path"))]
 fn clear_pins_of_a_gone_daemon(config: &Config, config_path: &Path) -> Result<(), String> {
     let bpffs_root = &config.global.bpffs_root;
-    let fast_path = packetframe_fast_path::pin::has_existing_pins(bpffs_root);
+    let state_dir = &config.global.state_dir;
+    // The tc attachment records as well as the pins: a teardown that
+    // could not remove a tc filter keeps its record for a retry, and a
+    // start that looked only at pins would attach over the old filter
+    // and overwrite the only record of it.
+    let fast_path = packetframe_fast_path::pin::has_existing_pins(bpffs_root)
+        || packetframe_fast_path::tc_links::file_path(state_dir).exists();
     #[cfg(feature = "guard")]
-    let guard = packetframe_guard::pin::has_existing_pins(bpffs_root);
+    let guard = packetframe_guard::pin::has_existing_pins(bpffs_root)
+        || packetframe_guard::tc_links::file_path(state_dir).exists();
     #[cfg(not(feature = "guard"))]
     let guard = false;
     if !fast_path && !guard {
@@ -301,15 +313,18 @@ fn clear_pins_of_a_gone_daemon(config: &Config, config_path: &Path) -> Result<()
         fast_path,
         guard,
         bpffs_root = %bpffs_root.display(),
-        "pins from a prior invocation are still in place; clearing them as \
+        state_dir = %state_dir.display(),
+        "pins or tc attachments from a prior invocation are still in place; clearing them as \
          `packetframe detach --keep-vpp` would, then attaching afresh"
     );
     detach_as(Some(config_path), false, true, false, DetachCaller::Start).map_err(|e| {
         format!(
-            "pins from a prior invocation are still under {} and clearing them as \
-             `packetframe detach --keep-vpp` would was refused or failed: {e}. Run \
-             `packetframe detach --all` (or `--keep-vpp`) by hand before starting",
-            bpffs_root.display()
+            "pins or tc attachments from a prior invocation are still in place (under {} \
+             and {}) and clearing them as `packetframe detach --keep-vpp` would was refused \
+             or failed: {e}. Run `packetframe detach --all` (or `--keep-vpp`) by hand \
+             before starting",
+            bpffs_root.display(),
+            state_dir.display()
         )
     })
 }
@@ -2537,14 +2552,25 @@ fn detach_as(
 
     // Checked before anything is torn down, so a refusal leaves the box
     // exactly as the stop left it.
+    //
+    // A start clearing a gone daemon's pins skips the preflight when no
+    // VPP is on record: there is nothing to keep, and the refusal ("no
+    // vpp-offload record") would strand a daemon whose VPP never came up
+    // (degraded mode) or was released, every start meeting the same pins.
+    // An operator's `--keep-vpp` still refuses, since it promises a VPP.
     #[cfg(feature = "vpp-offload")]
-    if keep_vpp {
-        keep_vpp_preflight(parsed.as_ref(), &state_dir)?;
-        let vpp_on_record = packetframe_vpp_offload::resources::ResourceState::load(&state_dir)
+    let vpp_on_record = if keep_vpp {
+        let on_record = packetframe_vpp_offload::resources::ResourceState::load(&state_dir)
             .map_err(|e| format!("vpp state: {e}"))?
             .is_some();
-        drop_ledger_keeping_vpp(drop_ledger, vpp_on_record)?;
-    }
+        if on_record || caller == DetachCaller::Operator {
+            keep_vpp_preflight(parsed.as_ref(), &state_dir)?;
+        }
+        drop_ledger_keeping_vpp(drop_ledger, on_record)?;
+        on_record
+    } else {
+        false
+    };
     // `--keep-vpp` is a restart: every other module goes, whatever the
     // config declares. Scoping it to the edited config would leave a
     // module the edit removed — a guard's egress filters, say — installed
@@ -2645,7 +2671,7 @@ fn detach_as(
     // the config with the vpp-offload section cut off, scoped with
     // `--config` — correct, and easy to get wrong at 3 a.m.
     #[cfg(feature = "vpp-offload")]
-    let vpp_disposition = match vpp_detach(all, config_has_vpp, keep_vpp) {
+    let vpp_disposition = match vpp_detach(all, config_has_vpp, keep_vpp, vpp_on_record) {
         VppDetach::Keep => {
             tracing::info!(
                 "vpp-offload left running (--keep-vpp): VPP, its VFs, hugepages and MCAM \
@@ -2655,8 +2681,8 @@ fn detach_as(
         }
         VppDetach::Nothing => {
             tracing::info!(
-                "--keep-vpp with no vpp-offload configured and no VPP on record: nothing to \
-                 leave running; the wan-egress rules stay for the next start"
+                "--keep-vpp with no VPP on record: nothing to leave running; the wan-egress \
+                 rules stay for the next start"
             );
             "none"
         }
@@ -2852,8 +2878,10 @@ enum VppDetach {
     /// `--keep-vpp`: left running for the next start to adopt, whatever
     /// `--all` says.
     Keep,
-    /// `--keep-vpp` on a config without the offload, which its preflight
-    /// lets through only with no VPP on record: nothing to leave running.
+    /// `--keep-vpp` with no VPP on record: a config without the offload
+    /// (its preflight lets that through only with none on record), or a
+    /// start clearing a gone daemon's pins whose VPP never came up or was
+    /// released. Nothing to leave running.
     Nothing,
     TearDown,
     /// A scoped detach whose config does not declare the module.
@@ -2861,8 +2889,8 @@ enum VppDetach {
 }
 
 #[cfg(feature = "vpp-offload")]
-fn vpp_detach(all: bool, config_has_vpp: bool, keep_vpp: bool) -> VppDetach {
-    if keep_vpp && config_has_vpp {
+fn vpp_detach(all: bool, config_has_vpp: bool, keep_vpp: bool, vpp_on_record: bool) -> VppDetach {
+    if keep_vpp && config_has_vpp && vpp_on_record {
         VppDetach::Keep
     } else if keep_vpp {
         VppDetach::Nothing
@@ -2943,16 +2971,38 @@ mod keep_vpp_tests {
     #[test]
     fn keep_vpp_overrides_all_and_the_config() {
         for all in [false, true] {
-            assert_eq!(vpp_detach(all, true, true), VppDetach::Keep, "all={all}");
             assert_eq!(
-                vpp_detach(all, false, true),
+                vpp_detach(all, true, true, true),
+                VppDetach::Keep,
+                "all={all}"
+            );
+            assert_eq!(
+                vpp_detach(all, false, true, false),
+                VppDetach::Nothing,
+                "all={all}"
+            );
+            // A start clearing a gone daemon's pins whose VPP never came
+            // up: configured, nothing on record, nothing claimed kept.
+            assert_eq!(
+                vpp_detach(all, true, true, false),
                 VppDetach::Nothing,
                 "all={all}"
             );
         }
-        assert_eq!(vpp_detach(true, false, false), VppDetach::TearDown);
-        assert_eq!(vpp_detach(false, true, false), VppDetach::TearDown);
-        assert_eq!(vpp_detach(false, false, false), VppDetach::OutOfScope);
+        for on_record in [false, true] {
+            assert_eq!(
+                vpp_detach(true, false, false, on_record),
+                VppDetach::TearDown
+            );
+            assert_eq!(
+                vpp_detach(false, true, false, on_record),
+                VppDetach::TearDown
+            );
+            assert_eq!(
+                vpp_detach(false, false, false, on_record),
+                VppDetach::OutOfScope
+            );
+        }
     }
 
     fn conf(vlans: &str, vpp: bool) -> Config {
