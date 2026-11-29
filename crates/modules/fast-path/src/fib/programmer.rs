@@ -1287,6 +1287,11 @@ pub struct FibProgrammer {
     /// bump into a use-after-reclaim misroute. Slots leak (bounded by
     /// churn during the wedge) instead — strictly the safer failure.
     cache_publish_wedged: bool,
+    /// Whether [`Self::write_fib_entries`] batches its writes. Cleared for
+    /// good the first time the kernel refuses a batch outright (a kernel
+    /// without `BPF_MAP_UPDATE_BATCH` for LPM tries), after which it
+    /// writes one entry per syscall, as every write did before.
+    batched_fib_writes: bool,
 
     // --- Proactive resolve (Phase 3.9 fix) ---
     /// Handle to the NeighborResolver. Every newly-allocated nexthop
@@ -1386,6 +1391,37 @@ pub struct FibProgrammer {
     /// ([`packetframe_common::fib::FeedSession::mark_seed_whole`]). `None`
     /// in harnesses and without a second tier.
     feed_session: Option<Arc<packetframe_common::fib::FeedSession>>,
+}
+
+/// A recompute's FIB write, between [`FibProgrammer::recompute_prepare`]
+/// and [`FibProgrammer::recompute_finish`].
+struct FibWrite {
+    prefix: IpPrefix,
+    value: FibValue,
+    /// The nexthops `value` holds references to, to release if the write
+    /// fails.
+    allocated_ips: Vec<IpAddr>,
+    /// The record's installed value and nexthops before, to reclaim once
+    /// the write lands.
+    prior: Option<(FibValue, Vec<IpAddr>)>,
+}
+
+/// What [`FibProgrammer::recompute_prepare`] left to do.
+enum Prepared {
+    /// Nothing to write; the recompute's outcome.
+    Settled(Result<(), ProgrammerError>),
+    Write(FibWrite),
+}
+
+/// One route of a seed chunk, between its advertisements going in and its
+/// FIB write landing ([`FibProgrammer::flush_seed_writes`]).
+struct SeededRoute {
+    prefix: IpPrefix,
+    /// The first error its advertisements, or a recompute that needed no
+    /// write, met.
+    error: Option<ProgrammerError>,
+    /// It queued a FIB write.
+    writes_fib: bool,
 }
 
 /// A seed being applied: the validated ledger, how far in, and what it
@@ -1611,6 +1647,7 @@ impl FibProgrammer {
                 cache_enabled: false,
                 cache_generation: 1,
                 cache_publish_wedged: false,
+                batched_fib_writes: true,
                 neigh_handle,
                 reprobe: HashMap::new(),
                 reprobe_losses: 0,
@@ -1654,6 +1691,10 @@ impl FibProgrammer {
     /// as a `Resync` would leave it: the live session's re-advertisements
     /// mark them seen, and its `InitiationComplete` GCs the rest.
     pub fn set_seed(&mut self, ledger: RouteLedger) {
+        // Room for the whole table up front, rather than rehashing the
+        // mirror over and over as it grows a route at a time.
+        self.routes_v4.reserve(ledger.counts.v4.prefixes as usize);
+        self.routes_v6.reserve(ledger.counts.v6.prefixes as usize);
         self.seed = Some(PendingSeed {
             cursor: ledger.seed_cursor(),
             ledger,
@@ -1662,6 +1703,13 @@ impl FibProgrammer {
             failed: 0,
             first_error: None,
         });
+    }
+
+    /// Write each seeded FIB entry with its own syscall instead of in
+    /// batches, as on a kernel without batched LPM updates. For harnesses,
+    /// which check both ways write the same FIB.
+    pub fn set_batched_fib_writes(&mut self, on: bool) {
+        self.batched_fib_writes = on;
     }
 
     /// Report the seed's progress (and the start's outcome, which the
@@ -2047,16 +2095,35 @@ impl FibProgrammer {
         self.seeding = false;
     }
 
+    /// Each route is applied as a route event's recompute would apply it,
+    /// except that its FIB write waits for the chunk's others and they go
+    /// to the kernel together ([`Self::write_fib_entries`]): one syscall
+    /// per family per chunk instead of one per route, which was half of a
+    /// full-table seed's time. Nothing reads the mirror between a route's
+    /// write being prepared and committed but the chunk itself, and
+    /// commits, second-tier announcements and failure accounting keep
+    /// seed order.
     fn seed_chunk_inner(&mut self) {
         let Some(mut p) = self.seed.take() else {
             return;
         };
+        let mut routes: Vec<SeededRoute> = Vec::with_capacity(SEED_CHUNK);
+        let mut writes: Vec<(FibWrite, bool)> = Vec::with_capacity(SEED_CHUNK);
+        let mut queued: HashSet<IpPrefix> = HashSet::with_capacity(SEED_CHUNK);
+        let mut whole = false;
         for _ in 0..SEED_CHUNK {
             let Some(route) = p.ledger.next_seed_route(&mut p.cursor) else {
-                self.finish_seed(p);
-                return;
+                whole = true;
+                break;
             };
             let prefix = route.prefix;
+            if queued.contains(&prefix) {
+                // A prefix the record names twice: its first write lands and
+                // is committed before the second is prepared over it, as one
+                // after the other they always were.
+                self.flush_seed_writes(&mut p, &mut routes, &mut writes);
+                queued.clear();
+            }
             let mut error = None;
             for a in route.adverts {
                 match self.seed_advertisement(prefix, a) {
@@ -2067,18 +2134,65 @@ impl FibProgrammer {
                     }
                 }
             }
+            let mut writes_fib = false;
             if self.lookup_mirror(&prefix).is_some() {
-                if let Err(e) = self.recompute_fib_entry(prefix) {
+                let held = self.holds_slot(&prefix);
+                match self.recompute_prepare(prefix) {
+                    Prepared::Settled(outcome) => {
+                        if let Err(e) = self.recompute_done(prefix, held, outcome) {
+                            error.get_or_insert(e);
+                        }
+                    }
+                    Prepared::Write(w) => {
+                        queued.insert(prefix);
+                        writes.push((w, held));
+                        writes_fib = true;
+                    }
+                }
+            }
+            routes.push(SeededRoute {
+                prefix,
+                error,
+                writes_fib,
+            });
+        }
+        self.flush_seed_writes(&mut p, &mut routes, &mut writes);
+        if whole {
+            self.finish_seed(p);
+        } else {
+            self.seed = Some(p);
+        }
+    }
+
+    /// Write the FIB entries `writes` holds, then finish each route of
+    /// `routes` in seed order: commit or unwind its write, and count it
+    /// failed if anything it needed failed. Empties both.
+    fn flush_seed_writes(
+        &mut self,
+        p: &mut PendingSeed,
+        routes: &mut Vec<SeededRoute>,
+        writes: &mut Vec<(FibWrite, bool)>,
+    ) {
+        let entries: Vec<(IpPrefix, FibValue)> =
+            writes.iter().map(|(w, _)| (w.prefix, w.value)).collect();
+        let mut wrote = self.write_fib_entries(&entries).into_iter();
+        let mut writes = writes.drain(..);
+        for r in routes.drain(..) {
+            let mut error = r.error;
+            if r.writes_fib {
+                let (w, held) = writes.next().expect("one write per route that queued one");
+                let wrote = wrote.next().expect("one outcome per write");
+                let outcome = self.recompute_finish(w, wrote);
+                if let Err(e) = self.recompute_done(r.prefix, held, outcome) {
                     error.get_or_insert(e);
                 }
             }
             if let Some(e) = error {
                 p.failed += 1;
                 p.first_error
-                    .get_or_insert_with(|| format!("{prefix:?}: {e}"));
+                    .get_or_insert_with(|| format!("{:?}: {e}", r.prefix));
             }
         }
-        self.seed = Some(p);
     }
 
     /// Insert one seeded advertisement, unseen. Never over an existing
@@ -4070,6 +4184,17 @@ impl FibProgrammer {
     fn recompute_fib_entry(&mut self, prefix: IpPrefix) -> Result<(), ProgrammerError> {
         let held = self.holds_slot(&prefix);
         let outcome = self.recompute_fib_entry_inner(prefix);
+        self.recompute_done(prefix, held, outcome)
+    }
+
+    /// What every recompute ends with, however its FIB write went out:
+    /// `held` is whether `prefix` held a slot before it began.
+    fn recompute_done(
+        &mut self,
+        prefix: IpPrefix,
+        held: bool,
+        outcome: Result<(), ProgrammerError>,
+    ) -> Result<(), ProgrammerError> {
         if outcome.is_ok() {
             self.recompute_owed.remove(&prefix);
         } else {
@@ -4104,6 +4229,21 @@ impl FibProgrammer {
     }
 
     fn recompute_fib_entry_inner(&mut self, prefix: IpPrefix) -> Result<(), ProgrammerError> {
+        match self.recompute_prepare(prefix) {
+            Prepared::Settled(outcome) => outcome,
+            Prepared::Write(w) => {
+                let wrote = self.write_fib_entry(&w.prefix, w.value);
+                self.recompute_finish(w, wrote)
+            }
+        }
+    }
+
+    /// A recompute up to its FIB write (steps 1–4): the write it needs, or
+    /// its outcome when it needs none (a teardown, an unchanged set, or a
+    /// failed allocation). Nothing is committed to the mirror until
+    /// [`Self::recompute_finish`], so a seed can batch the writes of many
+    /// prefixes between the two.
+    fn recompute_prepare(&mut self, prefix: IpPrefix) -> Prepared {
         // 1. Compute the desired sorted, deduplicated NH set, restricted
         // to advertisements at the maximum local-pref tier present on
         // this prefix. This preserves operator-encoded BGP preferences
@@ -4122,18 +4262,18 @@ impl FibProgrammer {
                     .map(|adv| adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF))
                     .max()
                     .unwrap_or(DEFAULT_LOCAL_PREF);
-                let mut set: BTreeSet<IpAddr> = BTreeSet::new();
+                let mut set: Vec<IpAddr> = Vec::new();
                 let mut origin = None;
                 for adv in rec.advertisements.values() {
                     if adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF) != max_lp {
                         continue;
                     }
-                    for nh in &adv.nexthops {
-                        set.insert(*nh);
-                    }
+                    set.extend_from_slice(&adv.nexthops);
                     origin = origin.or(adv.origin_asn);
                 }
-                (set.into_iter().collect(), origin)
+                set.sort_unstable();
+                set.dedup();
+                (set, origin)
             }
             None => (Vec::new(), None),
         };
@@ -4166,13 +4306,13 @@ impl FibProgrammer {
             ) {
                 (Some(kept), _) => kept,
                 (None, Some(rec)) => (rec.fib_value, rec.nexthop_ips),
-                (None, None) => return Ok(()),
+                (None, None) => return Prepared::Settled(Ok(())),
             };
             if let Err(e) = self.delete_fib_entry(&prefix) {
                 // Still installed, so still holding its slot, its debt
                 // (the caller owes it) and the IDs it points at.
                 self.undeleted[family_index(&prefix)].insert(prefix, installed);
-                return Err(e);
+                return Prepared::Settled(Err(e));
             }
             // Grace-deferred even though the LPM entry is gone: with
             // the destination cache, an in-flight invocation that
@@ -4193,7 +4333,7 @@ impl FibProgrammer {
             // checkable rather than hopeful: a second removal path would
             // be a route the second tier keeps forwarding after this one
             // stopped.
-            return Ok(());
+            return Prepared::Settled(Ok(()));
         }
 
         // 3. No-change shortcut: identical NH set already installed.
@@ -4202,7 +4342,7 @@ impl FibProgrammer {
             .map(|r| (r.fib_value, r.nexthop_ips.clone()));
         let unchanged = matches!(&prior_state, Some((_, ips)) if *ips == desired_nhs);
         if unchanged {
-            return Ok(());
+            return Prepared::Settled(Ok(()));
         }
 
         // 4. Allocate the new FibValue.
@@ -4218,7 +4358,7 @@ impl FibProgrammer {
                     for done in &allocated_ips {
                         let _ = self.unregister(*done);
                     }
-                    return Err(e);
+                    return Prepared::Settled(Err(e));
                 }
             }
         }
@@ -4234,14 +4374,35 @@ impl FibProgrammer {
                     for ip in &allocated_ips {
                         let _ = self.unregister(*ip);
                     }
-                    return Err(e);
+                    return Prepared::Settled(Err(e));
                 }
             }
         };
+        Prepared::Write(FibWrite {
+            prefix,
+            value: new_fib_value,
+            allocated_ips,
+            prior: prior_state,
+        })
+    }
 
-        // 5. Write through; unwind the new allocation if the write
-        // fails so the error path leaves no lingering refcounts.
-        if let Err(e) = self.write_fib_entry(&prefix, new_fib_value) {
+    /// A recompute from its FIB write's outcome on (steps 5–6): unwind the
+    /// allocation if `wrote` failed, else commit the mirror and tell the
+    /// second tier.
+    fn recompute_finish(
+        &mut self,
+        w: FibWrite,
+        wrote: Result<(), ProgrammerError>,
+    ) -> Result<(), ProgrammerError> {
+        let FibWrite {
+            prefix,
+            value: new_fib_value,
+            allocated_ips,
+            prior: prior_state,
+        } = w;
+        // 5. Unwind the new allocation if the write failed, so the error
+        // path leaves no lingering refcounts.
+        if let Err(e) = wrote {
             if new_fib_value.kind == FIB_KIND_ECMP {
                 self.free_ecmp_group(new_fib_value.idx);
             }
@@ -4430,7 +4591,7 @@ impl FibProgrammer {
 
     // --- FIB map ops ---
 
-    // The two functions below are the ONLY places the FIB LPM tries
+    // The three functions below are the ONLY places the FIB LPM tries
     // are mutated, which makes them the destination cache's generation
     // choke points: every successful insert/remove bumps the global
     // generation (invalidating all cached entries) BEFORE any caller
@@ -4461,6 +4622,67 @@ impl FibProgrammer {
             self.bump_cache_generation();
         }
         result
+    }
+
+    /// [`Self::write_fib_entry`] for many entries, in order, with one
+    /// `BPF_MAP_UPDATE_BATCH` per family where the kernel has it, and one
+    /// generation bump for all that landed: like the single write's, it
+    /// comes before any caller can reclaim what an entry replaced. One
+    /// outcome per entry, in `entries`' order.
+    fn write_fib_entries(
+        &mut self,
+        entries: &[(IpPrefix, FibValue)],
+    ) -> Vec<Result<(), ProgrammerError>> {
+        let mut at4 = Vec::new();
+        let mut keys4 = Vec::new();
+        let mut vals4 = Vec::new();
+        let mut at6 = Vec::new();
+        let mut keys6 = Vec::new();
+        let mut vals6 = Vec::new();
+        for (i, (prefix, value)) in entries.iter().enumerate() {
+            match prefix {
+                IpPrefix::V4 { addr, prefix_len } => {
+                    at4.push(i);
+                    keys4.push(LpmKey::new(u32::from(*prefix_len), *addr));
+                    vals4.push(*value);
+                }
+                IpPrefix::V6 { addr, prefix_len } => {
+                    at6.push(i);
+                    keys6.push(LpmKey::new(u32::from(*prefix_len), *addr));
+                    vals6.push(*value);
+                }
+            }
+        }
+        let mut out: Vec<Option<Result<(), ProgrammerError>>> =
+            (0..entries.len()).map(|_| None).collect();
+        let wrote4 = insert_all(
+            &mut self.fib_v4,
+            &mut self.batched_fib_writes,
+            &keys4,
+            &vals4,
+            "FIB_V4",
+        );
+        for (i, r) in at4.into_iter().zip(wrote4) {
+            out[i] = Some(r);
+        }
+        let wrote6 = insert_all(
+            &mut self.fib_v6,
+            &mut self.batched_fib_writes,
+            &keys6,
+            &vals6,
+            "FIB_V6",
+        );
+        for (i, r) in at6.into_iter().zip(wrote6) {
+            out[i] = Some(r);
+        }
+        let out: Vec<Result<(), ProgrammerError>> = out
+            .into_iter()
+            .map(|r| r.expect("an outcome for every entry"))
+            .collect();
+        if out.iter().any(Result::is_ok) {
+            self.bump_cache_generation();
+        }
+        out
     }
 
     /// Remove `prefix` from the FIB trie.
@@ -4655,6 +4877,57 @@ impl FibProgrammer {
             }
         }
     }
+}
+
+/// Insert `keys[i] → values[i]` into `trie` for every `i`, in order, as
+/// few syscalls as the kernel allows: one batch, while `*batched` holds,
+/// and one entry at a time after the kernel refuses a batch outright. One
+/// outcome per key. An entry a batch stops at is written alone, which
+/// gives it its own outcome and tells a bad entry from a kernel without
+/// batches.
+fn insert_all<K: aya::Pod>(
+    trie: &mut LpmTrie<MapData, K, FibValue>,
+    batched: &mut bool,
+    keys: &[LpmKey<K>],
+    values: &[FibValue],
+    map: &'static str,
+) -> Vec<Result<(), ProgrammerError>> {
+    use std::os::fd::AsFd;
+    let single = |trie: &mut LpmTrie<MapData, K, FibValue>, i: usize| {
+        trie.insert(&keys[i], values[i], 0)
+            .map_err(|e| ProgrammerError::MapWrite(format!("{map} insert: {e}")))
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    let mut i = 0;
+    while i < keys.len() {
+        if !*batched {
+            out.extend((i..keys.len()).map(|j| single(trie, j)));
+            break;
+        }
+        let fd = trie.map().fd().as_fd();
+        match crate::fib::map_batch::update(fd, &keys[i..], &values[i..]) {
+            Ok(()) => {
+                out.extend((i..keys.len()).map(|_| Ok(())));
+                break;
+            }
+            Err((n, e)) => {
+                out.extend((0..n).map(|_| Ok(())));
+                i += n;
+                let alone = single(trie, i);
+                if n == 0 && alone.is_ok() && crate::fib::map_batch::maybe_unsupported(&e) {
+                    *batched = false;
+                    info!(
+                        map,
+                        error = %e,
+                        "the kernel refuses batched FIB writes; writing one entry per syscall"
+                    );
+                }
+                out.push(alone);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Encode an `IpPrefix` to the `(is_v4, addr-padded-to-16, plen)`

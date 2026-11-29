@@ -187,6 +187,59 @@ fn open_lpm_v4(path: &Path) -> LpmTrie<MapData, [u8; 4], FibValue> {
     LpmTrie::try_from(Map::LpmTrie(map_data)).expect("LpmTrie try_from")
 }
 
+/// FIB_V4 through a descriptor without write access (`BPF_OBJ_GET` with
+/// `BPF_F_RDONLY`), so every write the programmer makes through it, one
+/// entry or a batch, fails in the kernel with `EPERM` while its other
+/// maps take writes as usual.
+fn open_lpm_v4_read_only(path: &Path) -> LpmTrie<MapData, [u8; 4], FibValue> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct ObjGet {
+        pathname: u64,
+        bpf_fd: u32,
+        file_flags: u32,
+    }
+    const BPF_OBJ_GET: libc::c_long = 7;
+    const BPF_F_RDONLY: u32 = 1 << 3;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("pin path");
+    let attr = ObjGet {
+        pathname: c.as_ptr() as u64,
+        bpf_fd: 0,
+        file_flags: BPF_F_RDONLY,
+    };
+    // SAFETY: a valid `bpf_attr` for BPF_OBJ_GET; `c` outlives the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_OBJ_GET,
+            &attr as *const ObjGet,
+            std::mem::size_of::<ObjGet>(),
+        )
+    };
+    assert!(
+        fd >= 0,
+        "BPF_OBJ_GET read-only: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: a descriptor the kernel just returned, owned by nothing else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    LpmTrie::try_from(Map::LpmTrie(MapData::from_fd(fd).expect("from_fd"))).expect("LpmTrie")
+}
+
+/// How [`ProgrammerHarness::seeded_with`]'s programmer writes a seed's FIB
+/// entries.
+#[derive(Debug, Clone, Copy)]
+enum SeedWrites {
+    /// In batches, as the daemon does.
+    Batched,
+    /// One syscall per entry, as on a kernel without batched updates.
+    OneAtATime,
+    /// Batched or not, into a FIB_V4 that refuses every write
+    /// ([`open_lpm_v4_read_only`]).
+    V4Refused { batched: bool },
+}
+
 fn open_lpm_v6(path: &Path) -> LpmTrie<MapData, [u8; 16], FibValue> {
     let map_data = MapData::from_pin(path).expect("LpmTrie from_pin");
     LpmTrie::try_from(Map::LpmTrie(map_data)).expect("LpmTrie try_from")
@@ -430,10 +483,28 @@ impl ProgrammerHarness {
         Arc<RecordingSink>,
         packetframe_fast_path::fib::route_ledger::SharedLedgerStatus,
     ) {
+        Self::seeded_with(seed, completeness, feed_session, SeedWrites::Batched)
+    }
+
+    /// [`Self::with_seed_and_tier`], writing the seed's FIB entries as
+    /// `writes` says.
+    fn seeded_with(
+        seed: Option<packetframe_fast_path::fib::route_ledger::RouteLedger>,
+        completeness: Option<Arc<packetframe_common::fib::TableCompleteness>>,
+        feed_session: Option<Arc<packetframe_common::fib::FeedSession>>,
+        writes: SeedWrites,
+    ) -> (
+        Self,
+        Arc<RecordingSink>,
+        packetframe_fast_path::fib::route_ledger::SharedLedgerStatus,
+    ) {
         let pins = PinDirs::setup();
         let ebpf = load_and_pin(&pins);
         let nexthops: Array<MapData, NexthopEntry> = open_array(&pins.path("NEXTHOPS"));
-        let fib_v4 = open_lpm_v4(&pins.path("FIB_V4"));
+        let fib_v4 = match writes {
+            SeedWrites::Batched | SeedWrites::OneAtATime => open_lpm_v4(&pins.path("FIB_V4")),
+            SeedWrites::V4Refused { .. } => open_lpm_v4_read_only(&pins.path("FIB_V4")),
+        };
         let fib_v6 = open_lpm_v6(&pins.path("FIB_V6"));
         let ecmp_groups: Array<MapData, EcmpGroup> = open_array(&pins.path("ECMP_GROUPS"));
         let shutdown = CancellationToken::new();
@@ -453,6 +524,11 @@ impl ProgrammerHarness {
         // The scope the harness's authority attests under, when it has one.
         let scope = completeness.as_ref().map(|_| ledger::SCOPE.to_string());
         programmer.set_second_tier(completeness, feed_session.clone(), scope);
+        programmer.set_batched_fib_writes(match writes {
+            SeedWrites::Batched => true,
+            SeedWrites::OneAtATime => false,
+            SeedWrites::V4Refused { batched } => batched,
+        });
         if let Some(seed) = seed {
             programmer.set_seed(seed);
             if let Some(h) = &feed_session {
@@ -3076,6 +3152,13 @@ fn a_failed_peer_down_recompute_is_owed_until_it_reconciles() {
 /// offset 16 of `seccomp_data`, which holds on both CI architectures.
 fn fail_bpf_map_deletes_on_this_thread() {
     const BPF_MAP_DELETE_ELEM: u32 = 3;
+    fail_bpf_cmd_on_this_thread(BPF_MAP_DELETE_ELEM, libc::EPERM);
+}
+
+/// Make every `bpf(cmd, ...)` this thread makes fail with `errno` (see
+/// [`fail_bpf_map_deletes_on_this_thread`]). Filters stack: each call
+/// adds a command, and none can be lifted.
+fn fail_bpf_cmd_on_this_thread(cmd: u32, errno: i32) {
     const OFF_NR: u32 = 0;
     const OFF_ARG0_LO: u32 = 16;
     let stmt = |code: u32, k: u32| libc::sock_filter {
@@ -3095,10 +3178,10 @@ fn fail_bpf_map_deletes_on_this_thread() {
         stmt(load, OFF_NR),
         jeq(libc::SYS_bpf as u32, 0, 3),
         stmt(load, OFF_ARG0_LO),
-        jeq(BPF_MAP_DELETE_ELEM, 0, 1),
+        jeq(cmd, 0, 1),
         stmt(
             libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            libc::SECCOMP_RET_ERRNO | errno as u32,
         ),
         stmt(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW),
     ];
@@ -4121,6 +4204,74 @@ mod ledger {
 
     pub fn now_unix() -> u64 {
         packetframe_fast_path::fib::route_ledger::now_unix()
+    }
+
+    /// One advertisement from [`PEER`].
+    pub fn advert(path_id: Option<u32>, local_pref: u32, nexthops: &[IpAddr]) -> LedgerAdvert {
+        LedgerAdvert {
+            peer: PEER,
+            path_id,
+            local_pref: Some(local_pref),
+            nexthops: nexthops.to_vec(),
+        }
+    }
+
+    /// A record wider than one seed chunk: every IPv4 prefix from /24 to
+    /// /32 in the three documentation /24s, nested inside one another, and
+    /// 3,000 IPv6 /48s, with single nexthops, an ECMP pair in one
+    /// advertisement, and two local-pref tiers across two; plus one prefix
+    /// the record names twice.
+    pub fn seed_table() -> Vec<LedgerRoute> {
+        let nh6b = IpAddr::V6("2001:db8::2".parse().unwrap());
+        let mut out = Vec::new();
+        for base in [[192, 0, 2], [198, 51, 100], [203, 0, 113]] {
+            for len in 24..=32u8 {
+                let step = 1u32 << (32 - len);
+                for (n, a) in (0..256u32).step_by(step as usize).enumerate() {
+                    let prefix = IpPrefix::V4 {
+                        addr: [base[0], base[1], base[2], a as u8],
+                        prefix_len: len,
+                    };
+                    let adverts = match (n + usize::from(len)) % 4 {
+                        0 => vec![advert(None, 100, &[nh_a()])],
+                        1 => vec![advert(None, 100, &[nh_a(), nh_b()])],
+                        2 => vec![
+                            advert(None, 100, &[nh_a()]),
+                            advert(Some(1), 200, &[nh_b()]),
+                        ],
+                        _ => vec![
+                            advert(None, 100, &[nh_b()]),
+                            advert(Some(1), 100, &[nh_a()]),
+                        ],
+                    };
+                    out.push(LedgerRoute { prefix, adverts });
+                }
+            }
+        }
+        for i in 0..3000u16 {
+            let mut addr = super::v6("2001:db8::");
+            addr[4..6].copy_from_slice(&i.to_be_bytes());
+            let nhs = if i % 3 == 0 {
+                vec![nh6(), nh6b]
+            } else {
+                vec![nh6()]
+            };
+            out.push(LedgerRoute {
+                prefix: IpPrefix::V6 {
+                    addr,
+                    prefix_len: 48,
+                },
+                adverts: vec![advert(None, 100, &nhs)],
+            });
+        }
+        out.push(LedgerRoute {
+            prefix: IpPrefix::V4 {
+                addr: [192, 0, 2, 0],
+                prefix_len: 24,
+            },
+            adverts: vec![advert(Some(7), 100, &[nh_b()])],
+        });
+        out
     }
 
     pub fn route(prefix: IpPrefix, nh: IpAddr) -> LedgerRoute {
@@ -5741,6 +5892,152 @@ fn a_preserving_stop_mid_gc_writes_the_mirror_the_gc_leaves() {
     assert_eq!(got, want, "the next start seeds exactly what the GC left");
     let _ = std::fs::remove_dir_all(&state_dir);
     drop(ebpf);
+}
+
+/// Every FIB entry, both families, as the kernel holds them.
+fn fib_dump(h: &ProgrammerHarness) -> Vec<(u32, Vec<u8>, FibValue)> {
+    let mut out: Vec<(u32, Vec<u8>, FibValue)> = Vec::new();
+    for e in open_lpm_v4(&h.pins.path("FIB_V4")).iter() {
+        let (k, v) = e.expect("FIB_V4 walk");
+        out.push((k.prefix_len(), k.data().to_vec(), v));
+    }
+    for e in open_lpm_v6(&h.pins.path("FIB_V6")).iter() {
+        let (k, v) = e.expect("FIB_V6 walk");
+        out.push((k.prefix_len(), k.data().to_vec(), v));
+    }
+    out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    out
+}
+
+/// What a seed left: the FIB, the second tier's calls in order, the
+/// mirror's counts, and how many routes the seed counted failed.
+type SeedOutcome = (
+    Vec<(u32, Vec<u8>, FibValue)>,
+    Vec<SinkCall>,
+    (usize, usize),
+    u64,
+);
+
+/// Seed [`ledger::seed_table`] with `writes`, from a thread on which
+/// `bpf(cmd)` fails with `errno` for each of `failing`.
+fn seed_outcome(writes: SeedWrites, failing: &[(u32, i32)]) -> SeedOutcome {
+    use ledger::*;
+    let routes = seed_table();
+    let (h, sink, status) =
+        ProgrammerHarness::seeded_with(Some(ledger(&routes, now_unix())), None, None, writes);
+    // The seed runs when the current-thread runtime is first driven, so on
+    // the thread driving it here.
+    let counts = std::thread::scope(|s| {
+        s.spawn(|| {
+            for (cmd, errno) in failing {
+                fail_bpf_cmd_on_this_thread(*cmd, *errno);
+            }
+            h.run(async { h.handle.mirror_counts().await })
+                .expect("counts")
+        })
+        .join()
+        .expect("the seeding thread")
+    });
+    let st = status.lock().unwrap();
+    let seed = st.seed.as_ref().expect("the seed's report");
+    let failed = seed.failed;
+    drop(st);
+    (fib_dump(&h), sink.calls(), counts, failed)
+}
+
+const BPF_MAP_UPDATE_BATCH: u32 = 26;
+
+/// A seed's FIB writes go to the kernel a chunk at a time in one batch,
+/// and leave exactly what one write per route left: the same entries
+/// with the same values, the same second-tier announcements in the same
+/// order, and the same mirror. Over a record wider than a chunk, with
+/// nested prefixes, ECMP sets, local-pref tiers and a prefix named twice.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn a_batched_seed_writes_what_one_write_per_route_does() {
+    let batched = seed_outcome(SeedWrites::Batched, &[]);
+    let single = seed_outcome(SeedWrites::OneAtATime, &[]);
+    let routes = ledger::seed_table();
+    let v6 = routes
+        .iter()
+        .filter(|r| matches!(r.prefix, IpPrefix::V6 { .. }))
+        .count();
+    // The repeated prefix is one entry.
+    let v4 = routes.len() - v6 - 1;
+    assert!(routes.len() > 2048, "wider than one seed chunk");
+    assert_eq!(batched.2, (v4, v6), "every route in the mirror");
+    assert_eq!(batched.0.len(), v4 + v6, "every route in the FIB");
+    assert_eq!(batched.3, 0, "nothing failed");
+    assert!(
+        batched.0.iter().any(|(_, _, v)| v.kind == FIB_KIND_ECMP),
+        "the table exercises ECMP groups"
+    );
+    assert_eq!(batched, single);
+}
+
+/// A kernel without batched LPM updates, which refuses the command
+/// (`EINVAL` before 5.6, `ENOTSUPP` for a map type without them), and one
+/// that fails each batch for another reason, still get every route of the
+/// seed, and the same FIB and announcements as one write per route.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn a_kernel_that_refuses_batches_still_gets_every_seeded_route() {
+    let single = seed_outcome(SeedWrites::OneAtATime, &[]);
+    for errno in [libc::EINVAL, 524, libc::EPERM] {
+        let refused = seed_outcome(SeedWrites::Batched, &[(BPF_MAP_UPDATE_BATCH, errno)]);
+        assert_eq!(refused, single, "batches failing with errno {errno}");
+    }
+}
+
+/// A FIB write the kernel refuses fails its route the same way whether it
+/// went out in a batch or alone: the route stays in the mirror unannounced,
+/// counts as failed, and the IPv6 routes beside it install as usual.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn a_refused_seed_write_fails_its_route_alike_batched_or_not() {
+    let batched = seed_outcome(SeedWrites::V4Refused { batched: true }, &[]);
+    let single = seed_outcome(SeedWrites::V4Refused { batched: false }, &[]);
+    let routes = ledger::seed_table();
+    let v4_routes = routes
+        .iter()
+        .filter(|r| matches!(r.prefix, IpPrefix::V4 { .. }))
+        .count();
+    let v6 = routes.len() - v4_routes;
+    assert_eq!(
+        batched.3, v4_routes as u64,
+        "each IPv4 route failed, the repeat too"
+    );
+    assert_eq!(
+        batched.2,
+        (v4_routes - 1, v6),
+        "failed routes stay in the mirror"
+    );
+    assert_eq!(batched.0.len(), v6, "only IPv6 reached the FIB");
+    // The second tier hears the IPv6 routes and nothing of the IPv4 ones.
+    // It also hears each nexthop a failed write released lost, once per
+    // failed route when each is written alone and once per chunk when
+    // they are batched, so those are left out of the comparison.
+    let routes_told = |o: &SeedOutcome| -> Vec<SinkCall> {
+        o.1.iter()
+            .filter(|c| matches!(c, SinkCall::Resolved(..) | SinkCall::Withdrawn(_)))
+            .cloned()
+            .collect()
+    };
+    assert!(
+        routes_told(&batched)
+            .iter()
+            .all(|c| matches!(c, SinkCall::Resolved(IpPrefix::V6 { .. }, _))),
+        "no failed route was announced"
+    );
+    // The same entries. Not the same nexthop slot numbers: a failed write
+    // releases its nexthops when its chunk is flushed rather than at once,
+    // so a later route can be handed a different free slot.
+    let keys = |o: &SeedOutcome| -> Vec<(u32, Vec<u8>)> {
+        o.0.iter().map(|(l, a, _)| (*l, a.clone())).collect()
+    };
+    assert_eq!(keys(&batched), keys(&single));
+    assert_eq!(routes_told(&batched), routes_told(&single));
+    assert_eq!((batched.2, batched.3), (single.2, single.3));
 }
 
 /// One measured run of a seed at the production table's size, against

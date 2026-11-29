@@ -1154,6 +1154,15 @@ struct FreshHold {
     source_wait: std::time::Duration,
     /// Since when the drain has been idle with nothing queued, while it is.
     idle_since: Option<std::time::Instant>,
+    /// The engine's [`api_wait`](crate::engine::ConvergenceEngine::api_wait)
+    /// when the load began: the release event's `api_wait_ms` is what the
+    /// sender spent in VPP's socket since, writing requests and waiting
+    /// for the replies.
+    api_wait_at: std::time::Duration,
+    /// Wall time inside the drain since the load began, for the release
+    /// event's `drain_ms`. The rest of `load_ms` the loop spent elsewhere:
+    /// its other per-tick work, and asleep between ticks.
+    drained: std::time::Duration,
     /// The core the starved sender was moved onto and when
     /// ([`crate::fence`]), for the release event's `sender_core` and
     /// `sender_moved_ms`.
@@ -5021,9 +5030,13 @@ impl Observe for ObserveView {
         // see `Observe::last_drain_took`. Around the WHOLE call, because
         // the call that blocks longest (an adopted dump) is inside it.
         let started = std::time::Instant::now();
-        let r = self.drain_once(now);
+        let r = self.drain_once(now, started);
         let mut c = self.core.borrow_mut();
         c.last_drain_took = started.elapsed();
+        let took = c.last_drain_took;
+        if let Some(hold) = c.fresh_hold.as_mut() {
+            hold.drained += took;
+        }
         c.log_unresolvable(now);
         r
     }
@@ -5160,7 +5173,11 @@ impl Observe for ObserveView {
 }
 
 impl ObserveView {
-    fn drain_once(&mut self, now: std::time::Instant) -> Result<crate::driver::Drain, StepError> {
+    fn drain_once(
+        &mut self,
+        now: std::time::Instant,
+        started: std::time::Instant,
+    ) -> Result<crate::driver::Drain, StepError> {
         let mut c = self.core.borrow_mut();
         // A deferred adopted resync is re-checked here, on the driver's
         // paced cadence, because this is the only Observe call that runs
@@ -5793,9 +5810,16 @@ impl ObserveView {
                     .map_or(std::time::Duration::ZERO, |t| t.elapsed()))
             .as_millis() as u64;
             let cpu = hold.clock.read();
+            let api_wait_ms = engine
+                .api_wait()
+                .saturating_sub(hold.api_wait_at)
+                .as_millis() as u64;
+            let drain_ms = (hold.drained + started.elapsed()).as_millis() as u64;
             tracing::info!(
                 load_ms,
                 source_wait_ms,
+                drain_ms,
+                api_wait_ms,
                 vpp_main_cpu_ms = ?cpu.vpp_main_cpu_ms,
                 vpp_main_wait_ms = ?cpu.vpp_main_wait_ms,
                 sender_cpu_ms = ?cpu.sender_cpu_ms,
@@ -5808,6 +5832,8 @@ impl ObserveView {
                     .field("routes", have)
                     .field("load_ms", load_ms)
                     .field("source_wait_ms", source_wait_ms)
+                    .field("drain_ms", drain_ms)
+                    .field("api_wait_ms", api_wait_ms)
                     .field("authority_asked", u64::from(hold.asks));
             if let Some((core, at)) = hold.sender_moved {
                 ev = ev.field("sender_core", u64::from(core)).field(
@@ -6443,6 +6469,8 @@ impl Effects for EffectsView {
                 clock: crate::load_clock::LoadClock::start(vpp_pid),
                 source_wait: std::time::Duration::ZERO,
                 idle_since: None,
+                api_wait_at: c.engine.api_wait(),
+                drained: std::time::Duration::ZERO,
                 sender_moved: None,
                 asked_at_seq: None,
                 asks: 0,

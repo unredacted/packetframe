@@ -74,6 +74,9 @@ pub mod inspect;
 pub mod integrity;
 
 #[cfg(target_os = "linux")]
+pub mod map_batch;
+
+#[cfg(target_os = "linux")]
 pub mod netlink_neigh;
 
 #[cfg(target_os = "linux")]
