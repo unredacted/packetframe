@@ -31,6 +31,8 @@ mod probe;
 #[cfg(all(target_os = "linux", feature = "vpp-offload"))]
 mod sampler_cli;
 mod scrub;
+#[cfg(feature = "vpp-offload")]
+mod vpp_cli;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -234,6 +236,13 @@ enum Command {
         op: sampler_cli::SamplerOp,
     },
 
+    /// VPP's statistics, read without clearing or changing anything:
+    /// `summary` (the default, also in `packetframe status`),
+    /// `interfaces`, `errors`, `runtime`, `buffers`, `memory`, `fib`,
+    /// `mss-clamp`. Rates come from two reads `--interval` apart.
+    #[cfg(feature = "vpp-offload")]
+    Vpp(vpp_cli::VppArgs),
+
     /// Attach a diagnostic XDP program, dump the first 16 bytes of a
     /// sample of incoming packets, detach. Built to answer "what does
     /// this driver hand to XDP?" when an interface's counters suggest
@@ -267,11 +276,7 @@ enum Command {
     },
 }
 
-#[cfg(any(
-    feature = "probe",
-    feature = "dev-tools",
-    all(target_os = "linux", feature = "vpp-offload")
-))]
+#[cfg(any(feature = "probe", feature = "dev-tools", feature = "vpp-offload"))]
 fn parse_duration(s: &str) -> Result<Duration, String> {
     // Unit suffixes: `ms`, `s`, `m`, parsed in longest-match order so
     // `ms` wins over `s`. Bare integers are treated as seconds, which
@@ -452,6 +457,8 @@ fn main() -> ExitCode {
         Command::FlowExport { op } => flow_export_cli::run(op),
         #[cfg(all(target_os = "linux", feature = "vpp-offload"))]
         Command::Sampler { op } => sampler_cli::run(op),
+        #[cfg(feature = "vpp-offload")]
+        Command::Vpp(args) => vpp_cli::run(args),
         #[cfg(feature = "probe")]
         Command::Probe {
             iface,

@@ -689,10 +689,16 @@ struct Core {
     /// when the target has a `direction dst` port.
     inbound_first: bool,
     /// The inbound-first steer of the fresh load in progress
-    /// ([`crate::inbound`]). Armed by `start_resync`'s fresh arm, dropped
-    /// by `start_verify` (the full verify) and by every resync begun
-    /// afresh.
+    /// ([`crate::inbound`]). Armed by `start_resync`'s fresh arm; dropped
+    /// by every resync begun afresh, by a full steer that lands, and by
+    /// `start_verify` when the early steer never landed.
     inbound: Option<crate::inbound::InboundFirst>,
+    /// When a fresh hold last asked the completeness authority for a check
+    /// ([`FRESH_ASK_FLOOR`]). On the core, not the hold: a resync restarted
+    /// by an interruption or a respawned VPP builds a new hold within a
+    /// fraction of a second, and a floor kept per hold would let each one
+    /// ask again (review finding, PR #438).
+    fresh_last_ask: Option<std::time::Instant>,
     /// The kernel rx-mode kick, run per member port after every device
     /// attach. [`NoKick`] until the attach wiring installs
     /// [`AllmultiKick`] on Linux. See [`RxModeKick`] for the incident.
@@ -1178,6 +1184,48 @@ struct FreshHold {
     /// ([`crate::fence`]), for the release event's `sender_core` and
     /// `sender_moved_ms`.
     sender_moved: Option<(u16, std::time::Instant)>,
+    /// The route source's change sequence when the authority was last
+    /// asked for a check ([`FRESH_ASK_FLOOR`]): a mirror that has not
+    /// changed since gives a second check nothing new to say.
+    asked_at_seq: Option<u64>,
+    /// How many times this hold asked, for the release event's
+    /// `authority_asked`. When the last ask was is `Core::fresh_last_ask`,
+    /// which outlives the hold.
+    asks: u32,
+}
+
+/// The least time between two checks a fresh hold asks the completeness
+/// authority for ([`packetframe_common::fib::TableCompleteness::request_check`]).
+///
+/// The hold asks when VPP holds everything the mirror does and the source
+/// has nothing queued: the authority's next word is then the only thing
+/// left to wait for, and at its interval (30 s to 5 minutes) that word can
+/// arrive long after the table did. Once per state of the mirror (its
+/// change sequence), because a mirror with nothing new in it gives a
+/// second check nothing new to say, and a feed trickling routes no faster
+/// than VPP takes them leaves every pass idle, so "a new idle stretch"
+/// would never come round again for its last routes (review finding,
+/// PR #438). Never more often than this, because a check is not free
+/// (FRR's count walks its whole table) and such a feed changes the mirror
+/// on every pass.
+const FRESH_ASK_FLOOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a fresh hold asks the authority for a check now: VPP holds the
+/// mirror and the source has nothing queued (`waiting`), the hold is not
+/// released by this pass, the mirror has changed since the last ask
+/// (`changed`: its change sequence moved, or there was none), and the
+/// last ask is at least [`FRESH_ASK_FLOOR`] old.
+fn fresh_hold_asks(
+    waiting: bool,
+    released: bool,
+    changed: bool,
+    last_ask: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    waiting
+        && !released
+        && changed
+        && last_ask.is_none_or(|t| now.saturating_duration_since(t) >= FRESH_ASK_FLOOR)
 }
 
 /// The loaded-and-quiet release of a STEERED adopted stage, with the feed
@@ -2478,6 +2526,7 @@ impl Runtime {
                 seeded_fresh: false,
                 inbound_first: false,
                 inbound: None,
+                fresh_last_ask: None,
                 rx_kick: Box::new(NoKick),
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
@@ -5862,6 +5911,7 @@ impl ObserveView {
             feed_session,
             fresh_hold,
             seeded_fresh,
+            fresh_last_ask,
             last_placement,
             load_progress,
             ..
@@ -5960,6 +6010,32 @@ impl ObserveView {
                     now_unix(),
                 );
             let released = (attested || door) && source.backlog() == 0;
+            // VPP holds the whole mirror and only the authority's word is
+            // missing: ask for it now rather than at its interval
+            // ([`FRESH_ASK_FLOOR`]).
+            let now = std::time::Instant::now();
+            let seq = source.change_seq();
+            if fresh_hold_asks(
+                source.backlog() == 0,
+                released,
+                hold.asked_at_seq != Some(seq),
+                *fresh_last_ask,
+                now,
+            ) {
+                if let Some(h) = completeness.as_ref() {
+                    if h.request_check() {
+                        hold.asks += 1;
+                        tracing::debug!(
+                            have,
+                            asks = hold.asks,
+                            "fresh resync holds the whole mirror; asked the completeness \
+                             authority for a check now"
+                        );
+                    }
+                }
+                hold.asked_at_seq = Some(seq);
+                *fresh_last_ask = Some(now);
+            }
             if !released {
                 if !hold.announced {
                     hold.announced = true;
@@ -6023,7 +6099,8 @@ impl ObserveView {
                     .field("load_ms", load_ms)
                     .field("source_wait_ms", source_wait_ms)
                     .field("drain_ms", drain_ms)
-                    .field("api_wait_ms", api_wait_ms);
+                    .field("api_wait_ms", api_wait_ms)
+                    .field("authority_asked", u64::from(hold.asks));
             if let Some((core, at)) = hold.sender_moved {
                 ev = ev.field("sender_core", u64::from(core)).field(
                     "sender_moved_ms",
@@ -6744,6 +6821,8 @@ impl Effects for EffectsView {
                 api_wait_at: c.engine.api_wait(),
                 drained: std::time::Duration::ZERO,
                 sender_moved: None,
+                asked_at_seq: None,
+                asks: 0,
             });
         }
         Ok(())
@@ -7050,6 +7129,37 @@ mod tests {
     /// seed, a seed past its max-age, a reconnect, no stream, and an
     /// authority whose latest reading is not "upstreams loading, nothing
     /// else" — or is too old to act on.
+    /// The fresh hold asks the authority once per state of the mirror,
+    /// only while VPP holds it and the hold is not released, and never
+    /// within the floor of the last ask.
+    #[test]
+    fn a_fresh_hold_asks_once_a_mirror_state_and_never_within_the_floor() {
+        let now = std::time::Instant::now();
+        assert!(
+            fresh_hold_asks(true, false, true, None, now),
+            "first idle pass"
+        );
+        assert!(
+            !fresh_hold_asks(false, false, true, None, now),
+            "VPP is still behind the mirror: nothing new to ask about"
+        );
+        assert!(
+            !fresh_hold_asks(true, true, true, None, now),
+            "released: nothing to wait for"
+        );
+        assert!(
+            !fresh_hold_asks(true, false, false, None, now),
+            "the mirror has not changed since the last ask"
+        );
+        let recent = now - (FRESH_ASK_FLOOR - std::time::Duration::from_secs(1));
+        assert!(
+            !fresh_hold_asks(true, false, true, Some(recent), now),
+            "a changed mirror within the floor waits"
+        );
+        let old = now - FRESH_ASK_FLOOR;
+        assert!(fresh_hold_asks(true, false, true, Some(old), now));
+    }
+
     #[test]
     fn the_seeded_fresh_door_needs_a_whole_seed_a_first_stream_and_loading_only() {
         use packetframe_common::fib::{FeedLiveness, STEER_MAX_REPORT_AGE};
