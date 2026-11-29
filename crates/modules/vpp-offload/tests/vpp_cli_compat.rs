@@ -12,8 +12,15 @@
 //! | `show errors` | `parse_null_drops`, `parse_glean_counters` | the null-drop and glean gauges (`ConvergenceEngine::sample_error_counters`) |
 //! | `show ip neighbor-stats` | `parse_arp_replies_sent` | the ARP-reply gauge (same) |
 //! | `show interface <name>` | `handback::parse_tx_packets` | the hand-back path's tx count (`vpp_side_state`) |
+//! | `show runtime` | `show_runtime::parse` | `packetframe vpp runtime` |
 //!
 //! A new parse site belongs in this table and in a check below.
+//!
+//! It also reads the scratch VPP's stats segment (`statseg::read`, what
+//! `packetframe vpp` reads) when `PACKETFRAME_VPP_STATS_SOCK` names its
+//! socket, and checks it against the CLI's own counts of the same
+//! traffic: the segment's layout is versioned, but what its entries are
+//! called is not.
 //!
 //! This programs a scratch VPP over the same `Transport` production
 //! uses (a packet-generator interface, routes in two tables and both
@@ -42,10 +49,12 @@ use packetframe_vpp_offload::engine::{
 };
 use packetframe_vpp_offload::handback::parse_tx_packets;
 use packetframe_vpp_offload::ledger_record::FibFingerprint;
+use packetframe_vpp_offload::show_runtime;
 use packetframe_vpp_offload::vpp_api::generated::{CliInband, CliInbandReply};
 use packetframe_vpp_offload::vpp_api::{Message, Transport};
 
 const SOCK_ENV: &str = "PACKETFRAME_VPP_CLI_SOCK";
+const STATS_SOCK_ENV: &str = "PACKETFRAME_VPP_STATS_SOCK";
 const PG: &str = "pg0";
 /// A second table, so the fingerprint's per-table attribution is
 /// exercised and not only its row parsing.
@@ -176,6 +185,8 @@ struct Captured {
     neighbor_stats: String,
     show_pg: String,
     show_local0: String,
+    runtime_before: String,
+    runtime_after: String,
 }
 
 impl Captured {
@@ -190,6 +201,8 @@ impl Captured {
             ("show ip neighbor-stats", &self.neighbor_stats),
             ("show interface pg0", &self.show_pg),
             ("show interface local0", &self.show_local0),
+            ("show runtime (before)", &self.runtime_before),
+            ("show runtime (after)", &self.runtime_after),
         ] {
             println!("---- {what}\n{text}");
         }
@@ -295,11 +308,37 @@ fn check_interface(show_pg: &str, show_local0: &str, min_tx: u64) -> Result<(), 
     Ok(())
 }
 
+/// The generator's streams run on the one worker, so its `pg-input` took
+/// every packet sent; the main thread is thread 0.
+fn check_runtime(before: &str, after: &str) -> Result<(), String> {
+    let (a, b) = (show_runtime::parse(before), show_runtime::parse(after));
+    match b.first() {
+        Some(t) if t.index == 0 && t.name == "vpp_main" => {}
+        other => return Err(format!("show runtime: thread 0 read as {other:?}")),
+    }
+    let pg = |threads: &[show_runtime::Thread]| {
+        threads
+            .iter()
+            .filter(|t| t.index == 1)
+            .flat_map(|t| t.nodes.iter())
+            .find(|n| n.name == "pg-input")
+            .map(|n| n.vectors)
+    };
+    let sent = GLEAN4_PKTS + GLEAN6_PKTS + NULL_PKTS;
+    match (pg(&a), pg(&b)) {
+        (Some(x), Some(y)) if y.saturating_sub(x) == sent => Ok(()),
+        (x, y) => Err(format!(
+            "show runtime: worker pg-input vectors {x:?} -> {y:?}, sent {sent}"
+        )),
+    }
+}
+
 fn check_all(c: &Captured) -> Result<(), String> {
     check_fib(&c.fib4_before, &c.fib4_after, EXPECTED_V4).map_err(|e| format!("ip4: {e}"))?;
     check_fib(&c.fib6_before, &c.fib6_after, EXPECTED_V6).map_err(|e| format!("ip6: {e}"))?;
     check_errors(&c.errors_before, &c.errors_after)?;
     check_neighbor_stats(&c.neighbor_stats)?;
+    check_runtime(&c.runtime_before, &c.runtime_after)?;
     let g = glean_delta(&c.errors_before, &c.errors_after);
     check_interface(&c.show_pg, &c.show_local0, g.arp_requests_sent + g.ns_sent)
 }
@@ -393,6 +432,22 @@ fn doctored(c: &Captured) -> Vec<(&'static str, Captured)> {
             d.neighbor_stats = d.neighbor_stats.replace("tx:[", "tx: [");
             d
         }),
+        ("show runtime: thread line reworded", {
+            let mut d = c.clone();
+            d.runtime_after = d.runtime_after.replace("Thread ", "Worker ");
+            d
+        }),
+        ("show runtime: a column after Vectors/Call", {
+            let mut d = c.clone();
+            d.runtime_after = each_line(&d.runtime_after, |l| {
+                if l.split_whitespace().count() >= 6 && !l.starts_with("Time") {
+                    format!("{l}  0")
+                } else {
+                    l.into()
+                }
+            });
+            d
+        }),
         ("show interface: counter renamed", {
             let mut d = c.clone();
             d.show_pg = d.show_pg.replace("tx packets", "tx-packets");
@@ -443,6 +498,7 @@ fn vpp_cli_output_parses() {
     let fib6_after = cli(&mut t, FibFingerprint::command(true));
 
     let errors_before = cli(&mut t, "show errors");
+    let runtime_before = cli(&mut t, "show runtime");
     send_traffic(&mut t);
     let errors_after = errors_settled(&mut t, &errors_before);
 
@@ -456,6 +512,8 @@ fn vpp_cli_output_parses() {
         neighbor_stats: cli(&mut t, "show ip neighbor-stats"),
         show_pg: cli(&mut t, &format!("show interface {PG}")),
         show_local0: cli(&mut t, "show interface local0"),
+        runtime_before,
+        runtime_after: cli(&mut t, "show runtime"),
     };
     c.print();
 
@@ -473,4 +531,51 @@ fn vpp_cli_output_parses() {
         vacuous.is_empty(),
         "these checks passed output doctored to mean something else: {vacuous:?}"
     );
+
+    match std::env::var(STATS_SOCK_ENV) {
+        Ok(path) => check_stats_segment(&path, &c),
+        Err(_) => println!("{STATS_SOCK_ENV} unset: stats segment not checked"),
+    }
+}
+
+/// The segment's counts of the traffic sent agree with the CLI's: the
+/// interface's tx with `show interface`, the null-node drops with `show
+/// errors`, read in the segment through the `/err/` symlinks.
+#[cfg(target_os = "linux")]
+fn check_stats_segment(path: &str, c: &Captured) {
+    use packetframe_vpp_offload::statseg;
+    let m = statseg::connect(std::path::Path::new(path), Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("stats segment {path}: {e}"));
+    let s = statseg::read(&m, |n| {
+        n.starts_with("/if/") || n.starts_with("/err/") || n.starts_with("/sys/")
+    })
+    .unwrap_or_else(|e| panic!("stats segment {path}: {e}"));
+    let names = s.names("/if/names").expect("/if/names");
+    let pg = names
+        .iter()
+        .position(|n| n.as_deref() == Some(PG))
+        .unwrap_or_else(|| panic!("/if/names has no {PG}: {names:?}"));
+    let tx = s.combined_total("/if/tx").expect("/if/tx")[pg].packets;
+    assert_eq!(
+        Some(tx),
+        parse_tx_packets(&c.show_pg, PG),
+        "the segment's {PG} tx against `show interface`"
+    );
+    let (_, target, index) = s
+        .symlinks()
+        .find(|(n, _, _)| *n == "/err/null-node/blackholed packets")
+        .expect("/err/null-node/blackholed packets");
+    let null = s.simple_total(target).expect("the error vector")[index as usize];
+    assert_eq!(
+        null,
+        parse_null_drops(&c.errors_after),
+        "the segment's null-node drops against `show errors`"
+    );
+    assert!(s.scalar("/sys/boottime").is_some_and(|t| t > 0));
+    println!("stats segment {path}: {PG} tx {tx}, null-node {null}; matches the CLI");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_stats_segment(_path: &str, _c: &Captured) {
+    panic!("the stats segment is read on Linux only");
 }
