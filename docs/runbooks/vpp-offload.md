@@ -1409,6 +1409,61 @@ To keep both but shorten how long a stale seed can forward, lower
 `route-ledger on max-age <seconds>`. The held GC runs once the seed's
 oldest routes reach it, and the door shuts with the GC.
 
+### A fresh VPP steers IPv4 first; the IPv6 half follows its own table
+
+A fresh VPP loads IPv4 before IPv6: both queues between the route source
+and VPP keep every IPv4 prefix ahead of every IPv6 one. Before 0.6.7 the
+fresh convergence still waited for all of it, IPv6 included, before its
+verify and first steer. On a full table that is about 260k IPv6 routes
+after 1.1M IPv4, about a fifth of the load, and IPv4 waited for it.
+
+Since 0.6.7, under `v6 on`, a fresh convergence finishes once VPP holds
+every IPv4 route and neighbour change the source has (and, under
+`require-table-complete`, once the authority or the [seeded fresh
+door](#a-fresh-vpp-and-a-seeded-mirror) releases the hold, as before).
+Verify runs over the IPv4 table, and the first steer (`steer-at-start`,
+the lever, or a retry) goes in. IPv6 keeps loading behind it.
+
+**The IPv6 half of steering waits for the IPv6 table.** If a port carries
+`v6-divert`, the IPv6 rules stay out of the NIC until VPP holds the
+IPv6 table and that table has passed a check of its own: no IPv6 route
+still owed or in flight, nothing queued at the source beyond churn, then
+a verify re-run whose IPv6 probes all match. The gate sits beside the
+[hand-back path](#the-hand-back-path)'s and works the same way: when it
+opens, a steered VPP re-steers by itself and the IPv6 rules go in. No
+lever move is needed. IPv6 is never diverted into a partial IPv6
+table. With no `v6-divert` there is no IPv6 half, and IPv4 simply no
+longer waits for IPv6.
+
+IPv4 is unaffected while the IPv6 half waits. The first-steer hold
+counts IPv6 route work only when the steer would divert IPv6, the
+completeness gate is unchanged, and the IPv4 rules stay where they are
+when the IPv6 half joins. The [core fence](#the-core-fence-during-a-fresh-load)
+stays up until the IPv6 table is in (at most its 10-minute deadline).
+
+**While the IPv6 half waits:**
+
+```
+steering   healthy — IPv4 steered; IPv6 half held for 42s: loading
+```
+
+| Reason in the row | What holds it | What ends it |
+|---|---|---|
+| `loading` | IPv6 routes still owed to VPP, or its check has not passed yet | the load finishing and the check passing; a check that could not decide is retried every 10 s |
+| `N route(s) missing (see fib-v6); let in anyway in Ns` | the table is in and checked but known to be missing routes, each named on `fib-v6`: unresolvable ones no `unresolvable-accept6` names, ones withheld because the IPv6 pool is full, ones VPP refused, and ones with only link-local next hops | the routes resolving (or the pool fitting them), or 10 minutes, after which the IPv6 half goes in without them (as it did before 0.6.7), `v6_table_ready` is a warning and `fib-v6` names them. IPv6 work owed again in the meantime sends it back to `loading` and a new check |
+| `verify found N mismatched probe(s); a VPP restart rebuilds the table` (Degraded) | VPP disagrees with the ledger on IPv6 probes, at this check or at any later verify, a convergence's (an adopted VPP's too) or a re-run's. If its IPv6 rules cannot all be removed, the row says so and names where they still divert | a VPP restart, which loads afresh. A re-run would draw a new sample that can miss the prefix it disagreed on, so none is made |
+
+**In the event log:** `fresh_hold_released` (`v6_owed`: IPv6 routes not
+yet in VPP) → `verify_passed` → `steering_up` → `v6_half_held`
+(`reason`) → `v6_table_ready` (`load_ms`, `admitted`) →
+`v6_half_steered` (`gap_ms`: how long IPv4 was steered alone). A failed
+check is `v6_table_failed` instead of `v6_table_ready`. If the IPv6 table
+is in before the first steer, none of the `v6_half_*` events appear and
+the first steer takes both halves.
+
+An adopted VPP (a keep-vpp restart) already holds its IPv6 table, so its
+IPv6 half is gated by the hand-back path alone, as before.
+
 ## What a keep-vpp restart costs now: the preserved route ledger
 
 **The incident this answers (primary, 2026-09-26, ~1.09M v4 routes).**
@@ -1693,7 +1748,7 @@ grep packetframe_vpp_family_routes /var/lib/node_exporter/textfile/packetframe.p
 
 journalctl -u packetframe | grep 'verify PASS'
 #   verify PASS: 64/64 probes matched against N routes, unresolvable=0, withheld=0;
-#   IPv6 (loaded, not steered — cannot fail the pass): 64/64 probes matched against
+#   IPv6 (cannot fail the pass; its own check gates the IPv6 half): 64/64 probes matched against
 #   M routes, unresolvable=0, withheld=0
 
 vppctl -s /run/packetframe/vpp/api.sock.cli show ip6 interface          # every member/subif/BVI: link-local only, no global address
@@ -2769,6 +2824,9 @@ Take two readings a minute apart and divide; the counters are
 cumulative.
 
 ## v6-divert steering
+
+On a fresh VPP the IPv6 half goes in after IPv4, once the IPv6 table is
+in: see [a fresh VPP steers IPv4 first](#a-fresh-vpp-steers-ipv4-first-the-ipv6-half-follows-its-own-table).
 
 The NIC cannot match an IPv6 **address** — every `ip6`/`tcp6`/`udp6`
 rule naming one fails with AF error 710 (spike doc, gate 0b round 4).
@@ -4610,6 +4668,19 @@ and do not page on it — the state before this hold existed was seven
 kill-respawn cycles in 31 s over an empty table (w7), and a restart
 re-enters the same dump from zero.
 
+The FRR authority reads its upstreams on an interval (`integrity-authority
+frr ... interval`), and the hold releases on a reading. So it does not
+wait out that interval once VPP has caught up:
+the moment VPP holds everything the mirror does and the route source has
+nothing queued, the hold asks the authority for a check now, and again
+whenever the mirror has changed since it last asked (a feed trickling
+its last routes), never twice within 10 s, because a check walks FRR's
+whole table. While the mirror stays as it was, a check that said no
+leaves the rest to the interval. `fresh_hold_released` counts the asks (`authority_asked`). The
+`birdc` authority is not asked early: it has no reading of bird's own
+upstreams, so a partly loaded bird and a mirror filling from it can agree
+on a count, and only its interval spaces those checks out.
+
 Over a mirror the fast-path seeded from a whole route ledger (after a
 reboot, say), the hold does not wait for the upstreams: [the seeded
 fresh door](#a-fresh-vpp-and-a-seeded-mirror) releases it once VPP holds
@@ -5427,12 +5498,14 @@ What it does, in order:
    supervision with the reason on `packetframe status`, and the eBPF
    fast path forwards. Recover by installing a matching VPP and
    restarting PacketFrame.
-5. **Loads it from the route mirror**: the fresh load, with the [core
+5. **Loads it from the route mirror** as any fresh VPP loads: the [core
    fence](#the-core-fence-during-a-fresh-load) and the starved-sender
-   move, then the verify.
-6. **Steers again** if steering was on before (or `steer-at-start` still
+   move, IPv4 first, and the verify once IPv4 is in. The IPv6 table
+   keeps loading behind it, and the IPv6 half of steering waits for it.
+6. **Steers again** if steering is wanted (it was on, or `steer-at-start`
    wants it), through every first-steer gate. A VPP that was not steered
-   stays in the staging state.
+   stays in the staging state. The IPv6 half follows when the IPv6 table
+   is in (`v6_half_steered`), as after any fresh load.
 
 The command answers once the old VPP is stopped (step 3). It then
 follows the fresh load in the event log the running daemon writes,
@@ -5482,7 +5555,9 @@ is up but its verify found routes withheld or unresolvable (the
 `fib-synced` row says which), so nothing is steered onto it until a clean
 verify. `superseded` means a second `vpp restart` replaced this one
 mid-load. The times are from the request reaching the supervision
-loop, so `steered_ms` is the whole time traffic was off VPP. The
+loop. On a VPP that carries IPv6, `loaded` and `steered` mark the IPv4
+half, so `steered_ms` is how long IPv4 traffic was off VPP; the IPv6
+half's return is `v6_half_steered` (`gap_ms`). The
 teardown itself is also a `vpp_teardown` with `cause: RestartRequested`.
 
 ## The kernel path for exempt traffic
@@ -5759,7 +5834,9 @@ CPU and little else.
 start to the hold's release. `source_wait_ms` is the part of it during
 which VPP already held everything the mirror did and the hold waited on
 the route source or its authority: a cold start's dump, or a seed's
-replay until the authority vouches for the mirror. The rest is the load
+replay until the authority vouches for the mirror. Since 0.6.7 the hold asks the FRR authority
+for a check as soon as VPP has caught up, so this no longer includes
+most of the authority's interval (`authority_asked` counts the asks). The rest is the load
 itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
 the limit, and a large `sender_wait_ms` a starved sender. `drain_ms` is
 the part the supervision thread spent sending the table, and
@@ -5768,9 +5845,8 @@ them: `load_ms` well above `drain_ms` is time outside the drain, and an
 `api_wait_ms` far above `vpp_main_cpu_ms + vpp_main_wait_ms` is VPP
 neither running nor runnable while the sender waited on it.
 
-
 **Release** (`cores_released`), with `reason`:
-- `loaded`: VPP left `Syncing` with its table;
+- `loaded`: VPP left `Syncing` with its table, and under `v6 on` its IPv6 table is in too ([IPv4 first](#a-fresh-vpp-steers-ipv4-first-the-ipv6-half-follows-its-own-table));
 - `vpp-down`: it went to Backoff or Stopped instead;
 - `deadline`: 10 min passed;
 - `shutdown`: the module stopped, preserving or not;

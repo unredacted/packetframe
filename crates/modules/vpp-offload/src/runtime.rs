@@ -676,6 +676,12 @@ struct Core {
     /// otherwise refuse the steer that verify was for. Reset with the hold
     /// by `start_resync`.
     seeded_fresh: bool,
+    /// When a fresh hold last asked the completeness authority for a check
+    /// ([`FRESH_ASK_FLOOR`]). On the core, not the hold: a resync restarted
+    /// by an interruption or a respawned VPP builds a new hold within a
+    /// fraction of a second, and a floor kept per hold would let each one
+    /// ask again (review finding, PR #438).
+    fresh_last_ask: Option<std::time::Instant>,
     /// The kernel rx-mode kick, run per member port after every device
     /// attach. [`NoKick`] until the attach wiring installs
     /// [`AllmultiKick`] on Linux. See [`RxModeKick`] for the incident.
@@ -859,8 +865,26 @@ struct Core {
     last_dump_took: Option<Duration>,
     /// The IPv6 hand-back path's readiness as last handed to the steering
     /// ([`Steering::set_v6_ready`]) — the gate on the v6 half of steering.
-    /// A change is what re-steers ([`Core::service_handback`]).
+    /// A change is what re-steers ([`Core::service_handback`]). Now the
+    /// AND of the hand-back path's readiness and [`Core::v6_table`].
     v6_gate: bool,
+    /// The hand-back path's readiness as last seen, for its own
+    /// `handback_ready` / `handback_held_back` events, which say nothing
+    /// about the IPv6 table.
+    handback_seen: bool,
+    /// The IPv6 table's gate on the v6 half of steering ([`V6TableGate`]).
+    v6_table: V6TableGate,
+    /// When an IPv6 table check last ran without deciding.
+    v6_checked_at: Option<std::time::Instant>,
+    /// A fresh convergence that finishes once IPv4 is in: VPP holds every
+    /// IPv4 route and neighbour change the source has, while IPv6 keeps
+    /// loading behind it ([`V6TableGate`]). Armed by `start_resync`'s
+    /// fresh arm when VPP carries IPv6; cleared by `start_verify`.
+    v4_first: bool,
+    /// When a steer landed IPv4 with the configured v6 half held back by
+    /// the IPv6 table, for `v6_half_steered`'s `gap_ms`. Cleared when the
+    /// v6 half follows, and with the process.
+    v4_only_steered_at: Option<std::time::Instant>,
     /// When a verdict the table has outgrown is re-run
     /// ([`crate::verify::ReverifySchedule`], [`Observe::poll_reverify`]).
     reverify: crate::verify::ReverifySchedule,
@@ -1161,6 +1185,227 @@ struct FreshHold {
     /// ([`crate::fence`]), for the release event's `sender_core` and
     /// `sender_moved_ms`.
     sender_moved: Option<(u16, std::time::Instant)>,
+    /// The route source's change sequence when the authority was last
+    /// asked for a check ([`FRESH_ASK_FLOOR`]): a mirror that has not
+    /// changed since gives a second check nothing new to say.
+    asked_at_seq: Option<u64>,
+    /// How many times this hold asked, for the release event's
+    /// `authority_asked`. When the last ask was is `Core::fresh_last_ask`,
+    /// which outlives the hold.
+    asks: u32,
+}
+
+/// The least time between two checks a fresh hold asks the completeness
+/// authority for ([`packetframe_common::fib::TableCompleteness::request_check`]).
+///
+/// The hold asks when VPP holds everything the mirror does and the source
+/// has nothing queued: the authority's next word is then the only thing
+/// left to wait for, and at its interval (30 s to 5 minutes) that word can
+/// arrive long after the table did. Once per state of the mirror (its
+/// change sequence), because a mirror with nothing new in it gives a
+/// second check nothing new to say, and a feed trickling routes no faster
+/// than VPP takes them leaves every pass idle, so "a new idle stretch"
+/// would never come round again for its last routes (review finding,
+/// PR #438). Never more often than this, because a check is not free
+/// (FRR's count walks its whole table) and such a feed changes the mirror
+/// on every pass.
+const FRESH_ASK_FLOOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a fresh hold asks the authority for a check now: VPP holds the
+/// mirror and the source has nothing queued (`waiting`), the hold is not
+/// released by this pass, the mirror has changed since the last ask
+/// (`changed`: its change sequence moved, or there was none), and the
+/// last ask is at least [`FRESH_ASK_FLOOR`] old.
+fn fresh_hold_asks(
+    waiting: bool,
+    released: bool,
+    changed: bool,
+    last_ask: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    waiting
+        && !released
+        && changed
+        && last_ask.is_none_or(|t| now.saturating_duration_since(t) >= FRESH_ASK_FLOOR)
+}
+
+/// The IPv6 table's gate on the IPv6 half of steering: shut while a fresh
+/// VPP loads its IPv6 table, open once that table is in and has passed a
+/// check of its own.
+///
+/// **Why there is one.** A fresh VPP takes IPv4 first (both pending maps
+/// order every IPv4 prefix before every IPv6 one), but the convergence
+/// used to wait for the whole drain, IPv6 included, before verify and the
+/// first steer: ~260k IPv6 routes after ~1.1M IPv4 on the reference
+/// deployment, about a fifth of the load, during which IPv4 could have
+/// been steered. Now a fresh convergence finishes once IPv4 is in
+/// ([`Core::v4_first`]), and this gate keeps IPv6 off VPP until its own
+/// table is: a v6 diversion into a partial v6 table drops whatever VPP
+/// does not hold yet. It sits beside the hand-back gate, through the same
+/// `Steering::set_v6_ready`, so the v6 half goes in by the re-steer that
+/// gate already makes when it opens, from `Steered`, with no lever move.
+///
+/// Shut only by a fresh convergence that carries IPv6; open for an
+/// adopted VPP (its table is already there) and with `v6 off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V6TableGate {
+    Open,
+    /// Since when, and why.
+    Held {
+        since: std::time::Instant,
+        why: V6Held,
+    },
+}
+
+/// Why the IPv6 table gate holds ([`V6TableGate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V6Held {
+    /// IPv6 routes are still owed to VPP or in flight, or its check has
+    /// not passed yet. Waits as long as the load takes: a load that stops
+    /// moving is the drain's fault to report, not this gate's.
+    Loading,
+    /// Loaded and checked, but known to be missing routes
+    /// ([`Core::v6_unresolvable`]: unresolvable, withheld, refused by VPP,
+    /// or link-local only; review findings, PR #443). Held for at most
+    /// [`V6_UNRESOLVABLE_GRACE`] from `since`, then let in with them, as
+    /// the v6 half always was before this gate: a next hop that never
+    /// resolves, or a pool sized too small, must not keep every IPv6 flow
+    /// off VPP, and both stay named on `fib-v6`. IPv6 work owed again sends
+    /// it back to `Loading`, and a new check.
+    Incomplete { since: std::time::Instant },
+    /// The check found VPP disagreeing with the ledger on IPv6 probes.
+    /// Held until a rebuild (a VPP restart, which loads afresh): a re-run
+    /// draws a new sample that can simply miss the route it disagreed on.
+    Mismatch { probes: u64 },
+}
+
+/// How long unresolvable IPv6 routes hold the v6 half back once the table
+/// is otherwise in ([`V6Held::Incomplete`]). Long enough for the next
+/// hops a fresh start has not resolved yet (a neighbour the snooper seeds,
+/// a peer still coming up): IPv4's took six minutes on the reference
+/// deployment on 2026-11-28.
+const V6_UNRESOLVABLE_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The least time between two IPv6 table checks that could not decide.
+const V6_CHECK_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What an IPv6 table check found ([`V6TableGate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V6Check {
+    /// Every IPv6 probe matched, or there is no IPv6 table to probe.
+    Matched,
+    Mismatched(u64),
+    /// Nothing decided: the probes could not be drawn or VPP did not answer.
+    Inconclusive,
+}
+
+impl V6Check {
+    /// The IPv6 half of a verify's outcome. `None` (the family is not
+    /// carried) and an empty table are `Matched`: there is nothing a v6
+    /// diversion could miss that holding it back would save.
+    fn of(v6: Option<&crate::verify::FamilyVerify>) -> Self {
+        match v6 {
+            None => V6Check::Matched,
+            Some(f) if !f.mismatches.is_empty() => V6Check::Mismatched(f.mismatches.len() as u64),
+            Some(f) if f.sampled == 0 && f.table > 0 => V6Check::Inconclusive,
+            Some(_) => V6Check::Matched,
+        }
+    }
+}
+
+/// How the IPv6 table gate opened, for `v6_table_ready`'s `admitted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum V6Admitted {
+    /// Loaded, checked, nothing unresolvable.
+    Checked,
+    /// Loaded and checked; its last unresolvable routes then resolved.
+    Resolved,
+    /// Loaded and checked; let in after [`V6_UNRESOLVABLE_GRACE`] with
+    /// unresolvable routes still in it.
+    Grace,
+}
+
+impl V6Admitted {
+    fn as_str(self) -> &'static str {
+        match self {
+            V6Admitted::Checked => "checked",
+            V6Admitted::Resolved => "resolved",
+            V6Admitted::Grace => "incomplete-grace",
+        }
+    }
+}
+
+/// The IPv6 table gate's next state, judged on a tick whose drain proved
+/// the engine idle. `loaded`: nothing IPv6 owed to VPP or in flight;
+/// `check`: what the check the caller ran found, `Some` only when it ran
+/// one (held `Loading` and loaded); `unresolvable`: IPv6 routes no
+/// `unresolvable-accept6` names. Returns the new reason to hold, or how it
+/// opened.
+fn v6_gate_next(
+    why: V6Held,
+    loaded: bool,
+    check: Option<V6Check>,
+    unresolvable: u64,
+    now: std::time::Instant,
+) -> Result<V6Held, V6Admitted> {
+    match why {
+        V6Held::Loading if !loaded => Ok(V6Held::Loading),
+        V6Held::Loading => match check {
+            None | Some(V6Check::Inconclusive) => Ok(V6Held::Loading),
+            Some(V6Check::Mismatched(probes)) => Ok(V6Held::Mismatch { probes }),
+            Some(V6Check::Matched) if unresolvable == 0 => Err(V6Admitted::Checked),
+            Some(V6Check::Matched) => Ok(V6Held::Incomplete { since: now }),
+        },
+        // The table got busy again (a reload while the grace runs): it is
+        // loading, and is checked afresh once it is in (review finding,
+        // PR #443).
+        V6Held::Incomplete { .. } if !loaded => Ok(V6Held::Loading),
+        V6Held::Incomplete { .. } if unresolvable == 0 => Err(V6Admitted::Resolved),
+        V6Held::Incomplete { since }
+            if now.saturating_duration_since(since) >= V6_UNRESOLVABLE_GRACE =>
+        {
+            Err(V6Admitted::Grace)
+        }
+        held @ (V6Held::Incomplete { .. } | V6Held::Mismatch { .. }) => Ok(held),
+    }
+}
+
+impl V6TableGate {
+    fn is_open(&self) -> bool {
+        matches!(self, V6TableGate::Open)
+    }
+
+    /// Why the v6 half is held, for status and events; `None` when open.
+    fn describe(&self, unresolvable: u64, now: std::time::Instant) -> Option<String> {
+        let V6TableGate::Held { why, .. } = self else {
+            return None;
+        };
+        Some(match why {
+            V6Held::Loading => "loading".to_string(),
+            V6Held::Incomplete { since } => format!(
+                "{unresolvable} route(s) missing (see fib-v6); let in anyway in {}s",
+                V6_UNRESOLVABLE_GRACE
+                    .saturating_sub(now.saturating_duration_since(*since))
+                    .as_secs()
+            ),
+            V6Held::Mismatch { probes } => format!(
+                "verify found {probes} mismatched probe(s); a VPP restart rebuilds the table"
+            ),
+        })
+    }
+
+    /// The reason as a short word, for events: `loading`,
+    /// `unresolvable`, `mismatch`; `None` when open.
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            V6TableGate::Open => None,
+            V6TableGate::Held { why, .. } => Some(match why {
+                V6Held::Loading => "loading",
+                V6Held::Incomplete { .. } => "incomplete",
+                V6Held::Mismatch { .. } => "mismatch",
+            }),
+        }
+    }
 }
 
 /// The loaded-and-quiet release of a STEERED adopted stage, with the feed
@@ -2459,6 +2704,7 @@ impl Runtime {
                 release_walk: None,
                 fresh_hold: None,
                 seeded_fresh: false,
+                fresh_last_ask: None,
                 rx_kick: Box::new(NoKick),
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
@@ -2491,6 +2737,11 @@ impl Runtime {
                 last_drain_took: Duration::ZERO,
                 last_dump_took: None,
                 v6_gate: false,
+                handback_seen: false,
+                v6_table: V6TableGate::Open,
+                v6_checked_at: None,
+                v4_first: false,
+                v4_only_steered_at: None,
                 reverify: crate::verify::ReverifySchedule::default(),
                 refreshed_verify: None,
                 unresolvable_log: UnresolvableLog::default(),
@@ -2704,7 +2955,8 @@ impl Runtime {
     }
 
     /// Fence other userland off VPP's cores from each spawn until VPP
-    /// leaves `Syncing` ([`crate::fence`]).
+    /// leaves `Syncing` with its whole table, IPv6 included
+    /// ([`crate::fence`], [`V6TableGate`]).
     pub fn core_fence(&self, f: crate::fence::CoreFence) {
         self.core.borrow_mut().core_fence = Some(f);
     }
@@ -2721,11 +2973,22 @@ impl Runtime {
             load_progress,
             process,
             fresh_hold,
+            v6_table,
             ..
         } = &mut *c;
         let Some(f) = core_fence.as_mut() else {
             return;
         };
+        // IPv4 is in and VPP has left `Syncing`, but its IPv6 table is
+        // still loading behind it ([`V6TableGate`]): that is still the
+        // fresh load, and the fence stays until it is done.
+        let v6_loading = matches!(
+            v6_table,
+            V6TableGate::Held {
+                why: V6Held::Loading,
+                ..
+            }
+        );
         let Some(held) = f.held_for(now) else {
             // A sender the release could not give its CPUs back to.
             if let Some(Ok(())) = f.retry_sender_restore() {
@@ -2735,6 +2998,17 @@ impl Runtime {
         };
         let reason = match state {
             State::Starting | State::Syncing if held >= crate::fence::FENCE_MAX => "deadline",
+            State::Verifying | State::Ready | State::Steered
+                if v6_loading && held >= crate::fence::FENCE_MAX =>
+            {
+                "deadline"
+            }
+            // The sender stays where it is: moved or not, it is the same
+            // load's.
+            State::Verifying | State::Ready | State::Steered if v6_loading => {
+                f.refresh(now, false);
+                return;
+            }
             State::Starting | State::Syncing => {
                 f.refresh(now, false);
                 // A sender starved on the cores the fence leaves the rest
@@ -3190,6 +3464,23 @@ impl Runtime {
                 let plan = c.steering.installed_plan();
                 !v6_divert_summary(&plan).is_empty() && !installs_v4_diversion(&plan)
             },
+            v6_half_held: c
+                .engine
+                .handback_wanted()
+                .then(|| {
+                    c.v6_table
+                        .describe(c.v6_unresolvable(), std::time::Instant::now())
+                })
+                .flatten(),
+            v4_only_steered_secs: c.v4_only_steered_at.map(|t| t.elapsed().as_secs()),
+            v6_half_fault: c.engine.handback_wanted()
+                && matches!(
+                    c.v6_table,
+                    V6TableGate::Held {
+                        why: V6Held::Mismatch { .. },
+                        ..
+                    }
+                ),
             handback: c.engine.handback_status(),
             icmp6_source: c.engine.icmp6_source(),
             mss_clamp: c.engine.mss_clamp_status(),
@@ -3463,6 +3754,16 @@ pub struct RuntimeStatus {
     /// allowlist beside `v6-divert`), so the steering row must not
     /// claim allowlisted IPv4 is diverted. See [`installs_v4_diversion`].
     pub steer_v6_only: bool,
+    /// Why the IPv6 half the config diverts is held back by the IPv6
+    /// table while a fresh VPP loads it ([`V6TableGate`]): `loading`,
+    /// unresolvable routes with the grace left, or a failed check. `None`
+    /// when the config diverts no IPv6 or the gate is open.
+    pub v6_half_held: Option<String>,
+    /// The hold is a fault: the IPv6 table check found mismatches.
+    pub v6_half_fault: bool,
+    /// How long a steer has diverted IPv4 alone while the v6 half waits
+    /// for the IPv6 table, in seconds; `None` when it is not doing so.
+    pub v4_only_steered_secs: Option<u64>,
     /// The IPv6 hand-back path, while it is wanted or built
     /// ([`crate::handback`]).
     pub handback: Option<crate::handback::HandbackStatus>,
@@ -3819,42 +4120,50 @@ impl Core {
     /// Hand the path's readiness to the steering; see
     /// [`Self::service_handback`] for `resteer`.
     fn apply_v6_gate(&mut self, resteer: bool) {
-        let ready = self.engine.handback_ready();
+        let path = self.engine.handback_ready();
+        let table = self.v6_table.is_open();
+        let ready = path && table;
         // Held back: whatever v6 rule the NIC still holds comes out now,
         // whether or not this is a transition — inherited rules meet a gate
         // that STARTS closed, and nothing else would reach them before the
         // adoption's steer. IPv4 is untouched.
         if !ready {
+            let why = if path {
+                "the IPv6 table is still loading into a fresh VPP"
+            } else {
+                "the hand-back path is not ready"
+            };
             match self.steering.drop_held_v6() {
                 Ok(0) => {}
                 Ok(n) => {
                     tracing::warn!(
                         rules = n,
-                        "IPv6 steering rules were in the NIC while the hand-back path is not \
-                         ready; removed them (IPv4 steering untouched)"
+                        "IPv6 steering rules were in the NIC while {why}; removed them \
+                         (IPv4 steering untouched)"
                     );
                     self.record_steering();
                 }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "IPv6 steering rules are in the NIC while the hand-back path is not \
-                         ready, and could not all be removed"
+                        "IPv6 steering rules are in the NIC while {why}, and could not all be \
+                         removed"
                     );
                     self.record_steering();
                 }
             }
         }
-        if ready != self.v6_gate {
-            self.v6_gate = ready;
-            self.steering.set_v6_ready(ready);
+        // The path's own transitions keep their own events: they say
+        // nothing about the IPv6 table, which has its own
+        // (`v6_table_ready`, `v6_half_held`).
+        if path != self.handback_seen {
+            self.handback_seen = path;
             tracing::info!(
-                ready,
-                "IPv6 hand-back path {}; the IPv6 half of steering is {}",
-                if ready { "ready" } else { "not ready" },
-                if ready { "permitted" } else { "held back" }
+                ready = path,
+                "IPv6 hand-back path {}",
+                if path { "ready" } else { "not ready" }
             );
-            let ev = if ready {
+            let ev = if path {
                 event_log::Event::info(crate::MODULE_NAME, event_kind::HANDBACK_READY)
                     .detail("IPv6 hand-back path ready; the IPv6 half of steering is permitted")
             } else {
@@ -3862,6 +4171,17 @@ impl Core {
                     .detail("IPv6 hand-back path not ready; the IPv6 half of steering is held back")
             };
             ev.emit();
+        }
+        if ready != self.v6_gate {
+            self.v6_gate = ready;
+            self.steering.set_v6_ready(ready);
+            tracing::info!(
+                ready,
+                handback_ready = path,
+                v6_table_ready = table,
+                "the IPv6 half of steering is {}",
+                if ready { "permitted" } else { "held back" }
+            );
             if resteer
                 && self.engine.steered()
                 && self.engine.handback_wanted()
@@ -3885,6 +4205,252 @@ impl Core {
                 "the IPv6 hand-back path could not be serviced before the steer"
             );
         }
+    }
+
+    /// After a steer landed: when the config diverts IPv6 and the IPv6
+    /// table gate held the v6 half back, say so once (`v6_half_held`) and
+    /// remember when; when the v6 half follows, say how long after
+    /// (`v6_half_steered`).
+    fn note_v6_half(&mut self) {
+        // Nothing diverts IPv6 any more (a reload dropped `v6-divert`):
+        // there is no v6 half to follow, and no gap to measure.
+        if !self.engine.handback_wanted() {
+            self.v4_only_steered_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let diverts_v6 = crate::handback::plans_divert_v6(&self.steering.installed_plan());
+        match (self.v4_only_steered_at, diverts_v6) {
+            (None, false) if !self.v6_table.is_open() => {
+                self.v4_only_steered_at = Some(now);
+                let unresolvable = self.v6_unresolvable();
+                let why = self
+                    .v6_table
+                    .describe(unresolvable, now)
+                    .unwrap_or_default();
+                tracing::info!(
+                    reason = %why,
+                    "IPv4 steered; the IPv6 half waits for the IPv6 table and follows on its own"
+                );
+                let v6 = self.engine.counts().v6.unwrap_or_default();
+                event_log::Event::info(crate::MODULE_NAME, event_kind::V6_HALF_HELD)
+                    .detail(format!(
+                        "IPv4 steered; the IPv6 half is held until the IPv6 table is in: {why}"
+                    ))
+                    .field("reason", self.v6_table.reason().unwrap_or("loading"))
+                    .field("v6_installed", v6.installed)
+                    .emit();
+            }
+            (Some(at), true) => {
+                self.v4_only_steered_at = None;
+                let gap_ms = now.saturating_duration_since(at).as_millis() as u64;
+                tracing::info!(gap_ms, "the IPv6 half of steering followed IPv4");
+                event_log::Event::info(crate::MODULE_NAME, event_kind::V6_HALF_STEERED)
+                    .detail("the IPv6 half of steering followed IPv4")
+                    .field("gap_ms", gap_ms)
+                    .emit();
+            }
+            _ => {}
+        }
+    }
+
+    /// Report a verdict re-run outside a convergence — the verify re-run's
+    /// and the IPv6 table check's — and hand it to the loop
+    /// ([`Runtime::take_refreshed_verify`]).
+    fn report_reverify(&mut self, outcome: crate::verify::VerifyOutcome, cause: &str) {
+        // Any verdict that finds IPv6 mismatches shuts the v6 half's gate,
+        // a re-run's as much as a convergence's (review finding, PR #443).
+        if let V6Check::Mismatched(probes) = V6Check::of(outcome.v6.as_ref()) {
+            self.fail_v6_table(probes);
+        }
+        let summary = outcome.summary_with(self.engine.v6_ledger().as_ref());
+        let kind = if outcome.passed() {
+            tracing::info!(outcome = %summary, cause = %cause, "verify re-run: passed");
+            event_log::Event::info(crate::MODULE_NAME, event_kind::VERIFY_PASSED)
+        } else if outcome.restart_worthy() {
+            tracing::warn!(
+                outcome = %summary,
+                cause = %cause,
+                remedy = crate::verify::MISMATCH_REMEDY,
+                "verify re-run found FIB mismatches; a re-run tears nothing down, so \
+                 VPP stays up and steering already in place is unchanged, but no steer \
+                 that diverts more is admitted on this verdict, and it is not re-run"
+            );
+            event_log::Event::warn(crate::MODULE_NAME, event_kind::VERIFY_FAILED)
+                .detail("re-run; nothing is torn down by a re-run, and a first steer is held")
+        } else {
+            tracing::info!(outcome = %summary, cause = %cause, "verify re-run: still incomplete");
+            event_log::Event::info(crate::MODULE_NAME, event_kind::VERIFY_INCOMPLETE)
+        };
+        kind.field("outcome", summary.to_string())
+            .field("rerun", true)
+            .field("cause", cause.to_string())
+            .emit();
+        self.refreshed_verify = Some(outcome);
+    }
+
+    /// Shut the IPv6 table gate on mismatched IPv6 probes, until a VPP
+    /// restart rebuilds the table ([`V6Held::Mismatch`]). Any v6 rule in the
+    /// NIC comes out now; IPv4 is untouched.
+    fn fail_v6_table(&mut self, probes: u64) {
+        if matches!(
+            self.v6_table,
+            V6TableGate::Held {
+                why: V6Held::Mismatch { .. },
+                ..
+            }
+        ) {
+            return;
+        }
+        let since = match self.v6_table {
+            V6TableGate::Held { since, .. } => since,
+            V6TableGate::Open => std::time::Instant::now(),
+        };
+        self.v6_table = V6TableGate::Held {
+            since,
+            why: V6Held::Mismatch { probes },
+        };
+        let routes = self.engine.counts().v6.map_or(0, |v| v.installed);
+        self.announce_v6_failed(probes, routes);
+        self.apply_v6_gate(false);
+    }
+
+    fn announce_v6_failed(&self, probes: u64, routes: u64) {
+        tracing::warn!(
+            probes,
+            remedy = crate::verify::MISMATCH_REMEDY,
+            "the IPv6 table check found VPP disagreeing with the ledger; the IPv6 half of \
+             steering stays held until VPP's table is rebuilt (IPv4 is unaffected)"
+        );
+        event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_FAILED)
+            .detail(
+                "the IPv6 table check found mismatches; the IPv6 half of steering stays held \
+                 until a VPP restart rebuilds the table",
+            )
+            .field("mismatches", probes)
+            .field("routes", routes)
+            .emit();
+    }
+
+    /// IPv6 routes the table is known to be missing: unresolvable ones no
+    /// `unresolvable-accept6` names, ones withheld by a full v6 pool, ones
+    /// VPP refused (parked out of the active queue), and ones with only
+    /// link-local next hops (review finding, PR #443). Each is a prefix a
+    /// v6 diversion would drop or send down a less specific route, and
+    /// `fib-v6` names every condition.
+    fn v6_unresolvable(&self) -> u64 {
+        self.engine.counts().v6.map_or(0, |v| {
+            v.unresolvable_unaccepted()
+                .saturating_add(v.withheld)
+                .saturating_add(v.rejected)
+                .saturating_add(v.link_local_refused)
+        })
+    }
+
+    /// Advance the IPv6 table gate ([`V6TableGate`]) on a tick whose drain
+    /// proved the engine idle in a converged state (`Ready`/`Steered`),
+    /// with VPP answering: the same proofs a verify re-run needs, so a
+    /// check run here races nothing. Returns the check's outcome when one
+    /// ran, for the caller to hand to the loop as a re-run verdict.
+    fn advance_v6_table(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<crate::verify::VerifyOutcome> {
+        let V6TableGate::Held { since, why } = self.v6_table else {
+            return None;
+        };
+        let v6 = self.engine.counts().v6.unwrap_or_default();
+        let crate::engine::SourceBacklog { neighbours, .. } = self.source.backlog_split();
+        let allowance = caught_up_allowance(self.source.route_count());
+        // Loaded: nothing IPv6 in flight, the source's IPv6 route work
+        // within churn, no neighbour change queued, and the last drain
+        // landed — `Core::behind`'s caught-up test, for IPv6.
+        let loaded = v6.installing == 0
+            && self.engine.pending().family_len_capped(true, 0) == 0
+            && self.source.route_backlog_family(true, allowance) <= allowance
+            && neighbours == 0
+            && self.last_drain_error.is_none();
+        let check_due = why == V6Held::Loading
+            && loaded
+            && self
+                .v6_checked_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= V6_CHECK_RETRY);
+        let mut ran = None;
+        let check = if check_due {
+            self.v6_checked_at = Some(now);
+            match self.engine.refresh_verify() {
+                Ok(outcome) => {
+                    let found = V6Check::of(outcome.v6.as_ref());
+                    ran = Some(outcome);
+                    Some(found)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_secs = V6_CHECK_RETRY.as_secs(),
+                        "the IPv6 table check could not reach VPP; the IPv6 half stays held"
+                    );
+                    if e.api_lost() {
+                        let _ = self.engine.api_ready();
+                    }
+                    Some(V6Check::Inconclusive)
+                }
+            }
+        } else {
+            None
+        };
+        let unresolvable = self.v6_unresolvable();
+        match v6_gate_next(why, loaded, check, unresolvable, now) {
+            Ok(next) if next == why => {}
+            Ok(next) => {
+                self.v6_table = V6TableGate::Held { since, why: next };
+                match next {
+                    V6Held::Mismatch { probes } => {
+                        self.announce_v6_failed(probes, v6.installed);
+                    }
+                    V6Held::Incomplete { .. } => {
+                        tracing::info!(
+                            unresolvable,
+                            grace_secs = V6_UNRESOLVABLE_GRACE.as_secs(),
+                            "the IPv6 table is in and checked, with routes unresolvable or \
+                             withheld; the IPv6 half waits for them, and goes in anyway after \
+                             the grace"
+                        );
+                    }
+                    V6Held::Loading => {}
+                }
+            }
+            Err(admitted) => {
+                self.v6_table = V6TableGate::Open;
+                let load_ms = now.saturating_duration_since(since).as_millis() as u64;
+                tracing::info!(
+                    load_ms,
+                    routes = v6.installed,
+                    admitted = admitted.as_str(),
+                    unresolvable,
+                    "the IPv6 table is in; the IPv6 half of steering is permitted"
+                );
+                let ev = if admitted == V6Admitted::Grace {
+                    event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_READY).detail(
+                        "the IPv6 table is in but some routes are still missing (see fib-v6); \
+                         the IPv6 half of steering is let in after the grace, and their traffic \
+                         drops or takes a less specific route in VPP",
+                    )
+                } else {
+                    event_log::Event::info(crate::MODULE_NAME, event_kind::V6_TABLE_READY)
+                        .detail("the IPv6 table is in; the IPv6 half of steering is permitted")
+                };
+                ev.field("admitted", admitted.as_str())
+                    .field("load_ms", load_ms)
+                    .field("routes", v6.installed)
+                    .field("incomplete", unresolvable)
+                    .emit();
+                // The re-steer, when steered: the same transition the
+                // hand-back path makes.
+                self.apply_v6_gate(true);
+            }
+        }
+        ran
     }
 
     /// Hand the exemption tripwire the reloaded `steer-exempt` set.
@@ -4062,8 +4628,27 @@ impl Core {
             routes: backlog,
             neighbours,
         } = self.source.backlog_split();
-        let pending = self.engine.pending().len() as u64;
         let allowance = caught_up_allowance(self.source.route_count());
+        // IPv6 route work counts only when the steer would divert IPv6:
+        // the target as it stands, with the v6 half already held back by
+        // its gates. An IPv4-only steer cannot drop a packet for an IPv6
+        // prefix VPP does not hold yet, and counting the IPv6 load would
+        // hold IPv4 for it ([`V6TableGate`]). When the v6 half's gate
+        // opens, its re-steer is judged with IPv6 counted.
+        let (backlog, pending) = if crate::handback::plans_divert_v6(&self.steering.target_plan()) {
+            (backlog, self.engine.pending().len() as u64)
+        } else {
+            // Counted no further than just past the allowance: the
+            // answer is the same, and the cost stays the allowance's.
+            let cap = allowance.saturating_add(1);
+            (
+                backlog.min(self.source.route_backlog_family(false, cap)),
+                self.engine
+                    .pending()
+                    .family_len_capped(false, usize::try_from(cap).unwrap_or(usize::MAX))
+                    as u64,
+            )
+        };
         let failing = self.last_drain_error.is_some();
         (failing || neighbours > 0 || backlog.saturating_add(pending) > allowance).then_some(
             Behind {
@@ -5005,6 +5590,12 @@ impl Observe for ObserveView {
 
     fn poll_reverify(&mut self, now: std::time::Instant) {
         let mut c = self.core.borrow_mut();
+        // The IPv6 table gate first: its check is a verify re-run of its
+        // own, and a pass here is a fresh verdict the schedule below sees.
+        if let Some(outcome) = c.advance_v6_table(now) {
+            c.report_reverify(outcome, "the IPv6 table finished loading into a fresh VPP");
+            return;
+        }
         let counts = c.engine.counts();
         // Stale two ways (`verify::ReverifySchedule`): failed only on
         // what the table can outgrow, or taken against too little of the
@@ -5065,33 +5656,7 @@ impl Observe for ObserveView {
             None => "the table was clean again".to_string(),
         };
         match c.engine.refresh_verify() {
-            Ok(outcome) => {
-                let summary = outcome.summary_with(c.engine.v6_ledger().as_ref());
-                let kind = if outcome.passed() {
-                    tracing::info!(outcome = %summary, cause = %cause, "verify re-run: passed");
-                    event_log::Event::info(crate::MODULE_NAME, event_kind::VERIFY_PASSED)
-                } else if outcome.restart_worthy() {
-                    tracing::warn!(
-                        outcome = %summary,
-                        cause = %cause,
-                        remedy = crate::verify::MISMATCH_REMEDY,
-                        "verify re-run found FIB mismatches; a re-run tears nothing down, so \
-                         VPP stays up and steering already in place is unchanged, but no steer \
-                         that diverts more is admitted on this verdict, and it is not re-run"
-                    );
-                    event_log::Event::warn(crate::MODULE_NAME, event_kind::VERIFY_FAILED).detail(
-                        "re-run; nothing is torn down by a re-run, and a first steer is held",
-                    )
-                } else {
-                    tracing::info!(outcome = %summary, cause = %cause, "verify re-run: still incomplete");
-                    event_log::Event::info(crate::MODULE_NAME, event_kind::VERIFY_INCOMPLETE)
-                };
-                kind.field("outcome", summary.to_string())
-                    .field("rerun", true)
-                    .field("cause", cause)
-                    .emit();
-                c.refreshed_verify = Some(outcome);
-            }
+            Ok(outcome) => c.report_reverify(outcome, &cause),
             // The API is the loop's business: a lost socket is reconnected
             // by the next tick's `api_ready`, exactly as after a failed
             // steady-state drain. The verdict stands as it was.
@@ -5607,8 +6172,10 @@ impl ObserveView {
             feed_session,
             fresh_hold,
             seeded_fresh,
+            fresh_last_ask,
             last_placement,
             load_progress,
+            v4_first,
             ..
         } = &mut *c;
         // Follow bridge neighbours spanning tree moved, before this
@@ -5655,6 +6222,22 @@ impl ObserveView {
         // reports a fault that recovered as though it were still
         // happening.
         *last_drain_error = r.as_ref().err().map(|e| e.to_string());
+        // VPP holds every route the mirror does, for the convergence's
+        // purposes: everything (an idle drain, nothing at the source), or,
+        // in a fresh convergence that finishes with IPv4 (`v4_first`),
+        // every IPv4 route and neighbour change while IPv6 keeps loading
+        // behind it ([`V6TableGate`] keeps the v6 half of steering off
+        // VPP until its own table is in). Both pending maps order IPv4
+        // before IPv6, so on a full table this is about a fifth of the load
+        // sooner; the count, not the order, decides it.
+        let all_drained = matches!(r, Ok(crate::driver::Drain::Idle)) && source.backlog() == 0;
+        let v4_drained = *v4_first
+            && !all_drained
+            && r.is_ok()
+            && engine.pending().family_len_capped(false, 0) == 0
+            && source.backlog_split().neighbours == 0
+            && source.route_backlog_family(false, 0) == 0;
+        let drained = all_drained || v4_drained;
         // The fresh-resync hold: an idle pending map during a fresh
         // resync is NOT completion while the authority still says the
         // source is short — it is what "bird has not dumped yet" looks
@@ -5683,8 +6266,8 @@ impl ObserveView {
         // Source wait: VPP holds the whole mirror (an idle drain) AND the
         // source has nothing queued. An idle drain with a backlog is a
         // batch done and the next one still loading, so it is load time.
-        if let (Ok(d), Some(hold)) = (&r, fresh_hold.as_mut()) {
-            let waiting = *d == crate::driver::Drain::Idle && source.backlog() == 0;
+        if let (Ok(_), Some(hold)) = (&r, fresh_hold.as_mut()) {
+            let waiting = drained;
             match (waiting, hold.idle_since) {
                 (true, None) => hold.idle_since = Some(std::time::Instant::now()),
                 (false, Some(t)) => {
@@ -5694,7 +6277,8 @@ impl ObserveView {
                 _ => {}
             }
         }
-        if let (Ok(crate::driver::Drain::Idle), Some(hold)) = (&r, fresh_hold.as_mut()) {
+        let idle = matches!(r, Ok(crate::driver::Drain::Idle));
+        if let (true, Some(hold)) = (idle || drained, fresh_hold.as_mut()) {
             let have = source.route_count();
             let attested = authority_current(completeness, have) == Some(true);
             let door = !attested
@@ -5704,7 +6288,33 @@ impl ObserveView {
                     std::time::Instant::now(),
                     now_unix(),
                 );
-            let released = (attested || door) && source.backlog() == 0;
+            let released = (attested || door) && drained;
+            // VPP holds the whole mirror and only the authority's word is
+            // missing: ask for it now rather than at its interval
+            // ([`FRESH_ASK_FLOOR`]).
+            let now = std::time::Instant::now();
+            let seq = source.change_seq();
+            if fresh_hold_asks(
+                drained,
+                released,
+                hold.asked_at_seq != Some(seq),
+                *fresh_last_ask,
+                now,
+            ) {
+                if let Some(h) = completeness.as_ref() {
+                    if h.request_check() {
+                        hold.asks += 1;
+                        tracing::debug!(
+                            have,
+                            asks = hold.asks,
+                            "fresh resync holds the whole mirror; asked the completeness \
+                             authority for a check now"
+                        );
+                    }
+                }
+                hold.asked_at_seq = Some(seq);
+                *fresh_last_ask = Some(now);
+            }
             if !released {
                 if !hold.announced {
                     hold.announced = true;
@@ -5718,6 +6328,12 @@ impl ObserveView {
                     .as_ref()
                     .and_then(|h| h.latest_verdict().0)
                     .map_or(0, |rep| rep.authority_routes);
+                // IPv6 still loading behind a drained IPv4 is progress, and
+                // asked for at once: `AwaitingSource` would leave it to one
+                // batch a tick while the authority is waited on.
+                if v4_drained {
+                    return Ok(crate::driver::Drain::More);
+                }
                 return Ok(crate::driver::Drain::AwaitingSource { have, want });
             }
             if door {
@@ -5768,7 +6384,13 @@ impl ObserveView {
                     .field("load_ms", load_ms)
                     .field("source_wait_ms", source_wait_ms)
                     .field("drain_ms", drain_ms)
-                    .field("api_wait_ms", api_wait_ms);
+                    .field("api_wait_ms", api_wait_ms)
+                    .field("authority_asked", u64::from(hold.asks))
+                    .field(
+                        "v6_owed",
+                        (engine.pending().family_len_capped(true, usize::MAX) as u64)
+                            .saturating_add(source.route_backlog_family(true, u64::MAX)),
+                    );
             if let Some((core, at)) = hold.sender_moved {
                 ev = ev.field("sender_core", u64::from(core)).field(
                     "sender_moved_ms",
@@ -5792,6 +6414,19 @@ impl ObserveView {
         if release_hold {
             *fresh_hold = None;
         }
+        // The convergence is complete on IPv4: `Idle` is what lets the
+        // driver raise `SyncComplete`. Only here, with the hold released or
+        // never armed (an armed one returned above), and only while
+        // `v4_first` is armed, which `start_verify` clears, so a converged
+        // state's drain goes on reporting `More` for the IPv6 still owed.
+        if v4_drained && fresh_hold.is_none() {
+            tracing::info!(
+                v6_owed = engine.pending().family_len_capped(true, usize::MAX),
+                "fresh resync holds every IPv4 route: verifying now while IPv6 keeps loading; \
+                 the IPv6 half of steering waits for its own table"
+            );
+            return Ok(crate::driver::Drain::Idle);
+        }
         r.map_err(|e| step_error(engine, e))
     }
 }
@@ -5813,6 +6448,9 @@ impl Effects for EffectsView {
         // A new VPP is another main thread to watch the sender against.
         c.sender_watch = None;
         c.load_progress = None;
+        // A new VPP starts with no table: its IPv6 half waits for one, and
+        // the gap a previous one measured is over.
+        c.v4_only_steered_at = None;
         if let Some(f) = c.core_fence.as_mut() {
             let was_held = f.is_held();
             match f.engage(std::time::Instant::now()) {
@@ -5897,6 +6535,9 @@ impl Effects for EffectsView {
         // predict from the config the operator just applied.
         if outcome.is_ok() {
             c.commit_drift_scope();
+            // Nothing is steered: an IPv4-only steer is over, and a later one
+            // starts its own gap (review finding, PR #443).
+            c.v4_only_steered_at = None;
         }
         outcome
     }
@@ -5924,6 +6565,9 @@ impl Effects for EffectsView {
             c.commit_drift_scope();
         } else {
             c.note_partial_steer();
+        }
+        if matches!(outcome, Ok(SteerOutcome::Steered)) {
+            c.note_v6_half();
         }
         outcome
     }
@@ -6115,6 +6759,9 @@ impl Effects for EffectsView {
         } else {
             c.note_partial_steer();
         }
+        if matches!(outcome, Ok(SteerOutcome::Steered)) {
+            c.note_v6_half();
+        }
         outcome
     }
 
@@ -6197,6 +6844,10 @@ impl Effects for EffectsView {
         // The fresh arm below re-arms it when it applies.
         c.fresh_hold = None;
         c.seeded_fresh = false;
+        // And IPv4-first and the IPv6 table gate: an adopted VPP holds its
+        // table, and the fresh arm below shuts the gate again.
+        c.v4_first = false;
+        c.v6_table = V6TableGate::Open;
         // As is a release's walk: it diffed against that attempt's ledger.
         c.release_walk = None;
         // The preserved ledger, if the attach wiring handed one over:
@@ -6390,6 +7041,20 @@ impl Effects for EffectsView {
         // encodes.
         let fresh = deferral.is_none();
         c.deferred_resync = deferral;
+        // A fresh VPP's IPv6 table starts empty: the v6 half of steering
+        // waits for it, and the convergence finishes with IPv4. An adopted
+        // one already holds its table.
+        let carries_v6 = c.engine.counts().v6.is_some();
+        c.v4_first = fresh && carries_v6;
+        c.v6_checked_at = None;
+        c.v6_table = if fresh && carries_v6 {
+            V6TableGate::Held {
+                since: std::time::Instant::now(),
+                why: V6Held::Loading,
+            }
+        } else {
+            V6TableGate::Open
+        };
         if fresh && c.completeness.is_some() {
             tracing::info!(
                 "fresh resync under a completeness authority: routes install as the \
@@ -6406,6 +7071,8 @@ impl Effects for EffectsView {
                 api_wait_at: c.engine.api_wait(),
                 drained: std::time::Duration::ZERO,
                 sender_moved: None,
+                asked_at_seq: None,
+                asks: 0,
             });
         }
         Ok(())
@@ -6413,6 +7080,9 @@ impl Effects for EffectsView {
 
     fn start_verify(&mut self) -> Result<(), StepError> {
         let mut c = self.core.borrow_mut();
+        // The convergence reached its verify: from here a drain with IPv6
+        // still owed is `More`, as in any converged state.
+        c.v4_first = false;
         // A seeded ledger is verified with its PATHS compared too: the
         // preserved record's claim is "VPP holds these routes through
         // these paths", and this process never saw VPP acknowledge any
@@ -6420,6 +7090,13 @@ impl Effects for EffectsView {
         let seeded = c.seeded.is_some();
         match c.engine.run_verify_paths(seeded) {
             Ok(mut verdict) => {
+                // Every convergence's verify judges the IPv6 table too, an
+                // adopted VPP's included: mismatches there shut the v6 half's
+                // gate, which a preserved VPP's earlier failed check would
+                // otherwise not survive into (review finding, PR #443).
+                if let V6Check::Mismatched(probes) = V6Check::of(verdict.outcome.v6.as_ref()) {
+                    c.fail_v6_table(probes);
+                }
                 // A failed delivery attempt narrows the verdict, because
                 // the ledger's counts cannot describe one. `apply_changes`
                 // hands an unapplied delta batch back to the source, so
@@ -6659,6 +7336,175 @@ mod tests {
     /// seed, a seed past its max-age, a reconnect, no stream, and an
     /// authority whose latest reading is not "upstreams loading, nothing
     /// else" — or is too old to act on.
+    /// Every transition of the IPv6 table gate: loading holds until the
+    /// table is in and a check decides; a match with nothing unresolvable
+    /// opens it; unresolvable routes hold it until they resolve or the
+    /// grace runs out; a mismatch holds it for good; an inconclusive check
+    /// stays loading for a retry.
+    #[test]
+    fn the_v6_table_gate_moves_only_on_a_decided_check_and_its_grace() {
+        let now = std::time::Instant::now();
+        let later = |d: std::time::Duration| now + d;
+        // Loading.
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, false, None, 0, now),
+            Ok(V6Held::Loading),
+            "still owed: no check, no move"
+        );
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, true, None, 0, now),
+            Ok(V6Held::Loading),
+            "loaded, but no check ran this tick"
+        );
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, true, Some(V6Check::Inconclusive), 0, now),
+            Ok(V6Held::Loading),
+            "a check that decided nothing is retried"
+        );
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, true, Some(V6Check::Matched), 0, now),
+            Err(V6Admitted::Checked)
+        );
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, true, Some(V6Check::Mismatched(3)), 0, now),
+            Ok(V6Held::Mismatch { probes: 3 })
+        );
+        assert_eq!(
+            v6_gate_next(V6Held::Loading, true, Some(V6Check::Matched), 2, now),
+            Ok(V6Held::Incomplete { since: now })
+        );
+        // Unresolvable: resolves, waits, or times out.
+        let held = V6Held::Incomplete { since: now };
+        assert_eq!(
+            v6_gate_next(
+                held,
+                true,
+                None,
+                0,
+                later(std::time::Duration::from_secs(5))
+            ),
+            Err(V6Admitted::Resolved)
+        );
+        assert_eq!(
+            v6_gate_next(held, true, None, 2, later(V6_UNRESOLVABLE_GRACE / 2)),
+            Ok(held)
+        );
+        assert_eq!(
+            v6_gate_next(held, true, None, 2, later(V6_UNRESOLVABLE_GRACE)),
+            Err(V6Admitted::Grace)
+        );
+        assert_eq!(
+            v6_gate_next(held, false, None, 0, later(V6_UNRESOLVABLE_GRACE)),
+            Ok(V6Held::Loading),
+            "busy again: neither resolution nor the grace opens it onto a partial table"
+        );
+        // Mismatch: nothing samples its way out.
+        let failed = V6Held::Mismatch { probes: 1 };
+        assert_eq!(
+            v6_gate_next(
+                failed,
+                true,
+                Some(V6Check::Matched),
+                0,
+                later(V6_UNRESOLVABLE_GRACE)
+            ),
+            Ok(failed)
+        );
+    }
+
+    /// The reasons the gate gives, as the steering row prints them.
+    #[test]
+    fn the_v6_table_gate_describes_why_it_holds() {
+        let now = std::time::Instant::now();
+        let held = |why| V6TableGate::Held { since: now, why };
+        assert_eq!(V6TableGate::Open.describe(0, now), None);
+        assert_eq!(
+            held(V6Held::Loading).describe(0, now).as_deref(),
+            Some("loading")
+        );
+        assert_eq!(
+            held(V6Held::Incomplete { since: now })
+                .describe(3, now)
+                .as_deref(),
+            Some("3 route(s) missing (see fib-v6); let in anyway in 600s")
+        );
+        assert_eq!(
+            held(V6Held::Incomplete { since: now }).reason(),
+            Some("incomplete")
+        );
+        assert_eq!(
+            held(V6Held::Mismatch { probes: 2 })
+                .describe(0, now)
+                .as_deref(),
+            Some("verify found 2 mismatched probe(s); a VPP restart rebuilds the table")
+        );
+    }
+
+    /// What a verify's IPv6 half says about the table: mismatches decide,
+    /// an empty sample over a table decides nothing, and no table (or no
+    /// family) leaves nothing to hold back.
+    #[test]
+    fn a_v6_check_reads_the_verify_s_ipv6_half() {
+        use crate::verify::FamilyVerify;
+        assert_eq!(V6Check::of(None), V6Check::Matched);
+        let ok = FamilyVerify {
+            sampled: 64,
+            table: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(V6Check::of(Some(&ok)), V6Check::Matched);
+        let empty = FamilyVerify::default();
+        assert_eq!(V6Check::of(Some(&empty)), V6Check::Matched, "no IPv6 table");
+        let unsampled = FamilyVerify {
+            table: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(V6Check::of(Some(&unsampled)), V6Check::Inconclusive);
+        let bad = FamilyVerify {
+            sampled: 64,
+            table: 1_000,
+            mismatches: vec![crate::verify::Mismatch::NoPaths {
+                prefix: IpPrefix::V6 {
+                    addr: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    prefix_len: 32,
+                },
+            }],
+            ..Default::default()
+        };
+        assert_eq!(V6Check::of(Some(&bad)), V6Check::Mismatched(1));
+    }
+
+    /// The fresh hold asks the authority once per state of the mirror,
+    /// only while VPP holds it and the hold is not released, and never
+    /// within the floor of the last ask.
+    #[test]
+    fn a_fresh_hold_asks_once_a_mirror_state_and_never_within_the_floor() {
+        let now = std::time::Instant::now();
+        assert!(
+            fresh_hold_asks(true, false, true, None, now),
+            "first idle pass"
+        );
+        assert!(
+            !fresh_hold_asks(false, false, true, None, now),
+            "VPP is still behind the mirror: nothing new to ask about"
+        );
+        assert!(
+            !fresh_hold_asks(true, true, true, None, now),
+            "released: nothing to wait for"
+        );
+        assert!(
+            !fresh_hold_asks(true, false, false, None, now),
+            "the mirror has not changed since the last ask"
+        );
+        let recent = now - (FRESH_ASK_FLOOR - std::time::Duration::from_secs(1));
+        assert!(
+            !fresh_hold_asks(true, false, true, Some(recent), now),
+            "a changed mirror within the floor waits"
+        );
+        let old = now - FRESH_ASK_FLOOR;
+        assert!(fresh_hold_asks(true, false, true, Some(old), now));
+    }
+
     #[test]
     fn the_seeded_fresh_door_needs_a_whole_seed_a_first_stream_and_loading_only() {
         use packetframe_common::fib::{FeedLiveness, STEER_MAX_REPORT_AGE};

@@ -230,7 +230,9 @@ pub struct FrrAuthorityChecker {
     seed_blocked_last: bool,
     /// Requests for a check now: the BGP listener holding a GC for a
     /// reading of the upstreams taken in its session
-    /// ([`crate::fib::route_source_bgp::FeedGcHold`]).
+    /// ([`crate::fib::route_source_bgp::FeedGcHold`]), and a second tier
+    /// holding something back on this authority's word
+    /// ([`TableCompleteness::request_check`]).
     check_requests: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -340,7 +342,7 @@ impl FrrAuthorityChecker {
                     debug!("FRR authority: the route source started streaming after a ledger seed; checking now");
                 }
                 _ = requested(self.check_requests.as_deref()) => {
-                    debug!("FRR authority: a held GC asked for a reading of the upstreams; checking now");
+                    debug!("FRR authority: a check was asked for (a held GC, or a second tier's hold); checking now");
                 }
             }
             // The check races shutdown too. With a 30 s subprocess

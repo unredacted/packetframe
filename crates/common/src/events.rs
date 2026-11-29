@@ -148,6 +148,16 @@ pub mod kind {
     pub const VPP_RESTART: &str = "vpp_restart";
     pub const HANDBACK_READY: &str = "handback_ready";
     pub const HANDBACK_HELD_BACK: &str = "handback_held_back";
+    /// A fresh VPP's IPv6 table is in and checked: the IPv6 half of
+    /// steering may go in (vpp-offload's IPv6 table gate).
+    pub const V6_TABLE_READY: &str = "v6_table_ready";
+    /// The IPv6 table check found mismatches: the IPv6 half stays held
+    /// until a VPP restart rebuilds the table.
+    pub const V6_TABLE_FAILED: &str = "v6_table_failed";
+    /// A steer landed IPv4 while the IPv6 table gate held the IPv6 half.
+    pub const V6_HALF_HELD: &str = "v6_half_held";
+    /// The IPv6 half of steering followed IPv4.
+    pub const V6_HALF_STEERED: &str = "v6_half_steered";
     /// The set of named unresolvable routes changed (rate-limited at the
     /// source); `detail` "none" once it empties.
     pub const UNRESOLVABLE_ROUTES: &str = "unresolvable_routes";
