@@ -939,6 +939,10 @@ impl StatusSnapshot {
             && (!self.state.has_process()
                 || matches!(self.api, ApiHealth::Silent { .. })
                 || fib_unverified
+                // Early rules whose subset lost a route since they
+                // landed, whatever the full verify said: what they divert
+                // follows a covering route the wrong way.
+                || self.inbound_holes().is_some()
                 || !self.blackhole_ports().is_empty())
     }
 
@@ -2405,6 +2409,13 @@ impl StatusSnapshot {
             // just moved. The IPv4 clause is read from the same installed
             // rules: a v6-only allowlist beside `v6-divert` diverts no
             // IPv4, and the row must not say it does.
+            (true, _) if self.inbound_holes().is_some() => (
+                HealthState::Unhealthy,
+                Some(format!(
+                    "inbound-first rules divert traffic whose routes no longer hold: {}",
+                    self.inbound_holes().expect("checked above")
+                )),
+            ),
             (true, _) if self.inbound_steered().is_some() => {
                 let ports = self
                     .inbound_first
@@ -2415,7 +2426,7 @@ impl StatusSnapshot {
                     HealthState::Healthy,
                     Some(format!(
                         "inbound-first: IPv4 by destination steered on {ports}; the other \
-                         ports and IPv6 follow the full verify"
+                         ports and IPv6 follow once the full table verifies"
                     )),
                 )
             }
@@ -5736,7 +5747,7 @@ mod tests {
         assert_eq!(steering.state, HealthState::Healthy);
         let msg = steering.message.expect("explains itself");
         assert!(
-            msg.contains("eth2, eth3") && msg.contains("full verify"),
+            msg.contains("eth2, eth3") && msg.contains("full table verifies"),
             "{msg}"
         );
 
@@ -5750,6 +5761,22 @@ mod tests {
         assert_eq!(fib.state, HealthState::Unhealthy);
         assert!(fib.message.unwrap().contains("unresolvable"));
         assert_eq!(holed.report().overall, HealthState::Unhealthy);
+
+        // After an incomplete full verify the early rules stay, and a hole
+        // in their subset still pages, whatever the verdict.
+        let mut incomplete = holed.clone();
+        incomplete.state = State::Ready;
+        incomplete.fib = FibSync::Unfit {
+            age: Duration::from_secs(1),
+            summary: "withheld=1".into(),
+            reruns: false,
+            sampled: 64,
+            table: 4_096,
+        };
+        assert_eq!(incomplete.report().overall, HealthState::Unhealthy);
+        let steering = row(&incomplete, SUBSYS_STEERING);
+        assert_eq!(steering.state, HealthState::Unhealthy);
+        assert!(steering.message.unwrap().contains("no longer hold"));
 
         // Steered before a verify WITHOUT an inbound-first steer is still
         // the page it always was.

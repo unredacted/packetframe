@@ -36,6 +36,10 @@ pub struct InboundFirst {
     /// The last subset verify or link gate that refused the steer, while
     /// it waits.
     pub refused: Option<String>,
+    /// The full verify ran (its event is written once). The state outlives
+    /// it while the early rules are what the NIC holds: after a
+    /// `VerifyIncomplete` they stay, and their subset is still re-read.
+    pub verified: bool,
 }
 
 /// A point in the load, with how far it had got.
@@ -58,6 +62,7 @@ impl InboundFirst {
             steered: None,
             waiting: None,
             refused: None,
+            verified: false,
         }
     }
 

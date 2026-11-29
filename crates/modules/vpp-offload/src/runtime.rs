@@ -6145,6 +6145,14 @@ impl Effects for EffectsView {
         c.gate_v6_for_steer();
         let outcome = c.steering.steer();
         c.record_steering();
+        // The whole target is what the NIC holds now: an inbound-first
+        // steer's state has nothing left to describe.
+        if matches!(
+            outcome,
+            Ok(SteerOutcome::Steered | SteerOutcome::NothingToSteer)
+        ) {
+            c.inbound = None;
+        }
         // One of the places every steer passes through — the
         // operator's reconfigure and the driver's automatic retry
         // alike — so the staged scope lands whichever asked, and
@@ -6715,14 +6723,25 @@ impl Effects for EffectsView {
 
     fn start_verify(&mut self) -> Result<(), StepError> {
         let mut c = self.core.borrow_mut();
-        // The load is done. Taken now, so a verify resumed after an
-        // interruption does not report it twice. An inbound-first steer
-        // that landed keeps its rules and its narrowed target until the
-        // next steer widens it (`Effects::steer`): the one this verify's
-        // `VerifyPassed` asks for, or the retry after a `VerifyIncomplete`.
-        // Until then the NIC audit judges the rules against the plan they
-        // were installed under.
-        let inbound = c.inbound.take();
+        // The load is done. An inbound-first steer that landed keeps its
+        // rules, its narrowed target and its state until a full steer
+        // succeeds (`Effects::steer`): the one this verify's `VerifyPassed`
+        // asks for, or the retry after a `VerifyIncomplete`. Until then the
+        // NIC audit judges the rules against the plan they were installed
+        // under, and the status re-reads their subset (a hole there is
+        // steered-but-broken whatever this verdict says). One that never
+        // landed is over. Marked verified so a verify resumed after an
+        // interruption does not report it twice.
+        let inbound = c.inbound.as_ref().filter(|i| !i.verified).cloned();
+        let landed = !c.steering.installed().is_empty()
+            && c.inbound.as_ref().is_some_and(|i| i.steered.is_some());
+        if landed {
+            if let Some(i) = c.inbound.as_mut() {
+                i.verified = true;
+            }
+        } else {
+            c.inbound = None;
+        }
         if c.steering.installed().is_empty() {
             c.steering.set_inbound_only(false);
         }
