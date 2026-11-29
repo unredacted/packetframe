@@ -17,8 +17,8 @@
 //!   release can clear them even when the in-memory module never saw
 //!   them — MCAM outlives both the VPP process and the daemon), then
 //!   the VPP process (slice 4), then vfio unbind → rebind to the
-//!   kernel VF driver → `sriov_numvfs = 0` → hugepage release. The
-//!   inverse of acquisition, always.
+//!   kernel VF driver → hugepage release. The inverse of acquisition,
+//!   except that the VF stays (`acquire::release` says why).
 //! - **Every sysfs mutation takes a base-path parameter** so ordering
 //!   and error paths are unit-testable on host CI against a tempdir
 //!   (the `validate_interfaces_in` pattern). The `/`-rooted wrappers
@@ -676,16 +676,6 @@ pub fn ensure_vf_in(sysfs_net: &Path, iface: &str) -> Result<String, String> {
     Ok(pci)
 }
 
-/// Remove the port's VFs. Ignores an already-zero count.
-pub fn release_vf_in(sysfs_net: &Path, iface: &str) -> Result<(), String> {
-    let numvfs_path = sysfs_net.join(iface).join("device").join("sriov_numvfs");
-    let current: u32 = read_trim(&numvfs_path)?.parse().unwrap_or(0);
-    if current == 0 {
-        return Ok(());
-    }
-    write_str(&numvfs_path, "0")
-}
-
 /// Bind `vf_pci` to vfio-pci via driver_override, unbinding from the
 /// kernel VF driver if bound. Adoption-aware: already-on-vfio-pci is
 /// success; bound to any OTHER driver than the expected kernel one is
@@ -754,8 +744,8 @@ pub fn unbind_vfio_in(
     // Symmetric with the acquisition-side refusal: a VF bound to
     // something that is neither vfio-pci nor the expected kernel
     // driver is not ours. Previously any non-None driver fell through
-    // to "clear override + return Ok", and the caller then proceeded
-    // to `sriov_numvfs = 0` — destroying a VF another driver owns.
+    // to "clear override + return Ok", and the caller then dropped the
+    // port from its record — forgetting a VF another driver owns.
     match current_driver(&dev).as_deref() {
         Some("vfio-pci") => {
             write_str(&sysfs_pci_drivers.join("vfio-pci").join("unbind"), vf_pci)?;
@@ -1507,11 +1497,6 @@ mod tests {
         fs::write(dev.join("sriov_numvfs"), "3").unwrap();
         let err = ensure_vf_in(&net, "eth4").unwrap_err();
         assert!(err.contains("refuses to guess"), "{err}");
-
-        // Release: 3→0 write; 0 is a no-op.
-        release_vf_in(&net, "eth4").unwrap();
-        assert_eq!(fs::read_to_string(dev.join("sriov_numvfs")).unwrap(), "0");
-        release_vf_in(&net, "eth4").unwrap();
     }
 
     #[test]
@@ -1613,7 +1598,7 @@ mod tests {
         #[cfg(unix)]
         {
             // A VF another driver owns must NOT be torn down — the
-            // caller would go on to destroy it via sriov_numvfs=0.
+            // caller would go on to forget it.
             std::os::unix::fs::symlink(drivers.join("mlx5_core"), dev.join("driver")).unwrap();
             let err = unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").unwrap_err();
             assert!(err.contains("another driver owns"), "{err}");

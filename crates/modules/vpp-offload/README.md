@@ -35,7 +35,8 @@ that touches the NIC is specific to it:
   [vpp-unifi](https://github.com/unredacted/vpp-unifi) builds one for
   UniFi gateways from unmodified upstream source.
 - **VF handling** returns a VF to the kernel's `rvu_nicvf` driver
-  when VPP releases it.
+  when VPP releases it, and leaves it there: removing a VF can panic
+  this PF driver (the runbook's "Why detach leaves the VFs").
 
 Attach reads each `port`'s driver before it touches any NIC, and
 refuses, naming each port that is not on `rvu_nicpf`. `packetframe
