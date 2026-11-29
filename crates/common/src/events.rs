@@ -137,6 +137,15 @@ pub mod kind {
     /// name, `core_dumped`, `pid`, and `output`, the file its stdout and
     /// stderr went to.
     pub const VPP_KILLED: &str = "vpp_killed";
+    /// `packetframe vpp restart`, one event per step of one request
+    /// (`request`, the CLI's id): `outcome` `refused` (nothing changed;
+    /// `detail` why), `begun` (steering down and the old VPP stopped:
+    /// `was_steered`, `will_steer`, `old_pid`, `binary`, `api_check`,
+    /// `stopped_ms`), `loaded` (the fresh VPP verified: `api_ms`,
+    /// `ready_ms`), `steered` (`steered_ms`) or `failed` (`detail`).
+    /// Times are from the request reaching the supervision loop; `done`
+    /// marks the request's last event.
+    pub const VPP_RESTART: &str = "vpp_restart";
     pub const HANDBACK_READY: &str = "handback_ready";
     pub const HANDBACK_HELD_BACK: &str = "handback_held_back";
     /// The set of named unresolvable routes changed (rate-limited at the

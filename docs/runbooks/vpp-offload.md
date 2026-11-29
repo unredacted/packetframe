@@ -94,6 +94,7 @@ running badly.
 - [Triage by symptom](#triage-by-symptom)
 - [Numbers: measured vs published-on-faith](#numbers-measured-vs-published-on-faith)
 - [Install and upgrade on the router](#install-and-upgrade-on-the-router)
+- [VPP upgrade without a daemon restart](#vpp-upgrade-without-a-daemon-restart)
 - [The kernel path for exempt traffic](#the-kernel-path-for-exempt-traffic)
 - [IRQ affinity before attach](#irq-affinity-before-attach)
 - [The core fence during a fresh load](#the-core-fence-during-a-fresh-load)
@@ -5322,9 +5323,11 @@ boot-fatal FAIL still prints `Result: PASS` and exits 0 — read (or
 grep) the `vpp.sysctl-hugepages` row; do not gate a reboot on
 `packetframe feasibility && reboot`.
 
-Upgrade is `detach → install → attach`. There is no cross-version
-adoption: the state file records the VPP version, and a mismatch is
-refused rather than adopted.
+A PacketFrame upgrade is `detach → install → attach`. There is no
+cross-version adoption: the state file records its schema version, and
+a mismatch is refused rather than adopted. A **VPP** upgrade needs none
+of that: see [VPP upgrade without a daemon
+restart](#vpp-upgrade-without-a-daemon-restart).
 
 The version in `SOURCE.json` is the *attested* VPP; the *compatible*
 set is anything whose CRCs match for the messages the module speaks,
@@ -5334,6 +5337,90 @@ adopting one is a deliberate two-repo sequence, and whether it needs a
 new packetframe release is answered by the `generated.rs` diff during
 the re-vendor. The full compatibility model and bump procedure:
 `crates/modules/vpp-offload/vpp-api/README.md`.
+
+## VPP upgrade without a daemon restart
+
+`packetframe vpp restart` replaces the running VPP with a fresh process
+while the daemon keeps running. Use it after installing a new VPP
+package, instead of stop → `detach --all` → install → start. That
+sequence leaves the box on the plain kernel until the fast path
+re-attaches, then waits on the route-ledger seed and the route source
+before VPP even starts loading. A restart in place skips all of it: the
+fast path stays attached with its full FIB, the route mirror stays
+full, the BGP feed stays up, and the only time off VPP is the fresh
+VPP's own load.
+
+What it does, in order:
+
+1. **Checks the installed package's API files** (`<prefix>/share/vpp/api`
+   beside the configured binary, `/usr/share/vpp/api` for
+   `/usr/bin/vpp`) against this PacketFrame's definitions: every
+   message the handshake requires, by CRC. A mismatch refuses the
+   restart with nothing changed. The old VPP keeps forwarding and stays
+   steered. Files that are absent or unreadable leave the decision to
+   the handshake (step 4).
+2. **Takes steering off VPP** and waits for the NIC to confirm it.
+   Traffic moves to the eBPF fast path. A removal the NIC refuses
+   cancels the restart, and VPP keeps running and steered.
+3. **Stops the old VPP** as a crash teardown would, except that nothing
+   is counted as a failure. NICs, VFs and their bindings stay as they
+   are. The old process's exit frees its hugepages and the fresh one
+   maps them again, as after a crash.
+4. **Starts the VPP binary now on disk** after the base backoff (250 ms).
+   Its API handshake is checked as at attach. A CRC mismatch here ends
+   supervision with the reason on `packetframe status`, and the eBPF
+   fast path forwards. Recover by installing a matching VPP and
+   restarting PacketFrame.
+5. **Loads it from the route mirror**: the fresh load, with the [core
+   fence](#the-core-fence-during-a-fresh-load) and the starved-sender
+   move, then the verify.
+6. **Steers again** if steering was on before (or `steer-at-start` still
+   wants it), through every first-steer gate. A VPP that was not steered
+   stays in the staging state.
+
+The command answers once the old VPP is stopped (step 3), then follows
+the fresh load in the event log until steering is back, or until the
+load is verified when nothing is to be steered. `--no-wait` returns at
+step 3; `--timeout` (default 15m) bounds the follow. The restart goes on
+either way.
+
+```bash
+# 1. Install the new VPP package while VPP runs. The package must not
+#    stop VPP or unbind NICs on install (vpp-unifi's do not), and the
+#    boot-sysctl audit above still applies to every install.
+dpkg -i vpp_*.deb vpp-plugin-core_*.deb ...   # per the package's README
+packetframe feasibility | jq -e '.boot_sysctl_blockers | length == 0' >/dev/null
+
+# 2. Replace the running VPP.
+packetframe vpp restart
+#   vpp restart r1764331200000-4242: steering is down; the old VPP (pid 3121) is stopped
+#     and a fresh one spawns from /usr/bin/vpp (70 messages match the API files in
+#     /usr/share/vpp/api). It loads from the route mirror, then steering comes back once
+#     it verifies
+#   2026-11-28T10:00:00.412Z begun stopped_ms=0.6s
+#   2026-11-28T10:00:07.908Z loaded api_ms=1.1s ready_ms=7.5s
+#   2026-11-28T10:00:08.120Z steered api_ms=1.1s ready_ms=7.5s steered_ms=7.7s
+
+# 3. Afterwards, or from another shell meanwhile:
+packetframe status
+packetframe events --module vpp-offload --since 1h
+```
+
+Refusals, all with nothing changed:
+
+| Message | Meaning |
+|---|---|
+| `API mismatch for <msg>: our definitions say …, the VPP installed now says …` | The installed package's VPP speaks another API. Install a matching VPP, or upgrade PacketFrame first. |
+| `the VPP installed now does not define <msg>` | A plugin PacketFrame needs is missing from the installed package. |
+| `steering could not be taken off VPP (…)` | The NIC refused the removal. VPP keeps running and steered. |
+| `no VPP is running: the supervisor is already restarting it` | It is in backoff after a crash. Its next spawn runs the binary on disk anyway. |
+| `the running daemon (pid N) predates packetframe vpp restart` | The daemon is older than this CLI and would exit on the request's signal. Restart PacketFrame first. |
+
+The event log records each step as `vpp_restart` with the request id
+the command printed (`outcome` `refused`, `begun`, `loaded`, `steered`,
+`failed`). The times are from the request reaching the supervision
+loop, so `steered_ms` is the whole time traffic was off VPP. The
+teardown itself is also a `vpp_teardown` with `cause: RestartRequested`.
 
 ## The kernel path for exempt traffic
 

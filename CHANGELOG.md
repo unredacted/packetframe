@@ -38,6 +38,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **CLI and operations**
 
+- `packetframe vpp restart` replaces the running VPP with a fresh process while the daemon keeps running, so a new VPP package can be installed without stopping PacketFrame: steering comes off first, the fast path, route mirror and route source stay up, the binary on disk is started and loaded from the mirror, and steering returns once it verifies. It is refused with nothing changed when the installed package's API files disagree with PacketFrame's or the NIC refuses the unsteer; each step is a `vpp_restart` event. Needs a daemon of this version. [#PR](https://github.com/unredacted/packetframe/pull/PR)
 - `packetframe detach` keeps the fast-path route ledger, `--all` included, so the start after `detach --all` (changing VPP's version, a recovery) seeds its route table instead of loading it cold. That start still refuses a ledger that is past `max-age`, from another route source or forwarding mode, damaged, or not root's own. `detach --drop-ledger` removes it for a cold load (refused with `--keep-vpp` while a VPP is on record, since that VPP keeps its routes), and the `detach` event's `route_ledger` field says what happened to it. VPP's route ledger is unchanged: `--all` still removes it. [#435](https://github.com/unredacted/packetframe/pull/435), [#437](https://github.com/unredacted/packetframe/pull/437)
 
 ## [0.6.6] - 2026-11-28

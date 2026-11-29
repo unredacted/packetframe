@@ -31,6 +31,8 @@ mod probe;
 #[cfg(all(target_os = "linux", feature = "vpp-offload"))]
 mod sampler_cli;
 mod scrub;
+#[cfg(feature = "vpp-offload")]
+mod vpp_cli;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -226,6 +228,14 @@ enum Command {
         #[command(subcommand)]
         op: flow_export_cli::FlowExportOp,
     },
+    /// The running daemon's VPP: `restart` replaces it with a fresh
+    /// process (say, after installing a new VPP package) without
+    /// restarting the daemon.
+    #[cfg(feature = "vpp-offload")]
+    Vpp {
+        #[command(subcommand)]
+        op: vpp_cli::VppOp,
+    },
     /// The VPP sampler (flow export, lab tooling): its coverage and
     /// counters, its samples, and the desired.conf it samples by.
     #[cfg(all(target_os = "linux", feature = "vpp-offload"))]
@@ -267,11 +277,7 @@ enum Command {
     },
 }
 
-#[cfg(any(
-    feature = "probe",
-    feature = "dev-tools",
-    all(target_os = "linux", feature = "vpp-offload")
-))]
+#[cfg(any(feature = "probe", feature = "dev-tools", feature = "vpp-offload"))]
 fn parse_duration(s: &str) -> Result<Duration, String> {
     // Unit suffixes: `ms`, `s`, `m`, parsed in longest-match order so
     // `ms` wins over `s`. Bare integers are treated as seconds, which
@@ -450,6 +456,8 @@ fn main() -> ExitCode {
         Command::FlowSynth(args) => flow_synth::run(args),
         #[cfg(feature = "flow-export")]
         Command::FlowExport { op } => flow_export_cli::run(op),
+        #[cfg(feature = "vpp-offload")]
+        Command::Vpp { op } => vpp_cli::run(op),
         #[cfg(all(target_os = "linux", feature = "vpp-offload"))]
         Command::Sampler { op } => sampler_cli::run(op),
         #[cfg(feature = "probe")]

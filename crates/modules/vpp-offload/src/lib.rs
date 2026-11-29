@@ -75,6 +75,7 @@ pub mod nic;
 pub mod ntuple;
 pub mod process;
 pub mod resources;
+pub mod restart;
 pub mod runtime;
 pub mod sampler;
 pub mod schedule;
@@ -1889,6 +1890,19 @@ impl Module for VppOffloadModule {
         if let Some(attached) = self.attached.take() {
             attached.service.shutdown_preserving();
         }
+    }
+
+    fn restart_dataplane(&mut self, request: &str) -> ModuleResult<String> {
+        let Some(attached) = self.attached.as_ref() else {
+            return Err(ModuleError::other(
+                MODULE_NAME,
+                "vpp-offload is not attached; there is no VPP to replace",
+            ));
+        };
+        attached
+            .service
+            .request_restart(request)
+            .map_err(|e| ModuleError::other(MODULE_NAME, e))
     }
 
     fn detach(&mut self) -> ModuleResult<()> {

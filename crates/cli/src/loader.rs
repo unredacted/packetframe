@@ -106,6 +106,22 @@ const IDENTITY_NAME: &str = "packetframe.identity";
 #[cfg(all(target_os = "linux", feature = "fast-path"))]
 const RECONFIGURE_MARKER_NAME: &str = "last-reconfigure.timestamp";
 
+/// Sub-paths under `state-dir` for `packetframe vpp restart`: the CLI
+/// writes the request id to the first and sends SIGUSR2; the daemon
+/// removes it, asks vpp-offload, and answers in the second with one line,
+/// `OK <id> <message> <unix_ns>` or `ERR <id> <message> <unix_ns>`.
+#[cfg(target_os = "linux")]
+const VPP_RESTART_REQUEST_NAME: &str = "vpp-restart.request";
+#[cfg(target_os = "linux")]
+const VPP_RESTART_MARKER_NAME: &str = "last-vpp-restart";
+
+/// How long the CLI waits for the daemon to answer a restart: the
+/// module's own wait for the old VPP to stop
+/// (`packetframe_vpp_offload::service::RESTART_BUDGET`, 10 s) plus the
+/// signal loop's poll and margin.
+#[cfg(target_os = "linux")]
+const VPP_RESTART_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Polling cadence + timeout for the CLI side of the reconfigure
 /// handshake. 5s is plenty: the SIGHUP handler is synchronous and
 /// finishes in ~tens of ms (mostly LPM-trie diffs).
@@ -1199,11 +1215,11 @@ fn drive_signal_loop(
     allowlist: &packetframe_common::fib::SharedPrefixes,
 ) -> Result<Termination, String> {
     use signal_hook::{
-        consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1},
+        consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2},
         iterator::Signals,
     };
 
-    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP, SIGUSR1])
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2])
         .map_err(|e| format!("signal registration: {e}"))?;
 
     // Sample once immediately. Waiting a full interval would leave
@@ -1240,6 +1256,10 @@ fn drive_signal_loop(
                     tracing::warn!("SIGUSR1 received, breaker-triggered shutdown");
                     return Ok(Termination::BreakerTrip);
                 }
+                // `packetframe vpp restart`. Blocks this loop for as long
+                // as vpp-offload takes to stop the old VPP (bounded by its
+                // own budget), as a SIGHUP's reconfigure does.
+                SIGUSR2 => restart_dataplane_from_signal(state_dir, modules),
                 _ => {}
             }
         }
@@ -1547,33 +1567,100 @@ enum Published {
 /// real work; the marker is just a hint to the CLI ack-poller.
 #[cfg(all(target_os = "linux", feature = "fast-path"))]
 fn write_reconfigure_marker(path: &Path, status: &str) {
-    use std::io::Write;
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let body = format!("{} {}\n", crate::scrub::scrub_control_chars(status), now_ns);
-    // Same dirfd discipline as `write_state_record`: this runs as root
-    // in the daemon's SIGHUP handler, and a marker path resolved whole
-    // would follow an intermediate symlink to wherever it points.
-    let r = (|| -> std::io::Result<()> {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
-        let dir = create_and_open_dir_no_follow(parent)?;
-        let tmp = format!("{name}.tmp");
-        {
-            let mut f = openat_excl_with_retry(&dir, &tmp)?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-        }
-        renameat_within(&dir, &tmp, name)
-    })();
-    if let Err(e) = r {
-        tracing::warn!(error = %e, "could not write reconfigure marker");
+    if let Err(e) = write_file_no_follow(path, &body) {
+        tracing::warn!(error = %e, path = %path.display(), "could not write marker");
     }
+}
+
+/// Write `body` to `path` atomically (temp file, fsync, rename), with the
+/// same dirfd discipline as `write_state_record`: this runs as root, and
+/// a path resolved whole would follow an intermediate symlink to
+/// wherever it points.
+#[cfg(target_os = "linux")]
+fn write_file_no_follow(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let dir = create_and_open_dir_no_follow(parent)?;
+    let tmp = format!("{name}.tmp");
+    {
+        let mut f = openat_excl_with_retry(&dir, &tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+    }
+    renameat_within(&dir, &tmp, name)
+}
+
+/// A request id as `packetframe vpp restart` writes it: short, and only
+/// characters that need no escaping in a log line or a marker.
+#[cfg(target_os = "linux")]
+fn valid_restart_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Read and remove the restart request the CLI left in `state_dir`.
+/// Never follows a symlink, and reads at most a line's worth.
+#[cfg(all(target_os = "linux", feature = "fast-path"))]
+fn take_restart_request(state_dir: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = state_dir.join(VPP_RESTART_REQUEST_NAME);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("no restart request at {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(256)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let _ = std::fs::remove_file(&path);
+    let id = String::from_utf8_lossy(&buf).trim().to_string();
+    if !valid_restart_id(&id) {
+        return Err(format!("malformed restart request in {}", path.display()));
+    }
+    Ok(id)
+}
+
+/// SIGUSR2: `packetframe vpp restart`. Hands the request to vpp-offload
+/// and writes its answer where the CLI waits for it. A SIGUSR2 with no
+/// request on file (a stray `kill`) is logged and changes nothing.
+#[cfg(all(target_os = "linux", feature = "fast-path"))]
+fn restart_dataplane_from_signal(
+    state_dir: &Path,
+    modules: &mut [(String, Box<dyn packetframe_common::module::Module>)],
+) {
+    let marker = state_dir.join(VPP_RESTART_MARKER_NAME);
+    let id = match take_restart_request(state_dir) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(error = %e, "SIGUSR2 without a usable VPP restart request; ignored");
+            return;
+        }
+    };
+    tracing::info!(request = %id, "VPP restart requested");
+    let answer = match modules.iter_mut().find(|(name, _)| name == "vpp-offload") {
+        None => Err("vpp-offload is not running in this daemon".to_string()),
+        Some((_, m)) => m.restart_dataplane(&id).map_err(|e| e.to_string()),
+    };
+    let status = match &answer {
+        Ok(message) => format!("OK {id} {message}"),
+        Err(e) => format!("ERR {id} {e}"),
+    };
+    write_reconfigure_marker(&marker, &status);
 }
 
 /// CLI entry for `packetframe reconfigure <config>`. Reads the
@@ -1674,6 +1761,129 @@ pub fn reconfigure(_config_path: &Path) -> Result<(), ReconfigureError> {
     Err(ReconfigureError::Io(
         "reconfigure is Linux-only, the daemon cannot run on this host".into(),
     ))
+}
+
+/// Whether `pid` catches `sig` (`SigCgt` in `/proc/<pid>/status`). A
+/// daemon from before `packetframe vpp restart` leaves SIGUSR2 at its
+/// default disposition, which terminates the process: sending it one
+/// would stop the daemon instead of restarting VPP.
+#[cfg(target_os = "linux")]
+fn catches_signal(pid: libc::pid_t, sig: libc::c_int) -> Result<bool, String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("reading /proc/{pid}/status: {e}"))?;
+    caught_in_status(&status, sig).ok_or_else(|| format!("no SigCgt in /proc/{pid}/status"))
+}
+
+#[cfg(target_os = "linux")]
+fn caught_in_status(status: &str, sig: libc::c_int) -> Option<bool> {
+    let mask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigCgt:"))
+        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())?;
+    Some((1..=64).contains(&sig) && mask & (1u64 << (sig - 1)) != 0)
+}
+
+/// CLI entry for `packetframe vpp restart`: leave request `id` for the
+/// daemon named by the PID file, signal it, and wait for its answer —
+/// which comes once the old VPP is stopped. `Ok` carries the daemon's
+/// account of what follows.
+#[cfg(target_os = "linux")]
+pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, String> {
+    if !valid_restart_id(id) {
+        return Err(format!("malformed request id `{id}`"));
+    }
+    let config = Config::from_file(config_path).map_err(|e| format!("config parse: {e}"))?;
+    let state_dir = &config.global.state_dir;
+    let pid_path = state_dir.join(PIDFILE_NAME);
+    let marker_path = state_dir.join(VPP_RESTART_MARKER_NAME);
+    let pid = match crate::daemon_presence::presence_of(
+        &pid_path,
+        &state_dir.join(IDENTITY_NAME),
+        |p| is_daemon_process(p as libc::pid_t),
+        scan_for_running_daemon,
+    ) {
+        crate::daemon_presence::DaemonPresence::Running { pid } => pid as libc::pid_t,
+        crate::daemon_presence::DaemonPresence::Gone { why } => {
+            return Err(format!("no daemon is running: {why}"));
+        }
+        crate::daemon_presence::DaemonPresence::Unknown { why } => {
+            return Err(format!(
+                "cannot confirm the daemon named by {} ({why}); refusing to signal it",
+                pid_path.display()
+            ));
+        }
+    };
+    match catches_signal(pid, libc::SIGUSR2) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "the running daemon (pid {pid}) predates `packetframe vpp restart` and would \
+                 exit on its signal; restart PacketFrame on this version first"
+            ))
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot tell whether the daemon handles the request: {e}"
+            ))
+        }
+    }
+    write_file_no_follow(
+        &state_dir.join(VPP_RESTART_REQUEST_NAME),
+        &format!("{id}\n"),
+    )
+    .map_err(|e| format!("writing the restart request: {e}"))?;
+    let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
+    if rc != 0 {
+        let _ = std::fs::remove_file(state_dir.join(VPP_RESTART_REQUEST_NAME));
+        return Err(format!(
+            "kill -USR2 {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let start = std::time::Instant::now();
+    let interval = std::time::Duration::from_millis(RECONFIGURE_POLL_INTERVAL_MS);
+    loop {
+        if let Ok(body) = std::fs::read_to_string(&marker_path) {
+            if let Some(answer) = parse_restart_marker(&body, id) {
+                return answer;
+            }
+        }
+        if start.elapsed() >= VPP_RESTART_ACK_TIMEOUT {
+            return Err(format!(
+                "no answer from the daemon within {}s; `packetframe events --module \
+                 vpp-offload` records what it did with request {id}",
+                VPP_RESTART_ACK_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn vpp_restart(_config_path: &Path, _id: &str) -> Result<String, String> {
+    Err("vpp restart is Linux-only, the daemon cannot run on this host".into())
+}
+
+/// The daemon's answer to request `id`, or `None` while the marker holds
+/// another request's (or none yet).
+#[cfg(target_os = "linux")]
+fn parse_restart_marker(body: &str, id: &str) -> Option<Result<String, String>> {
+    let line = body.trim();
+    let (ok, rest) = match line.strip_prefix("OK ") {
+        Some(r) => (true, r),
+        None => (false, line.strip_prefix("ERR ")?),
+    };
+    let (theirs, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+    if theirs != id {
+        return None;
+    }
+    let message = match rest.rsplit_once(' ') {
+        Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) => head,
+        _ if rest.chars().all(|c| c.is_ascii_digit()) => "",
+        _ => rest,
+    }
+    .to_string();
+    Some(if ok { Ok(message) } else { Err(message) })
 }
 
 /// Whether `pid`'s executable could be a packetframe daemon — this
@@ -4034,5 +4244,52 @@ mod terminal_scrub_tests {
     fn the_marker_scrub_still_keeps_its_record_separator() {
         assert_eq!(crate::scrub::scrub_control_chars("a\nb\tc"), "a\nb\tc");
         assert_eq!(crate::scrub::scrub_control_chars("a\x1bb"), "a?b");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod vpp_restart_tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_is_taken_only_for_this_request() {
+        let ok = "OK r1-2 steering is down; the old VPP is stopped 1764331200000000000\n";
+        assert_eq!(
+            parse_restart_marker(ok, "r1-2"),
+            Some(Ok("steering is down; the old VPP is stopped".into()))
+        );
+        assert_eq!(parse_restart_marker(ok, "r9-9"), None, "another request's");
+        let err = "ERR r1-2 module `vpp-offload`: API mismatch 1764331200000000000";
+        assert_eq!(
+            parse_restart_marker(err, "r1-2"),
+            Some(Err("module `vpp-offload`: API mismatch".into()))
+        );
+        assert_eq!(
+            parse_restart_marker("OK r1-2 17643", "r1-2"),
+            Some(Ok(String::new()))
+        );
+        assert_eq!(parse_restart_marker("garbage", "r1-2"), None);
+        assert_eq!(parse_restart_marker("", "r1-2"), None);
+    }
+
+    #[test]
+    fn sigcgt_says_whether_sigusr2_is_caught() {
+        // SIGHUP, SIGINT, SIGUSR1, SIGUSR2 (12 → bit 11), SIGTERM.
+        let new = "Name:\tpacketframe\nSigCgt:\t0000000000004a03\n";
+        assert_eq!(caught_in_status(new, libc::SIGUSR2), Some(true));
+        // The same daemon before SIGUSR2 was registered.
+        let old = "SigCgt:\t0000000000004203\n";
+        assert_eq!(caught_in_status(old, libc::SIGUSR2), Some(false));
+        assert_eq!(caught_in_status(old, libc::SIGHUP), Some(true));
+        assert_eq!(caught_in_status("Name:\tx\n", libc::SIGUSR2), None);
+    }
+
+    #[test]
+    fn request_ids_are_plain_and_short() {
+        assert!(valid_restart_id("r1764331200000-4242"));
+        assert!(!valid_restart_id(""));
+        assert!(!valid_restart_id("r1 OK"));
+        assert!(!valid_restart_id("r1\nOK"));
+        assert!(!valid_restart_id(&"r".repeat(65)));
     }
 }
