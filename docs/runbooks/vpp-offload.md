@@ -1408,6 +1408,61 @@ To keep both but shorten how long a stale seed can forward, lower
 `route-ledger on max-age <seconds>`. The held GC runs once the seed's
 oldest routes reach it, and the door shuts with the GC.
 
+### A fresh VPP steers IPv4 first; the IPv6 half follows its own table
+
+A fresh VPP loads IPv4 before IPv6: both queues between the route source
+and VPP keep every IPv4 prefix ahead of every IPv6 one. Before 0.6.7 the
+fresh convergence still waited for all of it, IPv6 included, before its
+verify and first steer. On a full table that is about 260k IPv6 routes
+after 1.1M IPv4, about a fifth of the load, and IPv4 waited for it.
+
+Since 0.6.7, under `v6 on`, a fresh convergence finishes once VPP holds
+every IPv4 route and neighbour change the source has (and, under
+`require-table-complete`, once the authority or the [seeded fresh
+door](#a-fresh-vpp-and-a-seeded-mirror) releases the hold, as before).
+Verify runs over the IPv4 table, and the first steer (`steer-at-start`,
+the lever, or a retry) goes in. IPv6 keeps loading behind it.
+
+**The IPv6 half of steering waits for the IPv6 table.** If a port carries
+`v6-divert`, the IPv6 rules stay out of the NIC until VPP holds the
+IPv6 table and that table has passed a check of its own: no IPv6 route
+still owed or in flight, nothing queued at the source beyond churn, then
+a verify re-run whose IPv6 probes all match. The gate sits beside the
+[hand-back path](#the-hand-back-path)'s and works the same way: when it
+opens, a steered VPP re-steers by itself and the IPv6 rules go in. No
+lever move is needed. IPv6 is never diverted into a partial IPv6
+table. With no `v6-divert` there is no IPv6 half, and IPv4 simply no
+longer waits for IPv6.
+
+IPv4 is unaffected while the IPv6 half waits. The first-steer hold
+counts IPv6 route work only when the steer would divert IPv6, the
+completeness gate is unchanged, and the IPv4 rules stay where they are
+when the IPv6 half joins. The [core fence](#the-core-fence-during-a-fresh-load)
+stays up until the IPv6 table is in (at most its 10-minute deadline).
+
+**While the IPv6 half waits:**
+
+```
+steering   healthy — IPv4 steered; IPv6 half held for 42s: loading
+```
+
+| Reason in the row | What holds it | What ends it |
+|---|---|---|
+| `loading` | IPv6 routes still owed to VPP, or its check has not passed yet | the load finishing and the check passing; a check that could not decide is retried every 10 s |
+| `N route(s) missing (see fib-v6); let in anyway in Ns` | the table is in and checked but known to be missing routes, each named on `fib-v6`: unresolvable ones no `unresolvable-accept6` names, ones withheld because the IPv6 pool is full, ones VPP refused, and ones with only link-local next hops | the routes resolving (or the pool fitting them), or 10 minutes, after which the IPv6 half goes in without them (as it did before 0.6.7), `v6_table_ready` is a warning and `fib-v6` names them. IPv6 work owed again in the meantime sends it back to `loading` and a new check |
+| `verify found N mismatched probe(s); a VPP restart rebuilds the table` (Degraded) | VPP disagrees with the ledger on IPv6 probes, at this check or at any later verify, a convergence's (an adopted VPP's too) or a re-run's. If its IPv6 rules cannot all be removed, the row says so and names where they still divert | a VPP restart, which loads afresh. A re-run would draw a new sample that can miss the prefix it disagreed on, so none is made |
+
+**In the event log:** `fresh_hold_released` (`v6_owed`: IPv6 routes not
+yet in VPP) → `verify_passed` → `steering_up` → `v6_half_held`
+(`reason`) → `v6_table_ready` (`load_ms`, `admitted`) →
+`v6_half_steered` (`gap_ms`: how long IPv4 was steered alone). A failed
+check is `v6_table_failed` instead of `v6_table_ready`. If the IPv6 table
+is in before the first steer, none of the `v6_half_*` events appear and
+the first steer takes both halves.
+
+An adopted VPP (a keep-vpp restart) already holds its IPv6 table, so its
+IPv6 half is gated by the hand-back path alone, as before.
+
 ## What a keep-vpp restart costs now: the preserved route ledger
 
 **The incident this answers (primary, 2026-09-26, ~1.09M v4 routes).**
@@ -1692,7 +1747,7 @@ grep packetframe_vpp_family_routes /var/lib/node_exporter/textfile/packetframe.p
 
 journalctl -u packetframe | grep 'verify PASS'
 #   verify PASS: 64/64 probes matched against N routes, unresolvable=0, withheld=0;
-#   IPv6 (loaded, not steered — cannot fail the pass): 64/64 probes matched against
+#   IPv6 (cannot fail the pass; its own check gates the IPv6 half): 64/64 probes matched against
 #   M routes, unresolvable=0, withheld=0
 
 vppctl -s /run/packetframe/vpp/api.sock.cli show ip6 interface          # every member/subif/BVI: link-local only, no global address
@@ -2768,6 +2823,9 @@ Take two readings a minute apart and divide; the counters are
 cumulative.
 
 ## v6-divert steering
+
+On a fresh VPP the IPv6 half goes in after IPv4, once the IPv6 table is
+in: see [a fresh VPP steers IPv4 first](#a-fresh-vpp-steers-ipv4-first-the-ipv6-half-follows-its-own-table).
 
 The NIC cannot match an IPv6 **address** — every `ip6`/`tcp6`/`udp6`
 rule naming one fails with AF error 710 (spike doc, gate 0b round 4).
@@ -5690,7 +5748,7 @@ them: `load_ms` well above `drain_ms` is time outside the drain, and an
 neither running nor runnable while the sender waited on it.
 
 **Release** (`cores_released`), with `reason`:
-- `loaded`: VPP left `Syncing` with its table;
+- `loaded`: VPP left `Syncing` with its table, and under `v6 on` its IPv6 table is in too ([IPv4 first](#a-fresh-vpp-steers-ipv4-first-the-ipv6-half-follows-its-own-table));
 - `vpp-down`: it went to Backoff or Stopped instead;
 - `deadline`: 10 min passed;
 - `shutdown`: the module stopped, preserving or not;
