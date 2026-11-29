@@ -148,6 +148,7 @@ impl Host {
                     state_dir: base.join("state"),
                     boot_id: Some("boot-now".into()),
                     sampler_dir: base.join("sampler"),
+                    vf_settle: std::time::Duration::ZERO,
                 },
                 sysfs_cpu: cpu,
                 // No entries: the fixture's ports have no msi_irqs

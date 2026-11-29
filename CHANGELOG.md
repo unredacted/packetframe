@@ -35,6 +35,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **vpp-offload**
 
 - A fresh VPP's route load no longer stalls when every core outside VPP's is busy. While the core fence holds, the daemon's thread that sends VPP its routes moves onto VPP's main core once it waits longer for a CPU than VPP's main thread runs, and gets its own CPUs back when the fence is released; a `CPUAffinity=` without that core keeps it where it is. `fresh_hold_released` says whether and when it moved (`sender_core`, `sender_moved_ms`) and how much of `load_ms` waited on the route source rather than loading (`source_wait_ms`); `cores_released` adds `sender_restored`. [#436](https://github.com/unredacted/packetframe/pull/436)
+- Releasing VPP's VFs (`detach --all`, the daemon's teardown, a failed attach) no longer binds each VF back to the kernel VF driver before removing it. On octeontx2 that order could panic the kernel in the PF driver's VF link-event work. Each VF now goes off vfio-pci, waits 500 ms with no driver, then is removed; a VF whose removal fails is put back on the kernel driver and stays recorded for the next `detach --all`. [#445](https://github.com/unredacted/packetframe/pull/445)
 
 **CLI and operations**
 

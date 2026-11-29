@@ -16,9 +16,10 @@
 //!   ([`crate::ntuple`] owns them; `steer_rules` here records them so
 //!   release can clear them even when the in-memory module never saw
 //!   them — MCAM outlives both the VPP process and the daemon), then
-//!   the VPP process (slice 4), then vfio unbind → rebind to the
-//!   kernel VF driver → `sriov_numvfs = 0` → hugepage release. The
-//!   inverse of acquisition, always.
+//!   the VPP process (slice 4), then vfio unbind (no rebind to the
+//!   kernel VF driver: see [`VF_REMOVAL_SETTLE`]) → a settle →
+//!   `sriov_numvfs = 0` → hugepage release. The inverse of acquisition,
+//!   always.
 //! - **Every sysfs mutation takes a base-path parameter** so ordering
 //!   and error paths are unit-testable on host CI against a tempdir
 //!   (the `validate_interfaces_in` pattern). The `/`-rooted wrappers
@@ -786,6 +787,60 @@ pub fn unbind_vfio_in(
                 vf_pci,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// How long a VF that is about to be removed sits with no driver first.
+///
+/// The octeontx2 PF schedules a VF's link-event work 100 ms after that
+/// VF starts receiving (`otx2_pf.c`, `MBOX_MSG_NIX_LF_START_RX`), and
+/// `sriov_numvfs = 0` destroys the PF↔VF mailbox without cancelling it
+/// (`otx2_sriov_disable`, Linux 5.15 through 6.6; only the PF's own
+/// removal cancels it). A work that starts after that writes into the
+/// unmapped mailbox: an oops in `otx2_mbox_alloc_msg_rsp`, a panic and a
+/// reboot (a gateway, 2026-11-28, inside `detach --all`). Waiting
+/// this long after [`quiesce_vf_for_removal_in`] lets a work scheduled
+/// just before it start while the mailbox is still there; with no driver
+/// on the VF, nothing schedules another.
+pub const VF_REMOVAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Take `vf_pci` off every driver ahead of removing it with
+/// `sriov_numvfs = 0`, and keep the kernel VF driver from claiming it in
+/// between. Refuses, writing nothing, a VF bound to a driver that is
+/// neither vfio-pci nor `kernel_vf_driver`.
+///
+/// Unlike [`unbind_vfio_in`], it never hands the VF back to the kernel
+/// driver. That hand-back makes a netdev; once something brings it up,
+/// its first receive makes the PF schedule the link-event work
+/// [`VF_REMOVAL_SETTLE`] describes, and a removal straight after races
+/// it (the most likely cause of the 2026-11-28 panic, which happened
+/// inside that sequence). `driver_override` is pinned to vfio-pci first, so a
+/// re-probe in the meantime can only bind a driver that starts nothing.
+/// The caller waits [`VF_REMOVAL_SETTLE`] before the removal, and puts
+/// the VF back on the kernel driver with [`unbind_vfio_in`] if the
+/// removal fails.
+pub fn quiesce_vf_for_removal_in(
+    sysfs_pci_devices: &Path,
+    sysfs_pci_drivers: &Path,
+    vf_pci: &str,
+    kernel_vf_driver: &str,
+) -> Result<(), String> {
+    let dev = sysfs_pci_devices.join(vf_pci);
+    let bound = current_driver(&dev);
+    match bound.as_deref() {
+        Some("vfio-pci") | None => {}
+        Some(d) if d == kernel_vf_driver => {}
+        Some(other) => {
+            return Err(format!(
+                "{vf_pci} is bound to `{other}` (expected vfio-pci or {kernel_vf_driver}); \
+                 refusing to tear down a VF another driver owns"
+            ));
+        }
+    }
+    write_str(&dev.join("driver_override"), "vfio-pci")?;
+    if let Some(d) = bound {
+        write_str(&sysfs_pci_drivers.join(&d).join("unbind"), vf_pci)?;
     }
     Ok(())
 }
@@ -1597,6 +1652,70 @@ mod tests {
             std::os::unix::fs::symlink(&drv_dir, devices.join("0002:07:00.1").join("driver"))
                 .unwrap();
             verify_port_in(&net, &devices, &port).unwrap();
+        }
+    }
+
+    /// A VF about to be removed comes off whichever driver holds it and
+    /// is pinned to vfio-pci, and is never handed to the kernel driver:
+    /// that hand-back, right before `sriov_numvfs = 0`, is what raced the
+    /// PF's link-event work into a panic.
+    #[test]
+    fn quiesce_for_removal_never_rebinds_the_kernel_driver() {
+        #[cfg(unix)]
+        for from in [Some("vfio-pci"), Some("rvu_nicvf"), None] {
+            let base = tmpdir();
+            let devices = base.join("devices");
+            let drivers = base.join("drivers");
+            let dev = devices.join("0002:07:00.1");
+            fs::create_dir_all(&dev).unwrap();
+            for d in ["vfio-pci", "rvu_nicvf"] {
+                fs::create_dir_all(drivers.join(d)).unwrap();
+            }
+            if let Some(d) = from {
+                std::os::unix::fs::symlink(drivers.join(d), dev.join("driver")).unwrap();
+            }
+
+            quiesce_vf_for_removal_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").unwrap();
+
+            assert_eq!(
+                fs::read_to_string(dev.join("driver_override")).unwrap(),
+                "vfio-pci",
+                "from {from:?}: pinned so nothing re-probes the kernel driver"
+            );
+            match from {
+                Some(d) => assert_eq!(
+                    fs::read_to_string(drivers.join(d).join("unbind")).unwrap(),
+                    "0002:07:00.1",
+                    "from {from:?}: unbound"
+                ),
+                None => assert!(!drivers.join("vfio-pci").join("unbind").exists()),
+            }
+            assert!(
+                !drivers.join("rvu_nicvf").join("bind").exists(),
+                "from {from:?}: never bound to the kernel driver"
+            );
+        }
+    }
+
+    /// A foreign driver is refused before anything is written.
+    #[test]
+    fn quiesce_for_removal_refuses_a_foreign_driver_untouched() {
+        let base = tmpdir();
+        let devices = base.join("devices");
+        let drivers = base.join("drivers");
+        let dev = devices.join("0002:07:00.1");
+        fs::create_dir_all(&dev).unwrap();
+        for d in ["vfio-pci", "rvu_nicvf", "mlx5_core"] {
+            fs::create_dir_all(drivers.join(d)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(drivers.join("mlx5_core"), dev.join("driver")).unwrap();
+            let err = quiesce_vf_for_removal_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf")
+                .unwrap_err();
+            assert!(err.contains("another driver owns"), "{err}");
+            assert!(!dev.join("driver_override").exists());
+            assert!(!drivers.join("mlx5_core").join("unbind").exists());
         }
     }
 

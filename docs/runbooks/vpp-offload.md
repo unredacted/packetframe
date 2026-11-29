@@ -4376,6 +4376,35 @@ module declining to unbind a VF that MCAM may still target, which is the
 correct choice — a leaked VF is a line in the state file and a reboot's
 inconvenience; unbinding under live DMA is memory corruption.
 
+### Why a released VF never goes back to `rvu_nicvf`
+
+Every release (`detach --all`, the daemon's own teardown, a failed
+attach's unwind) takes each VF off vfio-pci, pins its `driver_override`
+to vfio-pci, waits 500 ms, and only then writes `sriov_numvfs = 0`. It
+never binds the VF back to the kernel VF driver first, though that was
+the order until 0.6.7.
+
+That order panicked a gateway's kernel inside `detach --all`
+(2026-11-28, Linux 5.15 vendor kernel, octeontx2): an oops in
+`otx2_mbox_alloc_msg_rsp` from `Workqueue: events
+otx2_vf_link_event_task`, about a second after the first VF's removal,
+then a panic. The removal destroys the PF↔VF mailbox in
+`otx2_sriov_disable`, which does not cancel a VF's pending link-event
+work (upstream unchanged through 6.6), and that work then wrote into the
+unmapped mailbox. The most likely source of the work is the rebind
+itself: binding `rvu_nicvf` makes a VF netdev, and once something on the
+router brings it up, the VF's first receive makes the PF schedule the
+work 100 ms later (`otx2_pf.c`, `MBOX_MSG_NIX_LF_START_RX`), while the
+removal that followed at once was still in flight.
+
+A VF with no driver never starts receiving, so nothing schedules a new
+work. The 500 ms lets one scheduled just before the unbind start while
+the mailbox still exists. What stays open: the PF also schedules the
+work on a link change for any VF whose last word was "receiving", which
+includes a VPP that was killed rather than stopped. A link change in the
+moment before the removal can still race it. Upstream's fix would be a
+`cancel_delayed_work_sync` in `otx2_sriov_disable`.
+
 ## Numbers: measured vs published-on-faith
 
 Be precise about this when reasoning about an incident.

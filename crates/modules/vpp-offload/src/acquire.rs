@@ -24,8 +24,9 @@
 use std::path::PathBuf;
 
 use crate::resources::{
-    bind_vfio_in, ensure_vf_in, release_vf_in, reserve_hugepages_in, sweep_stale_hugepage_maps,
-    unbind_vfio_in, verify_port_in, PortState, ResourceState, RestartOnly,
+    bind_vfio_in, ensure_vf_in, quiesce_vf_for_removal_in, release_vf_in, reserve_hugepages_in,
+    sweep_stale_hugepage_maps, unbind_vfio_in, verify_port_in, PortState, ResourceState,
+    RestartOnly, VF_REMOVAL_SETTLE,
 };
 use crate::runtime::{IdentityStore, ProcessIdentity, ResourceRelease};
 
@@ -71,6 +72,9 @@ pub struct SysPaths {
     /// The VPP sampler's directory ([`crate::sampler`]), where its tmpfs
     /// is mounted.
     pub sampler_dir: PathBuf,
+    /// How long a VF sits with no driver before its removal:
+    /// [`VF_REMOVAL_SETTLE`] on a live kernel, zero against a fixture.
+    pub vf_settle: std::time::Duration,
 }
 
 impl SysPaths {
@@ -98,6 +102,7 @@ impl SysPaths {
             state_dir: state_dir.into(),
             boot_id: crate::process::boot_id().ok(),
             sampler_dir: PathBuf::from(SAMPLER_DIR),
+            vf_settle: VF_REMOVAL_SETTLE,
         }
     }
 }
@@ -383,12 +388,23 @@ pub fn acquire(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(u32::MAX);
-        let cleanup_ours = |paths: &SysPaths| -> Result<(), String> {
-            if pre_numvfs == 0 {
-                release_vf_in(&paths.sysfs_net, iface)
-            } else {
-                Ok(()) // existed before us; not ours to delete
+        // A VF just created has had the kernel driver (it probes at
+        // creation), so it is taken off it, when its address is known, and
+        // left `vf_settle` before the removal, as `release` does.
+        let cleanup_ours = |paths: &SysPaths, vf_pci: Option<&str>| -> Result<(), String> {
+            if pre_numvfs != 0 {
+                return Ok(()); // existed before us; not ours to delete
             }
+            if let Some(pci) = vf_pci {
+                quiesce_vf_for_removal_in(
+                    &paths.pci_devices,
+                    &paths.pci_drivers,
+                    pci,
+                    KERNEL_VF_DRIVER,
+                )?;
+            }
+            std::thread::sleep(paths.vf_settle);
+            release_vf_in(&paths.sysfs_net, iface)
         };
 
         let vf_pci = match ensure_vf_in(&paths.sysfs_net, iface) {
@@ -397,7 +413,7 @@ pub fn acquire(
                 // The VF may exist even though ensure failed (created,
                 // then the virtfn0 readlink raced or failed) — but only
                 // if WE created it just now.
-                let cleanup = cleanup_ours(paths);
+                let cleanup = cleanup_ours(paths, None);
                 return Err(unwind(cleanup, e));
             }
         };
@@ -409,7 +425,7 @@ pub fn acquire(
         ) {
             // bind_vfio_in restores the kernel driver on its own
             // failure; the VF is ours to remove only if we created it.
-            let cleanup = cleanup_ours(paths);
+            let cleanup = cleanup_ours(paths, Some(&vf_pci));
             return Err(unwind(cleanup, e));
         }
         state.ports.push(PortState {
@@ -446,6 +462,11 @@ pub fn release(paths: &SysPaths, state: ResourceState) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
     let mut remaining = state.clone();
 
+    // Every VF comes off its driver first, then one settle, then the
+    // removals: no VF is removed within `vf_settle` of last having a
+    // driver ([`VF_REMOVAL_SETTLE`] for why; a rebind to the kernel driver
+    // right before the removal panicked the kernel).
+    let mut quiesced: Vec<(&PortState, bool)> = Vec::new();
     for port in state.ports.iter().rev() {
         // A recorded VF whose PCI device no longer exists is already
         // released — PF reprovisioning (udapi cycles do this) and
@@ -456,20 +477,45 @@ pub fn release(paths: &SysPaths, state: ResourceState) -> Result<(), String> {
         // refailing on a device that cannot come back. Gone is
         // released; only the numvfs write below still applies.
         let vf_present = paths.pci_devices.join(&port.vf_pci).exists();
-        let freed = if vf_present {
-            unbind_vfio_in(
-                &paths.pci_devices,
-                &paths.pci_drivers,
-                &port.vf_pci,
-                KERNEL_VF_DRIVER,
-            )
-        } else {
-            Ok(())
+        if !vf_present {
+            quiesced.push((port, false));
+            continue;
         }
-        .and_then(|()| release_vf_in(&paths.sysfs_net, &port.iface));
-        match freed {
-            Ok(()) => remaining.ports.retain(|p| p.iface != port.iface),
+        match quiesce_vf_for_removal_in(
+            &paths.pci_devices,
+            &paths.pci_drivers,
+            &port.vf_pci,
+            KERNEL_VF_DRIVER,
+        ) {
+            Ok(()) => quiesced.push((port, true)),
             Err(e) => errors.push(format!("{}: {e}", port.iface)),
+        }
+    }
+    if quiesced.iter().any(|(_, present)| *present) {
+        std::thread::sleep(paths.vf_settle);
+    }
+    for (port, present) in quiesced {
+        match release_vf_in(&paths.sysfs_net, &port.iface) {
+            Ok(()) => remaining.ports.retain(|p| p.iface != port.iface),
+            Err(e) => {
+                // Still recorded, so the next `detach --all` retries it;
+                // back on the kernel driver meanwhile, where it sat
+                // before this order existed, rather than driverless.
+                let restored = if present {
+                    unbind_vfio_in(
+                        &paths.pci_devices,
+                        &paths.pci_drivers,
+                        &port.vf_pci,
+                        KERNEL_VF_DRIVER,
+                    )
+                    .err()
+                    .map(|re| format!(" (and returning it to {KERNEL_VF_DRIVER} failed: {re})"))
+                    .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                errors.push(format!("{}: {e}{restored}", port.iface));
+            }
         }
     }
 
@@ -976,6 +1022,7 @@ mod tests {
                 state_dir: base.join("state"),
                 boot_id: Some(BOOT.into()),
                 sampler_dir: base.join("sampler"),
+                vf_settle: std::time::Duration::ZERO,
             };
             Self { base, paths }
         }
@@ -1521,6 +1568,102 @@ mod tests {
             "the hugepage release must not be blocked by the vanished VF"
         );
     }
+    /// Release takes every VF off vfio-pci and removes it without ever
+    /// binding the kernel VF driver in between (the order that panicked
+    /// a gateway: `VF_REMOVAL_SETTLE`).
+    #[test]
+    fn release_removes_vfs_without_rebinding_the_kernel_driver() {
+        let f = Fixture::new(
+            "norebind",
+            &[("eth2", "0002:07:00.0"), ("eth3", "0002:07:00.1")],
+        );
+        let (state, _) = acquire(&f.paths, &two_ports(), 8, ROUTES, &RestartOnly::new()).unwrap();
+        #[cfg(unix)]
+        for pci in ["0002:07:00.0", "0002:07:00.1"] {
+            // What vfio-pci's bind would have made: the driver link.
+            std::os::unix::fs::symlink(
+                f.paths.pci_drivers.join("vfio-pci"),
+                f.paths.pci_devices.join(pci).join("driver"),
+            )
+            .unwrap();
+        }
+
+        release(&f.paths, state).unwrap();
+
+        assert!(
+            !f.paths
+                .pci_drivers
+                .join(KERNEL_VF_DRIVER)
+                .join("bind")
+                .exists(),
+            "no VF is handed to the kernel driver on its way out"
+        );
+        for (iface, pci) in [("eth2", "0002:07:00.0"), ("eth3", "0002:07:00.1")] {
+            assert_eq!(
+                fs::read_to_string(f.paths.pci_devices.join(pci).join("driver_override")).unwrap(),
+                "vfio-pci",
+                "{iface}: pinned while it waited"
+            );
+            assert_eq!(
+                fs::read_to_string(
+                    f.paths
+                        .sysfs_net
+                        .join(iface)
+                        .join("device")
+                        .join("sriov_numvfs")
+                )
+                .unwrap(),
+                "0",
+                "{iface}: removed"
+            );
+        }
+        assert!(ResourceState::load(&f.paths.state_dir).unwrap().is_none());
+    }
+
+    /// A removal that fails keeps the port recorded for the next
+    /// `detach --all`, and puts its VF back on the kernel driver rather
+    /// than leaving it driverless.
+    #[test]
+    fn a_failed_removal_returns_the_vf_to_the_kernel_driver() {
+        let f = Fixture::new(
+            "rmfail",
+            &[("eth2", "0002:07:00.0"), ("eth3", "0002:07:00.1")],
+        );
+        let (state, _) = acquire(&f.paths, &two_ports(), 8, ROUTES, &RestartOnly::new()).unwrap();
+        // eth3's numvfs can no longer be read or written.
+        let numvfs = f.paths.sysfs_net.join("eth3/device/sriov_numvfs");
+        fs::remove_file(&numvfs).unwrap();
+        fs::create_dir(&numvfs).unwrap();
+
+        let err = release(&f.paths, state).unwrap_err();
+        assert!(err.contains("eth3"), "{err}");
+        let left = ResourceState::load(&f.paths.state_dir).unwrap().unwrap();
+        assert_eq!(
+            left.ports
+                .iter()
+                .map(|p| p.iface.as_str())
+                .collect::<Vec<_>>(),
+            ["eth3"],
+            "eth2 released, eth3 still recorded"
+        );
+        assert_eq!(
+            fs::read_to_string(f.paths.pci_drivers.join(KERNEL_VF_DRIVER).join("bind")).unwrap(),
+            "0002:07:00.1",
+            "eth3's VF back on the kernel driver"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                f.paths
+                    .pci_devices
+                    .join("0002:07:00.1")
+                    .join("driver_override")
+            )
+            .unwrap(),
+            "\n",
+            "and unpinned"
+        );
+    }
+
     /// A multi-VF refusal must not delete the operator's VFs: ensure_vf
     /// deliberately made no mutation, so there is nothing of OURS to
     /// clean up — the first version of the cleanup wrote numvfs=0
