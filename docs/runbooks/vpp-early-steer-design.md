@@ -194,20 +194,35 @@ sender waiting 41 s; `nice -20` on the sender changed nothing. From
 ([the core fence](vpp-offload.md#the-core-fence-during-a-fresh-load)):
 the same load takes 14 s, and an idle one is unchanged. That is the two
 threads' CPU time added together, since they take turns on one core:
-about twice VPP's alone. Batching the requests (one write per window
-instead of one per route) took about 10% off that and is not shipped.
-What is left is the sender's own CPU, about 25 µs a route on the lab and
-57 µs on the reference deployment. At the reference deployment's figures
-the load should come to about 2.7 min, not the 1 to 1.5 min of VPP's CPU
-time alone.
+about twice VPP's alone. The sender's CPU was mostly waking: VPP writes
+each reply on its own, and a sender blocked on the next reply woke once
+a route, on a shared core a switch away from VPP each time. Also from
+0.6.7 the sender writes a window at once, reads every waiting reply at
+once and sleeps between reads while enough is in flight ([the sender's
+cost per route](vpp-offload.md#the-core-fence-during-a-fresh-load)). On
+the lab, at a full table, that halves its CPU idle (33.7 s to 16.1 s) and
+cuts it to a third under softirq (62.4 s to 18.6 s), where VPP's main
+thread also drops from 70.0 s to 41.4 s and the load from 143 s to 66 s.
+Batching alone, without the sleep, took only 15% off: each reply still
+woke the sender. Under softirq both threads' CPU nearly doubled before
+at the same instructions per cycle, which is the likely reason the
+reference deployment spent about twice the lab's CPU a route on both
+threads (57 µs and 61 µs against 25 µs and 32 µs), not cache pressure
+from its traffic. Unmeasured there until its next fresh load.
 
 Not all of the 454 s is accounted for by either thread. The sender was
-neither running nor waiting for 245 s, and VPP's main thread for 357 s. A
-fresh hold over a route-ledger seed also waits for the route source's
-replay and the authority's word after VPP has every route, so part of
-that may be the hold waiting on FRR, not the load. `fresh_hold_released`
-now says so (`source_wait_ms`), and the next fresh load on the reference
-deployment will show how the time splits.
+neither running nor waiting for 245 s, and VPP's main thread for 357 s.
+The lab does not reproduce a gap like it: idle or under softirq, the
+drain is all but 2 to 7 s of the load, and its time blocked on VPP is
+VPP's main thread working. A fresh hold over a route-ledger seed also
+waits for the route source's replay and the authority's word after VPP
+has every route, so part of it may be the hold waiting on FRR
+(`source_wait_ms`). `fresh_hold_released` now also says how long the
+drain took (`drain_ms`) and how long of that the sender was blocked on
+VPP (`api_wait_ms`). Blocked on VPP while VPP's main thread neither ran
+nor waited for a CPU would be VPP itself blocked (memory reclaim, say);
+time outside the drain would be the loop. The next fresh load on the
+reference deployment will say which.
 
 If the load is still long after this, the next step is
 evidence, not code. Take the reference deployment's traffic split by destination prefix

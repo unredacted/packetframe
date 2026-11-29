@@ -5649,8 +5649,31 @@ Measured on the lab, a fresh VPP respawned over a full mirror:
 the sender changed nothing under softirq (35.4 s against 37.1 s), and
 moving it from the start made an idle load 12.9 s. Under softirq the load
 now takes about the two threads' CPU time added together, about twice
-VPP's alone: the sender's own CPU (about 25 µs a route) is what is left
-to win.
+VPP's alone, so the sender's own CPU is what is left to win.
+
+**The sender's cost per route.** VPP's API socket writes every reply with
+its own `write()`, so a sender blocked reading the next reply wakes once
+a route: in kernel socket code more than in its own, and on a core shared
+with VPP's main thread each wake is a switch away from VPP. From 0.6.7
+the sender writes a window of requests in one `write()`, reads every
+reply already in the socket in one `read()`, and, with at least 64
+requests in flight and no reply waiting, sleeps up to 1 ms before reading
+instead of waking per reply. The sleep is fitted to how many replies each
+wake finds and falls to nothing when replies keep up on their own, so it
+cannot leave VPP without work queued. Measured on the lab, a fresh VPP
+respawned over a synthetic full table of 1.36M routes:
+
+| | Idle: load | sender CPU | VPP main CPU | Softirq: load | sender CPU | VPP main CPU |
+|---|---|---|---|---|---|---|
+| 0.6.6 | 50.8 s | 33.7 s | 43.5 s | 142.7 s | 62.4 s | 70.0 s |
+| 0.6.7 | 42.9 s | 16.1 s | 37.7 s | 65.9 s | 18.6 s | 41.4 s |
+
+The sender woke 0.49 times a route idle and 0.99 under softirq before,
+0.07 and 0.06 after. Under softirq, where the two threads share VPP's
+main core, both threads' CPU nearly doubled before at the same
+instructions per cycle: the extra was the switching itself, not memory
+pressure, and it is mostly gone. An idle load is now VPP's main thread's
+CPU and little else.
 
 **Reading `fresh_hold_released`.** `load_ms` runs from the fresh resync's
 start to the hold's release. `source_wait_ms` is the part of it during
@@ -5658,7 +5681,13 @@ which VPP already held everything the mirror did and the hold waited on
 the route source or its authority: a cold start's dump, or a seed's
 replay until the authority vouches for the mirror. The rest is the load
 itself, and there `vpp_main_cpu_ms` near it means VPP's main thread was
-the limit, and a large `sender_wait_ms` a starved sender.
+the limit, and a large `sender_wait_ms` a starved sender. `drain_ms` is
+the part the supervision thread spent sending the table, and
+`api_wait_ms` the part of that blocked on VPP's replies or sleeping for
+them: `load_ms` well above `drain_ms` is time outside the drain, and an
+`api_wait_ms` far above `vpp_main_cpu_ms + vpp_main_wait_ms` is VPP
+neither running nor runnable while the sender waited on it.
+
 
 **Release** (`cores_released`), with `reason`:
 - `loaded`: VPP left `Syncing` with its table;
