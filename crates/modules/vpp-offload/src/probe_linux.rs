@@ -934,8 +934,9 @@ fn probe_sriov_at(sysfs_net: &Path, iface: &str) -> Capability {
             &name,
             format!(
                 "sriov_numvfs={current} — attach will refuse; vpp-offload manages exactly \
-                 one VF per port and cannot tell which of {current} is ours, clear them \
-                 first (`echo 0 > {}`)",
+                 one VF per port and cannot tell which of {current} is ours. Reboot to clear \
+                 them: writing 0 to {} after a userspace driver (VPP, DPDK) started one of \
+                 them can panic the octeontx2 PF driver",
                 numvfs_path.display()
             ),
             true,

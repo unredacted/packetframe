@@ -657,7 +657,9 @@ pub fn ensure_vf_in(sysfs_net: &Path, iface: &str) -> Result<String, String> {
         n => {
             return Err(format!(
                 "{iface} has sriov_numvfs={n}; vpp-offload manages exactly one VF per port \
-                 and refuses to guess which of {n} is ours — clear them and re-attach"
+                 and refuses to guess which of {n} is ours — reboot to clear them (removing \
+                 VFs by hand after a userspace driver started one can panic the octeontx2 PF \
+                 driver), or set `sriov_numvfs` to 0 before anything uses them, and re-attach"
             ));
         }
     }
@@ -764,10 +766,17 @@ pub fn unbind_vfio_in(
     if current_driver(&dev).is_none() {
         // drivers_probe reattaches the default driver without needing
         // to name it; fall back to an explicit bind if probe is absent
-        // (tests) or ineffective.
+        // (tests) or ineffective. A successful write to it proves
+        // nothing (it succeeds when no driver claims the device), so the
+        // driver link is read back: the caller forgets a VF this returns
+        // `Ok` for, and a driverless VF that stays must not be reported
+        // as handed back. An explicit bind's write fails when the probe
+        // does.
         let probe = sysfs_pci_drivers.parent().map(|b| b.join("drivers_probe"));
         let probed = match probe {
-            Some(p) if p.exists() => write_str(&p, vf_pci).is_ok(),
+            Some(p) if p.exists() => {
+                write_str(&p, vf_pci).is_ok() && current_driver(&dev).is_some()
+            }
             _ => false,
         };
         if !probed {
@@ -1583,6 +1592,40 @@ mod tests {
                 .unwrap();
             verify_port_in(&net, &devices, &port).unwrap();
         }
+    }
+
+    /// A `drivers_probe` write that binds nothing is not a hand-back:
+    /// the explicit bind follows, and its failure is reported, so the
+    /// caller never forgets a VF left driverless.
+    #[cfg(unix)]
+    #[test]
+    fn an_ineffective_probe_falls_back_to_the_explicit_bind() {
+        let base = tmpdir();
+        let devices = base.join("devices");
+        let drivers = base.join("drivers");
+        let dev = devices.join("0002:07:00.1");
+        fs::create_dir_all(&dev).unwrap();
+        fs::create_dir_all(drivers.join("vfio-pci")).unwrap();
+        fs::create_dir_all(drivers.join("rvu_nicvf")).unwrap();
+        // Accepts the write and binds nothing, as the kernel's does when
+        // no driver claims the device.
+        fs::write(base.join("drivers_probe"), "").unwrap();
+
+        unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").unwrap();
+        assert_eq!(
+            fs::read_to_string(base.join("drivers_probe")).unwrap(),
+            "0002:07:00.1"
+        );
+        assert_eq!(
+            fs::read_to_string(drivers.join("rvu_nicvf").join("bind")).unwrap(),
+            "0002:07:00.1",
+            "the explicit bind must follow a probe that bound nothing"
+        );
+
+        // And a refused explicit bind is an error, not a hand-back.
+        fs::remove_file(drivers.join("rvu_nicvf").join("bind")).unwrap();
+        fs::create_dir_all(drivers.join("rvu_nicvf").join("bind")).unwrap();
+        assert!(unbind_vfio_in(&devices, &drivers, "0002:07:00.1", "rvu_nicvf").is_err());
     }
 
     #[test]
