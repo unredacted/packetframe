@@ -4611,15 +4611,18 @@ and do not page on it — the state before this hold existed was seven
 kill-respawn cycles in 31 s over an empty table (w7), and a restart
 re-enters the same dump from zero.
 
-The authority reads its upstreams on an interval (`integrity-authority
-frr ... interval`, 5 minutes for `birdc`), and the hold releases on a
-reading. So it does not wait out that interval once VPP has caught up:
+The FRR authority reads its upstreams on an interval (`integrity-authority
+frr ... interval`), and the hold releases on a reading. So it does not
+wait out that interval once VPP has caught up:
 the moment VPP holds everything the mirror does and the route source has
 nothing queued, the hold asks the authority for a check now, and again
 whenever the mirror has changed since it last asked (a feed trickling
 its last routes), never twice within 10 s, because a check walks FRR's
 whole table. While the mirror stays as it was, a check that said no
-leaves the rest to the interval. `fresh_hold_released` counts the asks (`authority_asked`).
+leaves the rest to the interval. `fresh_hold_released` counts the asks (`authority_asked`). The
+`birdc` authority is not asked early: it has no reading of bird's own
+upstreams, so a partly loaded bird and a mirror filling from it can agree
+on a count, and only its interval spaces those checks out.
 
 Over a mirror the fast-path seeded from a whole route ledger (after a
 reboot, say), the hold does not wait for the upstreams: [the seeded

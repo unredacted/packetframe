@@ -102,12 +102,6 @@ pub struct IntegrityChecker {
     /// The last check withheld its report because of the seed: the next
     /// one runs the moment the stream starts, not an interval later.
     seed_blocked_last: bool,
-    /// Requests for a check now: a second tier holding something back on
-    /// this authority's word ([`TableCompleteness::request_check`]), which
-    /// at the 5-minute interval could otherwise wait that long for it.
-    ///
-    /// [`TableCompleteness::request_check`]: packetframe_common::fib::TableCompleteness::request_check
-    check_requests: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl IntegrityChecker {
@@ -125,14 +119,7 @@ impl IntegrityChecker {
             completeness: None,
             ledger_status: None,
             seed_blocked_last: false,
-            check_requests: None,
         }
-    }
-
-    /// Check as soon as asked, as well as at the interval — see the field.
-    pub fn with_check_requests(mut self, requests: Arc<tokio::sync::Notify>) -> Self {
-        self.check_requests = Some(requests);
-        self
     }
 
     /// Consult the route ledger's status before republishing — see the
@@ -181,9 +168,6 @@ impl IntegrityChecker {
                 }
                 _ = tokio::time::sleep(self.config.interval) => {}
                 _ = crate::fib::route_ledger::stream_started(self.ledger_status.clone()), if early => {}
-                _ = crate::fib::frr_authority::requested(self.check_requests.as_deref()) => {
-                    debug!("integrity: a check was asked for; checking now");
-                }
             }
             self.run_check().await;
         }
