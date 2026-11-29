@@ -2839,6 +2839,14 @@ impl Runtime {
         self.core.borrow_mut().retarget(targets);
     }
 
+    /// Whether the rules in the NIC are exactly what the steering would
+    /// install now: for a steering change during an inbound-first load,
+    /// whether it changes anything the early rules divert.
+    pub fn steering_target_installed(&self) -> bool {
+        let c = self.core.borrow();
+        c.steering.installed_plan() == c.steering.target_plan()
+    }
+
     /// Hand the engine the reloaded `steer-exempt` set — see
     /// [`ConvergenceEngine::unexempted_local`](crate::engine::ConvergenceEngine::unexempted_local).
     pub fn set_steer_exempts(&self, exempts: Vec<packetframe_common::config::Ipv4Prefix>) {
@@ -3811,6 +3819,39 @@ impl Core {
             .set_handback_wanted(crate::handback::plans_divert_v6(&targets));
         self.steering.retarget(targets);
         self.last_steer_audit = None;
+        // An armed inbound-first steer follows the new target: its
+        // destinations, the drain order, and — when they moved — its
+        // milestones, so the gate judges the new subset afresh.
+        if self.inbound.is_some() {
+            let before = self.inbound.as_ref().map(|i| i.destinations.clone());
+            let target = self.steering.target_plan();
+            let destinations = crate::steer::inbound_destinations(&target);
+            if before.as_deref() != Some(destinations.as_slice()) {
+                let began = self.inbound.as_ref().map(|i| i.began);
+                self.inbound = None;
+                self.engine.set_inbound_first(Vec::new());
+                if let (Some(began), false) = (began, destinations.is_empty()) {
+                    let ports = crate::steer::inbound_targets(&target)
+                        .into_iter()
+                        .map(|(p, _, _)| p)
+                        .collect();
+                    self.engine.set_inbound_first(destinations.clone());
+                    self.inbound = Some(crate::inbound::InboundFirst::new(
+                        began,
+                        destinations,
+                        ports,
+                    ));
+                }
+            }
+            // Same destinations, other rules (an exemption added, a port
+            // gone): the steer that landed is not this target's, so the
+            // gate may steer again once the old rules are off.
+            let stale = self.steering.installed_plan() != self.steering.target_plan();
+            if let (true, Some(i)) = (stale, self.inbound.as_mut()) {
+                i.steered = None;
+                i.refused = None;
+            }
+        }
     }
 
     /// Service the IPv6 hand-back path and hand its readiness to the

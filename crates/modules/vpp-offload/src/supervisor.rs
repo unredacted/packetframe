@@ -562,6 +562,11 @@ pub enum Event {
     /// verify at the end of the load re-steers the whole target, as it
     /// does for any want.
     InboundReady,
+    /// The steering target changed under an inbound-first steer while the
+    /// load runs: the early rules come off, the want stays, and the gate
+    /// re-arms for the new target ([`Self::InboundReady`] again). The
+    /// caller has already retargeted.
+    InboundRetargeted,
     /// VPP's FIB holds no routes while traffic is steered into it.
     ///
     /// Every steered packet is then dropped inside VPP, where the eBPF
@@ -1089,6 +1094,9 @@ impl Supervisor {
             }
             // Held before the NIC: nothing moved.
             (Syncing | Verifying, SteerHeld) => vec![],
+            // Off, want kept; `Unsteered` clears `steered`, and a refused
+            // removal keeps it, as everywhere.
+            (Syncing, InboundRetargeted) if self.steered => vec![Action::Unsteer],
 
             (Ready, Event::Steered) => {
                 self.state = State::Steered;
@@ -1643,6 +1651,20 @@ mod tests {
         assert_eq!(s.on(Event::UnsteerRequested), vec![Action::Unsteer]);
         s.on(Event::Unsteered);
         assert!(!s.inbound_steer_pending());
+
+        // A changed target takes the early rules off and keeps the want,
+        // so the gate can steer the new target.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        assert_eq!(s.on(Event::InboundRetargeted), vec![Action::Unsteer]);
+        s.on(Event::Unsteered);
+        assert!(s.inbound_steer_pending(), "want kept, nothing steered");
+        assert_eq!(
+            s.on(Event::InboundRetargeted),
+            vec![],
+            "nothing to take off"
+        );
 
         // Not from an adopted resync, which has its own steering story.
         let mut s = Supervisor::new();

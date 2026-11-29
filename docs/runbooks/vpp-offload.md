@@ -2170,6 +2170,9 @@ Things to know:
   misses a hop for the window.
 - **A dark member that carries routes** refuses the early steer as it
   refuses any steer.
+- **A `reconfigure` during the window** is taken, not refused: if it
+  changes what the early rules divert, they come off and the ports steer
+  the new target once its routes are in.
 - **Rollback:** `steer-inbound-first off` and a restart. `steer off` on
   the ports takes steering off at any time, early or not.
 

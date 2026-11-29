@@ -337,6 +337,12 @@ trunks are `direction both` and keep the full-table gate.
   map and, overlapping the allowlist, drains first. The source's backlog
   is held to the first-steer hold's allowance at the moment of the steer,
   the same tolerance the full steer has.
+- **A steering change during the window.** Waiting for `Ready` would
+  leave a prefix just removed from the allowlist diverted for the rest of
+  the load. The change is taken at once: if the early rules already
+  divert exactly what the narrowed new target would, nothing moves;
+  otherwise they come off, the want stays, and the gate re-arms for the
+  new target.
 - **The full load fails.** A failed full verify or a phase timeout tears
   down as it always has; the teardown removes the early rules first,
   because the supervisor counts them as steered.
