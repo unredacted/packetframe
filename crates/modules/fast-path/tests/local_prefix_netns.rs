@@ -284,16 +284,23 @@ fn collect_events_until(
         // seed found the *recreated* iface and injected the /0 under
         // the new ifindex, so the premise "the seed used the old one"
         // failed although the resolver did nothing wrong.
+        //
+        // `Running` alone is not enough: a startup read that fails (a
+        // dump timing out) still reaches it, with a resync owed, and
+        // the state from before `body` is then read only by that
+        // resync. So wait until nothing is owed either.
         let deadline = tokio::time::Instant::now() + STARTUP_DEADLINE;
         loop {
-            let phase = status.snapshot().phase;
-            if phase == Phase::Running {
+            let s = status.snapshot();
+            if s.phase == Phase::Running && s.resync_owed.is_none() {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the resolver did not reach Running within {STARTUP_DEADLINE:?}; \
-                 phase {phase:?}"
+                "the resolver did not finish reading the kernel within \
+                 {STARTUP_DEADLINE:?}; phase {:?}, resync owed {:?}",
+                s.phase,
+                s.resync_owed
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
