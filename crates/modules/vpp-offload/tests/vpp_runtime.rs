@@ -9060,3 +9060,213 @@ fn routes_through_a_neighbour_that_resolves_late_are_installed_when_it_does() {
         "a re-learned neighbour re-sent routes VPP already held through it"
     );
 }
+
+/// The inbound-first steer, end to end against the fake VPP
+/// (`docs/runbooks/vpp-early-steer-design.md`, last section). A fresh load
+/// of a table bigger than one drain batch, whose allowlisted /16 sorts
+/// LAST in key order, with `steer-at-start` and `steer-inbound-first`: the
+/// routes overlapping the allowlist go first, the `direction dst` port
+/// steers while VPP holds a fraction of the table, and only its IPv4 rules;
+/// the `both` port waits, and the verify at the end of the load steers the
+/// whole target. Without `steer-inbound-first` nothing steers before the
+/// load is done.
+#[test]
+fn a_dst_port_steers_before_the_table_is_in_and_the_rest_follows_the_verify() {
+    use packetframe_common::config::VppSteerDirection;
+    use packetframe_vpp_offload::runtime::{SteerOutcome, Steering, SteeringAudit};
+    use packetframe_vpp_offload::steer::{inbound_targets, McamBudget, RuleSet};
+    use std::sync::{Arc, Mutex};
+
+    type Plans = Vec<(String, u32, RuleSet)>;
+
+    /// A NIC seam that narrows the way the real one does.
+    struct Narrowing {
+        configured: Plans,
+        inbound_only: bool,
+        installed: Arc<Mutex<Plans>>,
+    }
+    impl Narrowing {
+        fn effective(&self) -> Plans {
+            if self.inbound_only {
+                inbound_targets(&self.configured)
+            } else {
+                self.configured.clone()
+            }
+        }
+    }
+    impl Steering for Narrowing {
+        fn steer(&mut self) -> Result<SteerOutcome, String> {
+            *self.installed.lock().unwrap() = self.effective();
+            Ok(SteerOutcome::Steered)
+        }
+        fn unsteer(&mut self) -> Result<(), String> {
+            self.installed.lock().unwrap().clear();
+            Ok(())
+        }
+        fn missing_from_nic(&self) -> Result<SteeringAudit, String> {
+            Ok(SteeringAudit::clean())
+        }
+        fn installed(&self) -> Vec<(String, u32)> {
+            self.installed
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|(p, _, s)| s.locations().into_iter().map(|l| (p.clone(), l)))
+                .collect()
+        }
+        fn installed_plan(&self) -> Plans {
+            self.installed.lock().unwrap().clone()
+        }
+        fn target_plan(&self) -> Plans {
+            self.effective()
+        }
+        fn retarget(&mut self, targets: Plans) {
+            self.configured = targets;
+        }
+        fn set_inbound_only(&mut self, on: bool) -> bool {
+            self.inbound_only = on;
+            true
+        }
+        fn configured_ports(&self) -> usize {
+            self.configured.len()
+        }
+    }
+
+    let allow = IpPrefix::V4 {
+        addr: [10, 200, 0, 0],
+        prefix_len: 16,
+    };
+    let plan = |dir| {
+        RuleSet::plan(
+            &[allow],
+            &[],
+            McamBudget::default(),
+            dir,
+            &[[0x02, 0, 0, 0, 0, 1]],
+        )
+        .expect("fits")
+    };
+    let targets: Plans = vec![
+        ("eth4".into(), 0, plan(VppSteerDirection::Dst)),
+        ("eth5".into(), 0, plan(VppSteerDirection::Both)),
+    ];
+    // Three drain batches of table, then the allowlisted /16 and two
+    // routes inside it, which key order would send last.
+    let mut routes: Vec<IpPrefix> = (0..9_000usize)
+        .map(|i| fake_vpp::v4((i / 256) as u8, (i % 256) as u8))
+        .collect();
+    let inside = [
+        allow,
+        IpPrefix::V4 {
+            addr: [10, 200, 7, 0],
+            prefix_len: 24,
+        },
+        IpPrefix::V4 {
+            addr: [10, 200, 9, 128],
+            prefix_len: 25,
+        },
+    ];
+    routes.extend(inside);
+    let total = routes.len() as u64;
+
+    for on in [true, false] {
+        let fake = Fake::start_behaving(
+            if on {
+                "inbound-first"
+            } else {
+                "inbound-first-off"
+            },
+            fake_vpp::Behaviour {
+                track_routes: true,
+                ..Default::default()
+            },
+        );
+        let installed: Arc<Mutex<Plans>> = Arc::default();
+        let rt = runtime_custom(
+            &fake,
+            Box::new(Mirror {
+                routes: routes.clone(),
+            }),
+            Box::new(Narrowing {
+                configured: targets.clone(),
+                inbound_only: false,
+                installed: installed.clone(),
+            }),
+            1_000_000,
+        );
+        rt.steer_inbound_first(on);
+        {
+            let (mut obs, _) = rt.views();
+            use packetframe_vpp_offload::driver::Observe as _;
+            assert!(obs.api_ready());
+        }
+        let mut d = Driver::new();
+        let mut now = Instant::now();
+        {
+            let (_, mut fx) = rt.views();
+            // An empty FIB adopted: the fresh arm, as host CI reaches it.
+            // The want after it, as bring-up records it.
+            d.inject(now, Event::Adopted { steered: false }, &mut fx);
+            d.inject(now, Event::SteerWantedAtStart, &mut fx);
+        }
+        assert_eq!(d.state(), State::Syncing);
+
+        // Tick until the load is done, noting the first steer.
+        let mut first_steer: Option<(State, u64, Plans)> = None;
+        let mut seen = Vec::new();
+        let (mut obs, mut fx) = rt.views();
+        for _ in 0..256 {
+            if d.state() == State::Steered {
+                break;
+            }
+            let t = d.tick(now, &mut obs, &mut fx);
+            seen.extend(t.events.clone());
+            for e in rt.take_pending() {
+                seen.extend(d.inject(now, e, &mut fx).events);
+            }
+            rt.set_steered(d.supervisor().is_steered());
+            if first_steer.is_none() && d.supervisor().is_steered() {
+                first_steer = Some((
+                    d.state(),
+                    rt.status().counts.installed,
+                    installed.lock().unwrap().clone(),
+                ));
+            }
+            now += t
+                .sleep
+                .unwrap_or(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
+        }
+        drop((obs, fx));
+        assert_eq!(d.state(), State::Steered, "{seen:?}");
+        let (state, routes_then, plans_then) = first_steer.expect("steered at some point");
+        if on {
+            assert!(
+                seen.contains(&Event::InboundReady),
+                "the gate opened: {seen:?}"
+            );
+            assert_eq!(
+                state,
+                State::Syncing,
+                "the dst port steered while the table loaded"
+            );
+            assert!(
+                routes_then <= packetframe_vpp_offload::engine::DRAIN_BATCH as u64,
+                "within the first drain batch: {routes_then} of {total} routes in VPP"
+            );
+            let ports: Vec<&str> = plans_then.iter().map(|(p, _, _)| p.as_str()).collect();
+            assert_eq!(ports, vec!["eth4"], "the both port waits");
+            assert_eq!(plans_then, inbound_targets(&targets));
+        } else {
+            assert!(!seen.contains(&Event::InboundReady), "{seen:?}");
+            assert!(
+                matches!(state, State::Ready | State::Steered),
+                "nothing steers before the verify: {state:?}"
+            );
+            assert_eq!(routes_then, total);
+        }
+        // Either way the load ends with the whole target steered.
+        assert_eq!(*installed.lock().unwrap(), targets);
+        assert_eq!(rt.status().counts.installed, total);
+    }
+}

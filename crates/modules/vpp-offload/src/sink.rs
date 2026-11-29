@@ -47,7 +47,7 @@ use packetframe_common::fib::IpPrefix;
 /// runs, so a drained batch is reproducible and tests don't depend on
 /// hash seed. Keyed on `(family, addr, len)`; v4 addresses occupy the
 /// low 4 bytes with the rest zeroed, so v4 and v6 never collide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixKey {
     family: u8,
     addr: [u8; 16],
@@ -91,6 +91,144 @@ impl From<PrefixKey> for IpPrefix {
             }
         }
     }
+}
+
+impl PrefixKey {
+    /// The address width of this key's family, in bits.
+    fn width(&self) -> u8 {
+        if self.family == 4 {
+            32
+        } else {
+            128
+        }
+    }
+
+    /// The address as an integer, in the low `width` bits.
+    fn addr_int(&self) -> u128 {
+        let bytes = usize::from(self.width() / 8);
+        self.addr[..bytes]
+            .iter()
+            .fold(0u128, |x, b| (x << 8) | u128::from(*b))
+    }
+
+    /// A key of this family at address `x` (low `width` bits) and `len`.
+    fn at(&self, x: u128, len: u8) -> Self {
+        let bytes = usize::from(self.width() / 8);
+        let mut addr = [0u8; 16];
+        for (i, slot) in addr[..bytes].iter_mut().enumerate() {
+            *slot = (x >> (8 * (bytes - 1 - i))) as u8;
+        }
+        Self {
+            family: self.family,
+            addr,
+            len,
+        }
+    }
+
+    /// The network mask of `len` bits, in the low `width` bits.
+    fn mask(&self, len: u8) -> u128 {
+        let width = self.width();
+        let len = len.min(width);
+        if len == 0 {
+            return 0;
+        }
+        let all = if width == 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+        (u128::MAX << (width - len)) & all
+    }
+
+    /// Whether the two prefixes share an address: one contains the other.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.family != other.family {
+            return false;
+        }
+        let m = self.mask(self.len.min(other.len));
+        self.addr_int() & m == other.addr_int() & m
+    }
+}
+
+/// Every key in `map` whose prefix overlaps `p`: inside it (equal
+/// included) or covering it.
+///
+/// Keys sort by `(family, addr, len)`, so the routes inside `p` are one
+/// range, from `p`'s first address to its last; the covering routes are
+/// looked up one per shorter length. At most `len(p)` point lookups and
+/// one range walk, whatever the map's size.
+///
+/// What a destination inside `p` can match: whatever else a table holds
+/// cannot contain such an address (the inbound-first steer,
+/// `docs/runbooks/vpp-early-steer-design.md`).
+pub fn overlapping<'a, V>(
+    map: &'a BTreeMap<PrefixKey, V>,
+    p: IpPrefix,
+) -> impl Iterator<Item = (&'a PrefixKey, &'a V)> + 'a {
+    let k = PrefixKey::from(p);
+    let len = k.len.min(k.width());
+    let net = k.addr_int() & k.mask(len);
+    let first = k.at(net, 0);
+    let last = k.at(net | !k.mask(len) & k.mask(k.width()), u8::MAX);
+    // Shorter prefixes whose network address is before `p`'s first: the
+    // range below cannot reach them.
+    let covering: Vec<PrefixKey> = (0..len)
+        .map(|l| k.at(net & k.mask(l), l))
+        .filter(|c| *c < first)
+        .collect();
+    covering
+        .into_iter()
+        .filter_map(move |c| map.get_key_value(&c))
+        .chain(map.range(first..=last))
+        // The range also holds shorter keys at an address inside `p`;
+        // those contain `p` only when canonical, which is checked rather
+        // than assumed.
+        .filter(move |(key, _)| key.overlaps(&k))
+}
+
+/// `prefixes` without any contained in another (equal ones once): the
+/// same overlap set, with the routes inside each left disjoint, so a walk
+/// of [`overlapping`] over them meets a route twice only as a COVERING
+/// route of two of them.
+pub fn outermost(prefixes: &[IpPrefix]) -> Vec<IpPrefix> {
+    let keys: Vec<PrefixKey> = prefixes.iter().map(|p| PrefixKey::from(*p)).collect();
+    let mut out: Vec<IpPrefix> = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let inside_another = keys
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o.overlaps(k) && (o.len < k.len || (o.len == k.len && j < i)));
+        if !inside_another {
+            out.push(prefixes[i]);
+        }
+    }
+    out
+}
+
+/// Visit each key overlapping any of `within` once: the routes inside the
+/// [`outermost`] prefixes are disjoint, so only covering routes (shorter
+/// than the prefix they were found for) need remembering.
+fn for_each_overlapping<V>(
+    map: &BTreeMap<PrefixKey, V>,
+    within: &[IpPrefix],
+    mut visit: impl FnMut(&PrefixKey, &V),
+) {
+    let mut covering: std::collections::HashSet<PrefixKey> = std::collections::HashSet::new();
+    for p in outermost(within) {
+        let len = PrefixKey::from(p).len;
+        for (k, v) in overlapping(map, p) {
+            if k.len < len && !covering.insert(*k) {
+                continue;
+            }
+            visit(k, v);
+        }
+    }
+}
+
+/// Whether `p` overlaps any of `within`: one contains the other.
+pub fn overlaps_any(p: IpPrefix, within: &[IpPrefix]) -> bool {
+    let k = PrefixKey::from(p);
+    within.iter().any(|w| k.overlaps(&PrefixKey::from(*w)))
 }
 
 /// What the sink still owes VPP for one prefix. Last-write-wins: a
@@ -752,6 +890,9 @@ pub struct PendingMap {
     withheld: BTreeMap<PrefixKey, PendingOp>,
     /// IPv6 ops VPP refused, parked out of `ops` ([`Self::reject`]).
     rejected: BTreeMap<PrefixKey, PendingOp>,
+    /// Prefixes whose overlapping ops drain before every other
+    /// ([`Self::set_priority`]). Empty: key order alone.
+    priority: Vec<IpPrefix>,
 }
 
 impl PendingMap {
@@ -859,11 +1000,60 @@ impl PendingMap {
         self.rejected.len()
     }
 
-    /// Take up to `max` pending ops in key order, removing them from the
-    /// map. The caller re-queues anything the transport rejects, so a
-    /// failed batch is not lost.
+    /// Drain the ops overlapping any of `prefixes` before every other:
+    /// the routes a `direction dst` port's traffic can match go to VPP
+    /// first (the inbound-first steer). Empty restores key order.
+    ///
+    /// Order only: what is owed, and what each op becomes, is unchanged.
+    pub fn set_priority(&mut self, prefixes: Vec<IpPrefix>) {
+        self.priority = prefixes;
+    }
+
+    /// How many ops are owed, active or parked, for prefixes overlapping
+    /// any of `within`.
+    pub fn owed_within(&self, within: &[IpPrefix]) -> u64 {
+        // One prefix can be owed in more than one map only transiently
+        // (an active op over a parked one), so each map is counted alone
+        // and the active map wins.
+        let mut n = 0u64;
+        for_each_overlapping(&self.ops, within, |_, _| n += 1);
+        for parked in [&self.withheld, &self.rejected] {
+            for_each_overlapping(parked, within, |k, _| {
+                if !self.ops.contains_key(k) {
+                    n += 1;
+                }
+            });
+        }
+        n
+    }
+
+    /// Take up to `max` pending ops, removing them from the map: those
+    /// overlapping a priority prefix ([`Self::set_priority`]) first, then
+    /// the rest in key order. The caller re-queues anything the transport
+    /// rejects, so a failed batch is not lost.
     pub fn drain_batch(&mut self, max: usize) -> Vec<(IpPrefix, PendingOp)> {
-        let keys: Vec<PrefixKey> = self.ops.keys().copied().take(max).collect();
+        let mut keys: Vec<PrefixKey> = Vec::new();
+        let mut first: std::collections::HashSet<PrefixKey> = std::collections::HashSet::new();
+        'priority: for p in &self.priority {
+            for (k, _) in overlapping(&self.ops, *p) {
+                if keys.len() >= max {
+                    break 'priority;
+                }
+                if first.insert(*k) {
+                    keys.push(*k);
+                }
+            }
+        }
+        if keys.len() < max {
+            let rest: Vec<PrefixKey> = self
+                .ops
+                .keys()
+                .filter(|k| !first.contains(k))
+                .copied()
+                .take(max - keys.len())
+                .collect();
+            keys.extend(rest);
+        }
         keys.into_iter()
             .map(|k| {
                 let op = self.ops.remove(&k).expect("key came from this map");
@@ -1040,6 +1230,15 @@ struct Slot {
     /// in-flight replacement (the old version is still what forwards)
     /// and cleared if its reply is lost or nothing live remains.
     via: PathSetId,
+}
+
+/// A subset of the ledger by state ([`RouteLedger::subset_counts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubsetCounts {
+    pub installed: u64,
+    pub installing: u64,
+    pub withheld: u64,
+    pub unresolvable: u64,
 }
 
 /// Tracks per-prefix state and decides what each pending op becomes.
@@ -1551,6 +1750,31 @@ impl RouteLedger {
             .collect()
     }
 
+    /// The ledger's routes overlapping any of `within`, by state: what
+    /// the inbound-first gate reads (`docs/runbooks/vpp-early-steer-design.md`).
+    pub fn subset_counts(&self, within: &[IpPrefix]) -> SubsetCounts {
+        let mut c = SubsetCounts::default();
+        for_each_overlapping(&self.state, within, |_, slot| match slot.state {
+            RouteState::Installed => c.installed += 1,
+            RouteState::Installing { .. } => c.installing += 1,
+            RouteState::NotInstalled(NotInstalled::Withheld) => c.withheld += 1,
+            RouteState::NotInstalled(NotInstalled::Unresolvable) => c.unresolvable += 1,
+        });
+        c
+    }
+
+    /// [`Self::verifiable_prefixes`] overlapping any of `within`: the
+    /// inbound-first subset verify's sampling pool.
+    pub fn verifiable_within(&self, within: &[IpPrefix]) -> Vec<IpPrefix> {
+        let mut out = Vec::new();
+        for_each_overlapping(&self.state, within, |k, slot| {
+            if slot.state == RouteState::Installed {
+                out.push(IpPrefix::from(*k));
+            }
+        });
+        out
+    }
+
     /// Sampling pool for readback verification: only prefixes VPP has
     /// **confirmed**. Withheld and unresolvable prefixes would fail by
     /// design; in-flight ones would race the transport.
@@ -1622,6 +1846,156 @@ mod tests {
             prefix_len: 32,
         };
         assert_ne!(PrefixKey::from(p4), PrefixKey::from(p6));
+    }
+
+    /// The overlap set is everything inside the prefix and everything
+    /// covering it, and nothing beside it — for both families, and for
+    /// covering routes whose network address is before the prefix's.
+    #[test]
+    fn overlapping_finds_inside_and_covering_and_nothing_beside() {
+        let mut m: BTreeMap<PrefixKey, ()> = BTreeMap::new();
+        for p in [
+            v4(0, 0, 0, 0, 0),         // default: covers
+            v4(198, 51, 0, 0, 16),     // covers, network before the /24
+            v4(198, 51, 100, 0, 22),   // covers, network equal to the /24's
+            v4(198, 51, 100, 0, 24),   // the prefix itself
+            v4(198, 51, 100, 128, 25), // inside
+            v4(198, 51, 100, 7, 32),   // inside
+            v4(198, 51, 101, 0, 24),   // beside
+            v4(198, 51, 99, 0, 24),    // beside
+            v4(198, 52, 0, 0, 16),     // beside
+        ] {
+            m.insert(PrefixKey::from(p), ());
+        }
+        let got: Vec<IpPrefix> = overlapping(&m, v4(198, 51, 100, 0, 24))
+            .map(|(k, _)| IpPrefix::from(*k))
+            .collect();
+        let mut got_sorted = got.clone();
+        got_sorted.sort_by_key(|p| PrefixKey::from(*p));
+        got_sorted.dedup();
+        assert_eq!(got.len(), got_sorted.len(), "no duplicates: {got:?}");
+        for want in [
+            v4(0, 0, 0, 0, 0),
+            v4(198, 51, 0, 0, 16),
+            v4(198, 51, 100, 0, 22),
+            v4(198, 51, 100, 0, 24),
+            v4(198, 51, 100, 128, 25),
+            v4(198, 51, 100, 7, 32),
+        ] {
+            assert!(got.contains(&want), "{want:?} missing from {got:?}");
+        }
+        assert_eq!(got.len(), 6, "{got:?}");
+
+        let v6 = |b: [u8; 4], len: u8| {
+            let mut addr = [0u8; 16];
+            addr[..4].copy_from_slice(&b);
+            IpPrefix::V6 {
+                addr,
+                prefix_len: len,
+            }
+        };
+        let mut m6: BTreeMap<PrefixKey, ()> = BTreeMap::new();
+        for p in [
+            v6([0x20, 0x01, 0x0d, 0xb8], 32),
+            v6([0x20, 0x01, 0x0d, 0xb8], 48),
+            v6([0x20, 0x01, 0x0d, 0xb9], 32),
+            v6([0, 0, 0, 0], 0),
+        ] {
+            m6.insert(PrefixKey::from(p), ());
+        }
+        m6.insert(PrefixKey::from(v4(0, 0, 0, 0, 0)), ());
+        let got6: Vec<IpPrefix> = overlapping(&m6, v6([0x20, 0x01, 0x0d, 0xb8], 40))
+            .map(|(k, _)| IpPrefix::from(*k))
+            .collect();
+        assert_eq!(got6.len(), 3, "the /32, the /48 inside and ::/0: {got6:?}");
+        assert!(!got6.contains(&v4(0, 0, 0, 0, 0)), "never the other family");
+    }
+
+    /// The inbound-first order: ops overlapping a priority prefix drain
+    /// before everything else, the rest in key order, nothing twice.
+    #[test]
+    fn priority_prefixes_drain_first() {
+        let mut pm = PendingMap::new();
+        for p in [
+            v4(10, 0, 0, 0, 8),
+            v4(10, 1, 0, 0, 16),
+            v4(198, 51, 100, 0, 24),
+            v4(198, 51, 100, 9, 32),
+            v4(0, 0, 0, 0, 0),
+            v4(203, 0, 113, 0, 24),
+        ] {
+            pm.upsert(p, vec![nh(192, 0, 2, 1)]);
+        }
+        pm.set_priority(vec![v4(198, 51, 100, 0, 24)]);
+        assert_eq!(pm.owed_within(&[v4(198, 51, 100, 0, 24)]), 3);
+        let first: Vec<IpPrefix> = pm.drain_batch(3).into_iter().map(|(p, _)| p).collect();
+        for want in [
+            v4(0, 0, 0, 0, 0),
+            v4(198, 51, 100, 0, 24),
+            v4(198, 51, 100, 9, 32),
+        ] {
+            assert!(first.contains(&want), "{want:?} not first: {first:?}");
+        }
+        assert_eq!(pm.owed_within(&[v4(198, 51, 100, 0, 24)]), 0);
+        let rest: Vec<IpPrefix> = pm.drain_batch(10).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            rest,
+            vec![
+                v4(10, 0, 0, 0, 8),
+                v4(10, 1, 0, 0, 16),
+                v4(203, 0, 113, 0, 24)
+            ],
+            "the rest in key order"
+        );
+        assert!(pm.is_empty());
+
+        // A batch smaller than the priority set takes only priority ops.
+        let mut pm = PendingMap::new();
+        for i in 0..10u8 {
+            pm.upsert(v4(198, 51, 100, i, 32), vec![nh(192, 0, 2, 1)]);
+            pm.upsert(v4(10, i, 0, 0, 16), vec![nh(192, 0, 2, 1)]);
+        }
+        pm.set_priority(vec![v4(198, 51, 100, 0, 24)]);
+        let batch = pm.drain_batch(4);
+        assert_eq!(batch.len(), 4);
+        assert!(batch
+            .iter()
+            .all(|(p, _)| overlaps_any(*p, &[v4(198, 51, 100, 0, 24)])));
+        // Parked ops count as owed.
+        pm.withhold(v4(198, 51, 100, 200, 32), PendingOp::Withdraw);
+        assert_eq!(pm.owed_within(&[v4(198, 51, 100, 0, 24)]), 7);
+    }
+
+    #[test]
+    fn subset_counts_and_pool_read_only_the_overlap() {
+        let mut l = RouteLedger::new(Capacity::new(100));
+        l.adopt_installed(v4(198, 51, 100, 0, 24));
+        l.adopt_installed(v4(10, 0, 0, 0, 8));
+        l.adopt_installed(v4(0, 0, 0, 0, 0));
+        let c = l.subset_counts(&[v4(198, 51, 100, 0, 24)]);
+        assert_eq!(c.installed, 2, "the /24 and the default: {c:?}");
+        let mut pool = l.verifiable_within(&[v4(198, 51, 100, 0, 24)]);
+        pool.sort_by_key(|p| PrefixKey::from(*p));
+        assert_eq!(pool, vec![v4(0, 0, 0, 0, 0), v4(198, 51, 100, 0, 24)]);
+        // Nested and repeated destinations: the outermost once each.
+        assert_eq!(
+            outermost(&[
+                v4(198, 51, 100, 0, 25),
+                v4(198, 51, 100, 0, 24),
+                v4(203, 0, 113, 0, 24),
+                v4(203, 0, 113, 0, 24),
+            ]),
+            vec![v4(198, 51, 100, 0, 24), v4(203, 0, 113, 0, 24)]
+        );
+        // Two sibling destinations share the default: counted once.
+        let c = l.subset_counts(&[v4(198, 51, 100, 0, 24), v4(10, 9, 0, 0, 16)]);
+        assert_eq!(
+            c.installed, 3,
+            "the /24, the default, and 10/8 covering 10.9/16"
+        );
+        // Two overlapping inbound prefixes count a shared route once.
+        let c = l.subset_counts(&[v4(198, 51, 100, 0, 24), v4(198, 51, 100, 0, 25)]);
+        assert_eq!(c.installed, 2);
     }
 
     #[test]

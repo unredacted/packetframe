@@ -549,6 +549,19 @@ pub enum Event {
     /// already recorded, so it can never steer a first attach on its
     /// own. [`Supervisor::steer_intended`] holds that distinction.
     SteerUnblocked,
+    /// A fresh VPP still loading holds every route its `direction dst`
+    /// ports' traffic can match, and steering is wanted: those ports may
+    /// steer now, ahead of the rest of the table (the inbound-first steer,
+    /// `docs/runbooks/vpp-early-steer-design.md`, last section).
+    ///
+    /// Observed by the driver, as [`Self::SteerUnblocked`] is; acts only
+    /// in `Syncing`, only on a want already recorded, and only while
+    /// nothing is steered. The action's acknowledgement is the ordinary
+    /// `Steered`, which marks the machine steered without leaving
+    /// `Syncing`: every teardown from there unsteers first, and the
+    /// verify at the end of the load re-steers the whole target, as it
+    /// does for any want.
+    InboundReady,
     /// VPP's FIB holds no routes while traffic is steered into it.
     ///
     /// Every steered packet is then dropped inside VPP, where the eBPF
@@ -602,6 +615,10 @@ pub enum Action {
     StartVerify,
     /// Install MCAM steering rules.
     Steer,
+    /// Install the inbound-first steer: only the `direction dst` ports'
+    /// IPv4 diversions and keeps, while the rest of the table loads. See
+    /// [`Event::InboundReady`].
+    SteerInbound,
     /// Stop an in-flight resync/verify. Paired with
     /// `Event::ConvergenceStopped`, which reports when it has actually
     /// wound down — the restart waits for that, not for this.
@@ -754,6 +771,17 @@ impl Supervisor {
     ///
     /// And from `Steered` while an addition is held ([`Event::SteerHeld`]):
     /// the rules in the NIC are the old target's, and the new one waits.
+    /// Whether an inbound-first steer could be taken from here — the
+    /// caller's half of [`Event::InboundReady`]: a fresh load in
+    /// `Syncing`, a want recorded, nothing steered, no step interrupted.
+    /// Whether the load is fresh is the caller's to know.
+    pub fn inbound_steer_pending(&self) -> bool {
+        self.steer_wanted
+            && !self.steered
+            && matches!(self.state, State::Syncing)
+            && self.interrupted.is_none()
+    }
+
     pub fn steer_retry_pending(&self) -> bool {
         self.steer_wanted
             && (matches!(self.state, State::Ready)
@@ -1036,6 +1064,32 @@ impl Supervisor {
                 actions.push(Action::StartResync);
                 actions
             }
+            // --- the inbound-first steer, while a fresh VPP loads ---
+            //
+            // The want is READ, never set, as for `SteerUnblocked`: only
+            // a want `steer-at-start` or a steered past recorded steers
+            // early. `!steered`: once anything is diverted the rest waits
+            // for the verify at the end of the load.
+            (Syncing, InboundReady) if self.steer_wanted && !self.steered => {
+                vec![Action::SteerInbound]
+            }
+            // Its acknowledgements. The state stays where the load is:
+            // `steered` is what every teardown reads, and `VerifyPassed`
+            // re-steers the whole target on the want. `Verifying` too, in
+            // case the load finished in the same pass.
+            (Syncing | Verifying, Event::Steered) => {
+                self.steered = true;
+                vec![]
+            }
+            // Recorded exactly as reported, as everywhere: a rollback that
+            // could not delete leaves rules diverting. The want stays.
+            (Syncing | Verifying, SteerFailed { rules_remain }) => {
+                self.steered = rules_remain;
+                vec![]
+            }
+            // Held before the NIC: nothing moved.
+            (Syncing | Verifying, SteerHeld) => vec![],
+
             (Ready, Event::Steered) => {
                 self.state = State::Steered;
                 self.steered = true;
@@ -1513,6 +1567,92 @@ mod tests {
     /// up, and the end of the first convergence steers through the same
     /// gates a lever move would. A verify that is not clean parks in
     /// `Ready` with the want kept; the retry steers once it clears.
+    /// The inbound-first steer: taken only in `Syncing`, only on a want,
+    /// only while nothing is steered; acknowledged without leaving the
+    /// load; torn down by every teardown; widened by the verify's steer.
+    #[test]
+    fn an_inbound_first_steer_is_steered_while_syncing() {
+        let syncing = |want: bool| {
+            let mut s = Supervisor::new();
+            s.on(Event::StartRequested);
+            s.on(Event::Spawned);
+            s.on(Event::ApiUp);
+            if want {
+                s.on(Event::SteerWantedAtStart);
+            }
+            s
+        };
+        // No want: nothing, ever. The want is read, never set.
+        let mut s = syncing(false);
+        assert!(!s.inbound_steer_pending());
+        assert_eq!(s.on(Event::InboundReady), vec![]);
+        assert!(!s.steer_intended());
+
+        let mut s = syncing(true);
+        assert!(s.inbound_steer_pending());
+        assert_eq!(s.on(Event::InboundReady), vec![Action::SteerInbound]);
+        assert_eq!(s.on(Event::Steered), vec![]);
+        assert_eq!(s.state(), State::Syncing, "the load goes on");
+        assert!(s.is_steered());
+        assert!(!s.inbound_steer_pending(), "once is enough");
+        assert_eq!(s.on(Event::InboundReady), vec![], "nothing more to take");
+        // The verify at the end of the load steers the whole target.
+        s.on(Event::SyncComplete);
+        assert_eq!(s.on(Event::VerifyPassed), vec![Action::Steer]);
+        s.on(Event::Steered);
+        assert_eq!(s.state(), State::Steered);
+
+        // A teardown during the load unsteers first.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        let actions = s.on(Event::PhaseTimedOut);
+        assert_eq!(actions.first(), Some(&Action::Unsteer), "{actions:?}");
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        s.on(Event::SyncComplete);
+        let actions = s.on(Event::VerifyFailed);
+        assert_eq!(actions.first(), Some(&Action::Unsteer), "{actions:?}");
+
+        // An incomplete verify keeps the rules and parks with the want, so
+        // the retry widens them once the table is fit.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        s.on(Event::SyncComplete);
+        assert_eq!(s.on(Event::VerifyIncomplete), vec![]);
+        assert_eq!(s.state(), State::Ready);
+        assert!(s.is_steered() && s.steer_retry_pending());
+        assert_eq!(s.on(Event::SteerUnblocked), vec![Action::Steer]);
+
+        // A failed or held attempt keeps the want and moves nothing.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        assert_eq!(s.on(Event::SteerHeld), vec![]);
+        assert!(s.inbound_steer_pending());
+        s.on(Event::InboundReady);
+        s.on(Event::SteerFailed { rules_remain: true });
+        assert!(s.is_steered(), "rules a rollback left are counted");
+        assert_eq!(s.state(), State::Syncing);
+
+        // `steer off` during the load takes it off and retires the want.
+        let mut s = syncing(true);
+        s.on(Event::InboundReady);
+        s.on(Event::Steered);
+        assert_eq!(s.on(Event::UnsteerRequested), vec![Action::Unsteer]);
+        s.on(Event::Unsteered);
+        assert!(!s.inbound_steer_pending());
+
+        // Not from an adopted resync, which has its own steering story.
+        let mut s = Supervisor::new();
+        s.on(Event::Adopted { steered: true });
+        s.on(Event::Unsteered);
+        assert_eq!(s.state(), State::AdoptedResyncing);
+        assert!(!s.inbound_steer_pending());
+        assert_eq!(s.on(Event::InboundReady), vec![]);
+    }
+
     #[test]
     fn a_want_from_the_start_steers_at_the_first_clean_verify() {
         let mut s = Supervisor::new();

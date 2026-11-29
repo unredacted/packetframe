@@ -392,6 +392,16 @@ pub enum ModuleDirective {
     /// (the canary ladder). Read at attach only; a reload that changes it
     /// takes effect at the next start.
     VppSteerAtStart(bool),
+    /// `steer-inbound-first on|off` — whether a fresh VPP's ports steered
+    /// `direction dst` steer as soon as VPP holds every route their
+    /// traffic can match, before the rest of the table is in. It acts
+    /// only on a steer already wanted (`steer-at-start`, or one a crash
+    /// carried over), and only a port that diverts IPv4 by destination
+    /// alone steers early; every other port, and IPv6, waits for the
+    /// full verify. Design: `docs/runbooks/vpp-early-steer-design.md`.
+    ///
+    /// Default `off`. Read at attach.
+    VppSteerInboundFirst(bool),
     /// `v6 on|off` — whether VPP carries IPv6 routes and neighbours.
     ///
     /// Default `off`, which is VPP as it has always been: IPv4 only.
@@ -5687,6 +5697,11 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
             "off" => Ok(ModuleDirective::VppSteerAtStart(false)),
             _ => Err("steer-at-start expects on|off".to_string()),
         }),
+        "steer-inbound-first" => parse_single_arg(line, rest, "steer-inbound-first", |t| match t {
+            "on" => Ok(ModuleDirective::VppSteerInboundFirst(true)),
+            "off" => Ok(ModuleDirective::VppSteerInboundFirst(false)),
+            _ => Err("steer-inbound-first expects on|off".to_string()),
+        }),
         "require-table-complete" => {
             parse_single_arg(line, rest, "require-table-complete", |t| match t {
                 "on" => Ok(ModuleDirective::VppRequireTableComplete(true)),
@@ -8408,6 +8423,25 @@ module vpp-offload
         let e = Config::parse(&format!("{base}  steer-at-start yes\n")).unwrap_err();
         assert!(
             format!("{e}").contains("steer-at-start expects on|off"),
+            "{e}"
+        );
+        for (v, want) in [("on", true), ("off", false)] {
+            let cfg = Config::parse(&format!("{base}  steer-inbound-first {v}\n")).unwrap();
+            let vpp = cfg
+                .modules
+                .iter()
+                .find(|m| m.name == "vpp-offload")
+                .unwrap();
+            assert!(
+                vpp.directives
+                    .contains(&ModuleDirective::VppSteerInboundFirst(want)),
+                "{:?}",
+                vpp.directives
+            );
+        }
+        let e = Config::parse(&format!("{base}  steer-inbound-first yes\n")).unwrap_err();
+        assert!(
+            format!("{e}").contains("steer-inbound-first expects on|off"),
             "{e}"
         );
     }

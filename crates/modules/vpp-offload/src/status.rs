@@ -409,6 +409,10 @@ pub struct StatusSnapshot {
     /// operator watching `Syncing` for minutes needs the row to say
     /// that is the designed path. See `runtime`'s `FreshHold`.
     pub fresh_hold: Option<(u64, u64)>,
+    /// The fresh load's inbound-first steer, while one is armed
+    /// ([`crate::inbound`]): what it waits for, or how far into the load
+    /// the `direction dst` ports steered.
+    pub inbound_first: Option<crate::inbound::InboundFirstStatus>,
     /// The FIB being converged was adopted from the previous process's
     /// preserved route ledger and this process has not verified it yet —
     /// steered on purpose, since keeping traffic on VPP across the
@@ -733,6 +737,7 @@ impl StatusSnapshot {
             fib,
             resync_deferred,
             fresh_hold,
+            inbound_first: None,
             preserved_fib,
             seeded_door_refused: None,
             authority,
@@ -822,6 +827,7 @@ impl StatusSnapshot {
             rs.drift_v6,
         );
         snap.steer_hold = rs.steer_hold;
+        snap.inbound_first = rs.inbound_first;
         snap.seeded_door_refused = rs.seeded_door_refused;
         snap.awaiting_reconciliation = rs.awaiting_reconciliation;
         snap.neighbour_counters = rs.neighbour_counters;
@@ -915,7 +921,13 @@ impl StatusSnapshot {
         // purpose — but only while it holds routes: an empty one is a
         // blackhole whoever verified it.
         let preserved = self.preserved_fib && !table_empty;
-        let fib_unverified = fib_broken && self.resync_deferred.is_none() && !preserved;
+        // An inbound-first steer is steered before the full verify by
+        // design, over a subset its own verify vouched for, while the load
+        // runs: its `direction dst` ports need only the routes that subset
+        // holds (or the `local-route` VPP holds from attach), and the gate
+        // admitted it only with every one of them installed.
+        let inbound = self.inbound_steered().is_some();
+        let fib_unverified = fib_broken && self.resync_deferred.is_none() && !preserved && !inbound;
         // BLACKHOLE ports, not dead ones — "under paths that resolve
         // through it" was this comment's claim all along, and the code
         // read every dark member as one. On the shadow (2026-08-14) a
@@ -1792,6 +1804,22 @@ impl StatusSnapshot {
                     self.counts.installed
                 )),
             ),
+            // An inbound-first steer: the `direction dst` ports steered
+            // over a subset that its own verify vouched for, while the
+            // rest loads. Before the alarm below, which it is not.
+            FibSync::NeverVerified if self.steered && self.inbound_steered().is_some() => {
+                let (after, routes) = self.inbound_steered().expect("checked above");
+                (
+                    HealthState::Degraded,
+                    Some(format!(
+                        "fresh convergence: {} routes; direction dst ports steered {}s in over \
+                         {routes} verified route(s) overlapping the allowlist; the full verify \
+                         follows the load",
+                        self.counts.installed,
+                        after.as_secs()
+                    )),
+                )
+            }
             FibSync::NeverVerified if self.steered => (
                 HealthState::Unhealthy,
                 Some("traffic steered into an unverified FIB".into()),
@@ -2369,6 +2397,20 @@ impl StatusSnapshot {
             // just moved. The IPv4 clause is read from the same installed
             // rules: a v6-only allowlist beside `v6-divert` diverts no
             // IPv4, and the row must not say it does.
+            (true, _) if self.inbound_steered().is_some() => {
+                let ports = self
+                    .inbound_first
+                    .as_ref()
+                    .map(|i| i.ports.join(", "))
+                    .unwrap_or_default();
+                (
+                    HealthState::Healthy,
+                    Some(format!(
+                        "inbound-first: IPv4 by destination steered on {ports}; the other \
+                         ports and IPv6 follow the full verify"
+                    )),
+                )
+            }
             (true, _) => (
                 HealthState::Healthy,
                 Some(if self.steer_v6_divert.is_empty() {
@@ -2479,6 +2521,12 @@ impl StatusSnapshot {
     /// The steering row for a want `steer-at-start` made, not yet in
     /// place. Every message starts `steer-at-start: wanted` so a parser
     /// keys on it, then says what it is waiting for.
+    /// How far into the load an inbound-first steer landed, and over how
+    /// many inbound routes, while the load it belongs to runs.
+    fn inbound_steered(&self) -> Option<(std::time::Duration, u64)> {
+        self.inbound_first.as_ref().and_then(|i| i.steered)
+    }
+
     fn steering_wanted_at_start(&self) -> (HealthState, Option<String>) {
         const HEAD: &str = "steer-at-start: wanted, not in place";
         let waiting = |what: String| {
@@ -2494,6 +2542,13 @@ impl StatusSnapshot {
                     "{HEAD}; VPP not running, steers after the next clean convergence"
                 )),
             ),
+            State::Syncing if self.inbound_first.is_some() => {
+                let i = self.inbound_first.as_ref().expect("checked above");
+                waiting(match &i.waiting {
+                    Some(w) => format!("first convergence; inbound-first: {w}"),
+                    None => "first convergence; inbound-first: steering next".to_string(),
+                })
+            }
             State::Starting | State::Syncing | State::AdoptedResyncing => {
                 waiting("first convergence".into())
             }
@@ -5593,6 +5648,82 @@ mod tests {
     /// or that anything was progressing. The next shift babysits this
     /// exact state; the row must carry the counts and name the release
     /// condition, at Degraded, without paging.
+    /// An inbound-first steer while the table loads: the FIB row says
+    /// what is steered over what, Degraded as the fresh load is, never
+    /// the "steered into an unverified FIB" page; the steering row names
+    /// the ports. Before it lands, the steer-at-start row says what it
+    /// waits for.
+    #[test]
+    fn an_inbound_first_steer_reads_as_designed_not_as_a_page() {
+        let led = ledger_with(4_096, 0, 0);
+        let mut sup = Supervisor::new();
+        sup.on(Event::StartRequested);
+        sup.on(Event::Spawned);
+        sup.on(Event::ApiUp);
+        sup.on(Event::SteerWantedAtStart);
+        let api = ApiHealth::Answering {
+            silent_for: Duration::from_millis(200),
+        };
+        let waiting = crate::inbound::InboundFirstStatus {
+            ports: vec!["eth2".into(), "eth3".into()],
+            destinations: 4,
+            loading_for: Duration::from_secs(20),
+            ready_after: None,
+            steered: None,
+            waiting: Some(
+                "12 route(s) overlapping the allowlist still to send, 0 in flight".into(),
+            ),
+        };
+        let mut snap = snap_of(&sup, &led, api, FibSync::NeverVerified, ports_up());
+        snap.inbound_first = Some(waiting.clone());
+        let row = |snap: &StatusSnapshot, name: &str| {
+            snap.report()
+                .subsystems
+                .into_iter()
+                .find(|s| s.name == name)
+                .expect("row exists")
+        };
+        let steering = row(&snap, SUBSYS_STEERING);
+        let msg = steering.message.expect("explains itself");
+        assert!(
+            msg.contains("inbound-first") && msg.contains("still to send"),
+            "{msg}"
+        );
+        assert_eq!(steering.state, HealthState::Healthy, "clears by itself");
+
+        sup.on(Event::InboundReady);
+        sup.on(Event::Steered);
+        let mut snap = snap_of(&sup, &led, api, FibSync::NeverVerified, ports_up());
+        snap.fresh_hold = Some((4_096, 1_000_000));
+        snap.inbound_first = Some(crate::inbound::InboundFirstStatus {
+            ready_after: Some(Duration::from_secs(9)),
+            steered: Some((Duration::from_secs(9), 37)),
+            waiting: None,
+            ..waiting
+        });
+        let fib = row(&snap, SUBSYS_FIB);
+        assert_eq!(fib.state, HealthState::Degraded);
+        let msg = fib.message.expect("explains itself");
+        assert!(
+            msg.contains("direction dst") && msg.contains("37") && msg.contains("9s"),
+            "{msg}"
+        );
+        assert_ne!(snap.report().overall, HealthState::Unhealthy);
+        let steering = row(&snap, SUBSYS_STEERING);
+        assert_eq!(steering.state, HealthState::Healthy);
+        let msg = steering.message.expect("explains itself");
+        assert!(
+            msg.contains("eth2, eth3") && msg.contains("full verify"),
+            "{msg}"
+        );
+
+        // Steered before a verify WITHOUT an inbound-first steer is still
+        // the page it always was.
+        snap.inbound_first = None;
+        assert_eq!(row(&snap, SUBSYS_FIB).state, HealthState::Unhealthy);
+        assert_eq!(snap.report().overall, HealthState::Unhealthy);
+    }
+
     #[test]
     fn a_fresh_hold_names_the_designed_path_and_its_release() {
         let led = ledger_with(23_107, 0, 0);

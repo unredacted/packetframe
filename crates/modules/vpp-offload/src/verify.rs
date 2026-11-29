@@ -821,58 +821,128 @@ pub fn verify_paths(
         } else {
             &mut out.mismatches
         };
-        let reply = t.request::<IpRouteLookup, IpRouteLookupReply>(IpRouteLookup {
-            context: 0,
-            table_id: 0,
-            // Exact-match: a covering less-specific route would
-            // otherwise answer for a prefix that is actually missing,
-            // which is precisely the hole we are looking for.
-            exact: 1,
-            prefix: to_prefix(prefix),
-        })?;
-        if reply.retval != 0 {
-            found.push(Mismatch::Absent {
-                prefix,
-                retval: reply.retval,
-            });
-            continue;
-        }
-        if reply.route.paths.is_empty() {
-            found.push(Mismatch::NoPaths { prefix });
-            continue;
-        }
-        let foreign = reply
-            .route
-            .paths
-            .iter()
-            .find(|p| !owned.contains(&p.sw_if_index));
-        if let Some(path) = foreign {
-            found.push(Mismatch::ForeignPath {
-                prefix,
-                sw_if_index: path.sw_if_index,
-            });
-            continue;
-        }
-        if !check_paths {
-            continue;
-        }
-        let Some(expected) = ledger
-            .installed_via(prefix)
-            .and_then(|id| ledger.paths_of(id))
-        else {
-            continue;
-        };
-        let got = crate::fib_sync::path_set_of(&reply.route.paths);
-        if got != expected {
-            found.push(Mismatch::WrongPaths {
-                prefix,
-                expected: expected.to_vec(),
-                got,
-            });
+        if let Some(m) = probe(t, ledger, &owned, prefix, check_paths)? {
+            found.push(m);
         }
     }
     if let Some(v6) = out.v6.as_mut() {
         v6.mismatches = v6_mismatches;
+    }
+    Ok(out)
+}
+
+/// One exact-match probe of `prefix`: `None` when VPP holds it with every
+/// path on an owned interface (and, with `check_paths`, through the
+/// paths the ledger records), else what disagreed.
+fn probe(
+    t: &mut Transport,
+    ledger: &RouteLedger,
+    owned: &std::collections::HashSet<u32>,
+    prefix: IpPrefix,
+    check_paths: bool,
+) -> Result<Option<Mismatch>, TransportError> {
+    let reply = t.request::<IpRouteLookup, IpRouteLookupReply>(IpRouteLookup {
+        context: 0,
+        table_id: 0,
+        // Exact-match: a covering less-specific route would
+        // otherwise answer for a prefix that is actually missing,
+        // which is precisely the hole we are looking for.
+        exact: 1,
+        prefix: to_prefix(prefix),
+    })?;
+    if reply.retval != 0 {
+        return Ok(Some(Mismatch::Absent {
+            prefix,
+            retval: reply.retval,
+        }));
+    }
+    if reply.route.paths.is_empty() {
+        return Ok(Some(Mismatch::NoPaths { prefix }));
+    }
+    if let Some(path) = reply
+        .route
+        .paths
+        .iter()
+        .find(|p| !owned.contains(&p.sw_if_index))
+    {
+        return Ok(Some(Mismatch::ForeignPath {
+            prefix,
+            sw_if_index: path.sw_if_index,
+        }));
+    }
+    if !check_paths {
+        return Ok(None);
+    }
+    let Some(expected) = ledger
+        .installed_via(prefix)
+        .and_then(|id| ledger.paths_of(id))
+    else {
+        return Ok(None);
+    };
+    let got = crate::fib_sync::path_set_of(&reply.route.paths);
+    Ok((got != expected).then(|| Mismatch::WrongPaths {
+        prefix,
+        expected: expected.to_vec(),
+        got,
+    }))
+}
+
+/// The inbound-first steer's subset verify
+/// (`docs/runbooks/vpp-early-steer-design.md`, last section): up to
+/// `sample_size` installed IPv4 routes overlapping `destinations`, probed
+/// as [`verify_paths`] probes, and one longest-match lookup per
+/// destination, which must find a route with paths — what a diverted
+/// packet for it would follow, whether a loaded route or a `local-route`
+/// VPP holds from attach.
+///
+/// `table` and `sampled` describe the subset, never the full table: the
+/// runtime keeps this outcome apart from the full verify's record, so it
+/// vouches for no other steer. Link state is not scanned here; the steer
+/// reads it fresh at the link gate, as every steer does.
+pub fn verify_inbound(
+    t: &mut Transport,
+    ledger: &RouteLedger,
+    ports: &PortIndex,
+    destinations: &[IpPrefix],
+    sample_size: usize,
+    seed: u64,
+) -> Result<VerifyOutcome, TransportError> {
+    let pool: Vec<IpPrefix> = ledger
+        .verifiable_within(destinations)
+        .into_iter()
+        .filter(|p| matches!(p, IpPrefix::V4 { .. }))
+        .collect();
+    let probes = sample(&pool, sample_size, seed);
+    let owned = ports.indices();
+    let sub = ledger.subset_counts(destinations);
+    let mut out = VerifyOutcome {
+        sampled: probes.len(),
+        table: pool.len() as u64,
+        unresolvable: sub.unresolvable,
+        withheld: sub.withheld,
+        ..Default::default()
+    };
+    for prefix in probes {
+        if let Some(m) = probe(t, ledger, &owned, prefix, false)? {
+            out.mismatches.push(m);
+        }
+    }
+    for dest in destinations {
+        let reply = t.request::<IpRouteLookup, IpRouteLookupReply>(IpRouteLookup {
+            context: 0,
+            table_id: 0,
+            // Longest match: whatever VPP would forward this prefix by.
+            exact: 0,
+            prefix: to_prefix(*dest),
+        })?;
+        if reply.retval != 0 {
+            out.mismatches.push(Mismatch::Absent {
+                prefix: *dest,
+                retval: reply.retval,
+            });
+        } else if reply.route.paths.is_empty() {
+            out.mismatches.push(Mismatch::NoPaths { prefix: *dest });
+        }
     }
     Ok(out)
 }

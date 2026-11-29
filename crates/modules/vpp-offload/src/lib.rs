@@ -65,6 +65,7 @@ pub mod feed;
 pub mod fence;
 pub mod fib_sync;
 pub mod handback;
+pub mod inbound;
 pub mod irq_guard;
 pub mod kernel_path;
 pub mod ledger_record;
@@ -118,6 +119,10 @@ pub struct VppOffloadConfig {
     /// `steer-at-start`: a configured `steer on` is a want from the start
     /// ([`crate::supervisor::Event::SteerWantedAtStart`]). Read at attach.
     pub steer_at_start: bool,
+    /// `steer-inbound-first`: a fresh load steers its `direction dst`
+    /// ports once VPP holds every route their traffic can match
+    /// ([`crate::inbound`]). Read at attach.
+    pub steer_inbound_first: bool,
     /// The address VPP's loopback holds; every member port is
     /// unnumbered to it.
     ///
@@ -333,6 +338,7 @@ impl VppOffloadConfig {
                 ModuleDirective::VppSteerCapacity(n) => out.steer_capacity = Some(*n),
                 ModuleDirective::VppRequireTableComplete(v) => out.require_table_complete = *v,
                 ModuleDirective::VppSteerAtStart(v) => out.steer_at_start = *v,
+                ModuleDirective::VppSteerInboundFirst(v) => out.steer_inbound_first = *v,
                 ModuleDirective::VppV6(v) => out.v6 = *v,
                 ModuleDirective::VppLoopbackAddress(p) => out.loopback_address = Some(*p),
                 ModuleDirective::VppLoopbackAddress6(a) => out.loopback_address6 = Some(*a),
@@ -2768,6 +2774,7 @@ mod tests {
             hugepages: None,
             require_table_complete: true,
             steer_at_start: false,
+            steer_inbound_first: false,
             steer_exempts: vec![],
             local_routes: vec![],
             local_routes6: vec![],

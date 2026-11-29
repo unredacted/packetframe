@@ -169,6 +169,25 @@ pub mod kind {
     /// ledger seed while the authority's only objection was upstreams
     /// still loading; `routes` the mirror then.
     pub const FRESH_HOLD_RELEASED: &str = "fresh_hold_released";
+    /// A fresh VPP still loading first held every route its `direction
+    /// dst` ports' traffic can match: the inbound-first gate opened
+    /// (`ports`, `load_ms` since the load began, `routes` VPP held,
+    /// `inbound_routes` of them overlapping the allowlist). Whether those
+    /// ports steer is `inbound_first_steered`.
+    pub const INBOUND_FIRST_READY: &str = "inbound_first_ready";
+    /// The inbound-first steer landed: the `direction dst` ports steer
+    /// while the rest of the table loads (`ports`, `load_ms`, `routes`,
+    /// `inbound_routes`, `sampled` by the subset verify).
+    pub const INBOUND_FIRST_STEERED: &str = "inbound_first_steered";
+    /// The inbound-first steer was refused after its gate opened: the
+    /// subset verify disagreed, a dark member carries routes, or the
+    /// steering could not be narrowed (`reason`). Retried on its own.
+    pub const INBOUND_FIRST_HELD: &str = "inbound_first_held";
+    /// The full verify of a load that armed the inbound-first steer ran
+    /// (`verdict`, `load_ms`, `routes`, `steered`, and `ready_ms` /
+    /// `steered_ms` when the gate opened or the steer landed: how much of
+    /// the load the `direction dst` ports spent on VPP).
+    pub const INBOUND_FIRST_VERIFIED: &str = "inbound_first_verified";
     /// A fresh VPP's cores were fenced: every top-level cgroup but
     /// `system.slice` was given `allowed` (the online CPUs minus
     /// `vpp_cores`) until the load is done (`cgroups`, `threads_pinned`:

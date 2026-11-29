@@ -997,6 +997,80 @@ impl RuleSet {
     }
 }
 
+/// What of a port's plan may steer before VPP holds the full table: the
+/// inbound-first steer (`docs/runbooks/vpp-early-steer-design.md`).
+///
+/// Only a port that diverts IPv4 by DESTINATION alone qualifies: such a
+/// packet can match only a route overlapping its allowlisted prefix. A
+/// `src` diversion takes flows to any destination, so its port waits
+/// (`None`); so does a port with nothing to divert by IPv4 destination.
+/// What is kept is the port's IPv4 `dst` diversions and its IPv4 keeps,
+/// at the slots the full plan gave them, so the full steer that follows
+/// only adds. IPv6 rules are left out whatever they are: a `v6-divert`
+/// matches frames, not addresses, and its keeps exist only beside it.
+pub fn inbound_plan(set: &RuleSet) -> Option<RuleSet> {
+    let src_divert = set.rules.iter().any(|r| {
+        r.action == RuleAction::Divert
+            && matches!(
+                r.shape,
+                RuleMatch::V4 {
+                    side: Side::Src,
+                    ..
+                }
+            )
+    });
+    if src_divert {
+        return None;
+    }
+    let rules: Vec<SteerRule> = set.rules.iter().filter(|r| !r.is_v6()).copied().collect();
+    if !rules.iter().any(|r| r.action == RuleAction::Divert) {
+        return None;
+    }
+    Some(RuleSet {
+        rules,
+        skipped_v6: set.skipped_v6,
+    })
+}
+
+/// The ports of `targets` that may steer first, each with its
+/// [`inbound_plan`].
+pub fn inbound_targets(targets: &[(String, u32, RuleSet)]) -> Vec<(String, u32, RuleSet)> {
+    targets
+        .iter()
+        .filter_map(|(port, vf, set)| inbound_plan(set).map(|p| (port.clone(), *vf, p)))
+        .collect()
+}
+
+/// The destinations the inbound-first ports divert: every allowlisted
+/// prefix an [`inbound_plan`] diverts by, once each. The routes
+/// overlapping these are what VPP must hold before those ports steer.
+pub fn inbound_destinations(targets: &[(String, u32, RuleSet)]) -> Vec<IpPrefix> {
+    let mut out: Vec<IpPrefix> = Vec::new();
+    for (_, _, set) in inbound_targets(targets) {
+        for r in &set.rules {
+            if let (
+                RuleMatch::V4 {
+                    prefix,
+                    prefix_len,
+                    side: Side::Dst,
+                    ..
+                },
+                RuleAction::Divert,
+            ) = (r.shape, r.action)
+            {
+                let p = IpPrefix::V4 {
+                    addr: prefix.octets(),
+                    prefix_len,
+                };
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether reconciling a port set from `installed` to `target` diverts
 /// traffic onto VPP that `installed` does not: a `Divert` match on a port
 /// that no installed `Divert` on that port covers ([`RuleMatch::covers`])
@@ -1065,6 +1139,68 @@ mod tests {
             addr: [a, b, c, d],
             prefix_len: len,
         }
+    }
+
+    /// The inbound-first plan: a `dst` port keeps its IPv4 diversions and
+    /// keeps at their slots and loses its IPv6 rules; a `src` or `both`
+    /// port has none.
+    #[test]
+    fn only_a_dst_port_has_an_inbound_plan() {
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let a = v4(192, 0, 2, 0, 24);
+        let b = v4(198, 51, 100, 0, 24);
+        let exempt = [packetframe_common::config::Ipv4Prefix {
+            addr: Ipv4Addr::new(198, 51, 100, 1),
+            prefix_len: 32,
+        }];
+        let v6 = V6Steering {
+            vlans: vec![None],
+            ..V6Steering::default()
+        };
+        let plan = |dir| {
+            RuleSet::plan_with_v6(&[a, b], &exempt, McamBudget::default(), dir, &[mac], &v6)
+                .expect("fits")
+        };
+        let dst = plan(VppSteerDirection::Dst);
+        let inbound = inbound_plan(&dst).expect("a dst port steers first");
+        assert!(inbound.rules.iter().all(|r| !r.is_v6()), "no IPv6 rule");
+        assert!(
+            dst.rules.iter().any(SteerRule::is_v6),
+            "the full plan had some"
+        );
+        assert_eq!(
+            inbound.rules.len(),
+            dst.rules.iter().filter(|r| !r.is_v6()).count(),
+            "every IPv4 rule, diversions and keeps"
+        );
+        for r in &inbound.rules {
+            assert!(dst.rules.contains(r), "same rule at the same slot: {r:?}");
+        }
+        assert!(inbound_plan(&plan(VppSteerDirection::Src)).is_none());
+        assert!(inbound_plan(&plan(VppSteerDirection::Both)).is_none());
+
+        let targets = vec![
+            ("eth2".to_string(), 1, dst.clone()),
+            ("eth3".to_string(), 2, plan(VppSteerDirection::Both)),
+            ("eth4".to_string(), 3, dst),
+        ];
+        let ports: Vec<String> = inbound_targets(&targets)
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect();
+        assert_eq!(ports, vec!["eth2", "eth4"]);
+        assert_eq!(inbound_destinations(&targets), vec![a, b], "once each");
+        // Nothing diverted by IPv4 destination: nothing to steer first.
+        let v6_only = RuleSet::plan_with_v6(
+            &[],
+            &[],
+            McamBudget::default(),
+            VppSteerDirection::Dst,
+            &[mac],
+            &v6,
+        )
+        .expect("fits");
+        assert!(inbound_plan(&v6_only).is_none());
     }
 
     /// What a reconcile adds, as the first-steer hold judges it: a port,

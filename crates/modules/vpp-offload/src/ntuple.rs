@@ -1719,6 +1719,10 @@ pub struct NtupleSteering {
     /// Whether the hand-back path is ready ([`crate::runtime::Steering::set_v6_ready`]).
     /// Starts false: withheld until the runtime says otherwise.
     v6_ready: bool,
+    /// The inbound-first steer: only each port's [`crate::steer::inbound_plan`]
+    /// may be installed, and a port without one leaves the effective target
+    /// ([`crate::runtime::Steering::set_inbound_only`]). Starts false.
+    inbound_only: bool,
     /// Per port, the form its keeps take: what the driver did with the
     /// first [`KeepForm::Rss`] keep this process inserted there.
     ///
@@ -1742,12 +1746,13 @@ impl NtupleSteering {
     pub fn new(members: Vec<(String, u32)>, targets: Vec<(String, u32, RuleSet)>) -> Self {
         Self {
             members,
-            targets: Self::effective(&targets, false),
+            targets: Self::effective(&targets, false, false),
             configured: targets,
             installed: Vec::new(),
             installed_as: None,
             families: crate::fib_sync::FamilyPolicy::V4Only,
             v6_ready: false,
+            inbound_only: false,
             keep_verdicts: Vec::new(),
         }
     }
@@ -1757,10 +1762,17 @@ impl NtupleSteering {
     /// rules, and without a port whose plan was nothing BUT IPv6 rules
     /// (leaving it in would read as a port with an empty plan, which
     /// `steer` refuses as a broken allowlist — a different fault).
+    ///
+    /// `inbound_only` narrows that to the inbound-first steer's ports and
+    /// rules ([`crate::steer::inbound_targets`]), which carry no IPv6.
     fn effective(
         configured: &[(String, u32, RuleSet)],
         v6_ready: bool,
+        inbound_only: bool,
     ) -> Vec<(String, u32, RuleSet)> {
+        if inbound_only {
+            return crate::steer::inbound_targets(configured);
+        }
         if v6_ready {
             return configured.to_vec();
         }
@@ -1786,7 +1798,9 @@ impl NtupleSteering {
 
     /// Ports whose configured IPv6 diversion is being held back.
     fn withheld_v6(&self) -> Vec<&str> {
-        if self.v6_ready {
+        // The inbound-first steer leaves IPv6 out by design, not for the
+        // hand-back path.
+        if self.v6_ready || self.inbound_only {
             return Vec::new();
         }
         self.configured
@@ -2258,7 +2272,13 @@ impl crate::runtime::Steering for NtupleSteering {
 
     fn set_v6_ready(&mut self, ready: bool) {
         self.v6_ready = ready;
-        self.targets = Self::effective(&self.configured, ready);
+        self.targets = Self::effective(&self.configured, ready, self.inbound_only);
+    }
+
+    fn set_inbound_only(&mut self, on: bool) -> bool {
+        self.inbound_only = on;
+        self.targets = Self::effective(&self.configured, self.v6_ready, on);
+        true
     }
 
     /// The installed plan says which ledger locations hold IPv6 rules —
@@ -2878,7 +2898,7 @@ impl crate::runtime::Steering for NtupleSteering {
     }
 
     fn retarget(&mut self, targets: Vec<(String, u32, RuleSet)>) {
-        self.targets = Self::effective(&targets, self.v6_ready);
+        self.targets = Self::effective(&targets, self.v6_ready, self.inbound_only);
         self.configured = targets;
     }
 }

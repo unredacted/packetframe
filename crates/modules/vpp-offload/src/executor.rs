@@ -103,6 +103,17 @@ pub trait Effects {
     /// gate inverts on this one path.
     fn restore_steer(&mut self) -> Result<SteerOutcome, String>;
 
+    /// Install the inbound-first steer ([`Action::SteerInbound`]): the
+    /// runtime re-judges its gate, runs the subset verify and the link
+    /// gate, and steers only the `direction dst` ports' IPv4 rules.
+    /// Anything refused before the NIC is `Held`. The default holds, for
+    /// seams that never arm one.
+    fn steer_inbound(&mut self) -> Result<SteerOutcome, String> {
+        Ok(SteerOutcome::Held(
+            "this runtime has no inbound-first steer".to_string(),
+        ))
+    }
+
     /// Whether the steering ledger currently names any rule in the NIC.
     ///
     /// Read after a failed [`Self::steer`] so the supervisor is *told*
@@ -474,6 +485,55 @@ pub fn execute(actions: &[Action], fx: &mut dyn Effects) -> Outcome {
                     // failure, because only the ledger knows whether the
                     // rollback emptied the NIC or left rules it could
                     // not delete. See `Event::SteerFailed`.
+                    Event::SteerFailed {
+                        rules_remain: fx.steering_in_place(),
+                    }
+                }
+            }),
+            Action::SteerInbound => out.events.push(match fx.steer_inbound() {
+                Ok(SteerOutcome::Steered) => {
+                    tracing::info!(
+                        "steering UP (inbound-first): the direction dst ports' allowlisted                          traffic is diverted to VPP while the rest of the table loads; the                          other ports and IPv6 follow the full verify"
+                    );
+                    steering_event(
+                        events::Event::info(crate::MODULE_NAME, kind::STEERING_UP)
+                            .field("inbound_first", true)
+                            .detail(
+                                "the direction dst ports' allowlisted traffic is diverted to                                  VPP while the rest of the table loads",
+                            ),
+                        "inbound-first",
+                    );
+                    Event::Steered
+                }
+                // The runtime never narrows to an empty target, so this
+                // would be a reconcile that removed everything: reported
+                // as a failure, never as `NothingToSteer`, which would
+                // retire the want the full steer still needs.
+                Ok(SteerOutcome::NothingToSteer) => {
+                    let e = "the inbound-first steer installed nothing".to_string();
+                    steer_failed("steer-inbound", &e, fx.steering_in_place());
+                    out.failures.push((*action, e));
+                    Event::SteerFailed {
+                        rules_remain: fx.steering_in_place(),
+                    }
+                }
+                // Recorded by the runtime (`inbound_first_held`), not in
+                // `held`: that list is the full steer's.
+                Ok(SteerOutcome::Held(why)) => {
+                    tracing::info!(
+                        reason = %why,
+                        "inbound-first steer held: nothing changed in the NIC"
+                    );
+                    Event::SteerHeld
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        rules_remain = fx.steering_in_place(),
+                        "inbound-first steer failed; traffic stays on the eBPF tier"
+                    );
+                    steer_failed("steer-inbound", &e, fx.steering_in_place());
+                    out.failures.push((*action, e));
                     Event::SteerFailed {
                         rules_remain: fx.steering_in_place(),
                     }

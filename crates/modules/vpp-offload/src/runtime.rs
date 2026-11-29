@@ -510,6 +510,15 @@ pub trait Steering {
     /// withheld, so a forgotten call fails closed: v6 is held back,
     /// never diverted without a way home.
     fn set_v6_ready(&mut self, _ready: bool) {}
+    /// Narrow the effective target to the inbound-first steer's ports and
+    /// rules ([`crate::steer::inbound_targets`]), or widen it back. Intent
+    /// only, like [`Self::retarget`]. Returns whether this seam holds the
+    /// narrowed target: the default holds none, so the runtime refuses
+    /// the inbound-first steer on a seam that cannot narrow, rather than
+    /// steering its whole target early.
+    fn set_inbound_only(&mut self, _on: bool) -> bool {
+        false
+    }
     /// Take out, now, any IPv6 rule the NIC holds while the v6 half is held
     /// back — rules inherited from a previous process that was steering v6
     /// when this one's hand-back path is not ready — leaving every IPv4
@@ -676,6 +685,14 @@ struct Core {
     /// otherwise refuse the steer that verify was for. Reset with the hold
     /// by `start_resync`.
     seeded_fresh: bool,
+    /// `steer-inbound-first`: a fresh load arms the inbound-first steer
+    /// when the target has a `direction dst` port.
+    inbound_first: bool,
+    /// The inbound-first steer of the fresh load in progress
+    /// ([`crate::inbound`]). Armed by `start_resync`'s fresh arm, dropped
+    /// by `start_verify` (the full verify) and by every resync begun
+    /// afresh.
+    inbound: Option<crate::inbound::InboundFirst>,
     /// The kernel rx-mode kick, run per member port after every device
     /// attach. [`NoKick`] until the attach wiring installs
     /// [`AllmultiKick`] on Linux. See [`RxModeKick`] for the incident.
@@ -2450,6 +2467,8 @@ impl Runtime {
                 release_walk: None,
                 fresh_hold: None,
                 seeded_fresh: false,
+                inbound_first: false,
+                inbound: None,
                 rx_kick: Box::new(NoKick),
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
@@ -2615,6 +2634,14 @@ impl Runtime {
         handle: std::sync::Arc<packetframe_common::fib::TableCompleteness>,
     ) {
         self.core.borrow_mut().completeness = Some(handle);
+    }
+
+    /// `steer-inbound-first on|off`: whether a fresh load steers its
+    /// `direction dst` ports as soon as VPP holds every route their
+    /// traffic can match ([`crate::inbound`]). Read at the next fresh
+    /// load.
+    pub fn steer_inbound_first(&self, on: bool) {
+        self.core.borrow_mut().inbound_first = on;
     }
 
     /// Attach the feed session-liveness handle. The small-table
@@ -3179,6 +3206,10 @@ impl Runtime {
             // `want` is the authority's own count so the status row can
             // say how far along the dump is; 0 until its first report,
             // which the row words for separately.
+            inbound_first: c
+                .inbound
+                .as_ref()
+                .map(|i| i.status(std::time::Instant::now())),
             fresh_hold: c.fresh_hold.as_ref().map(|_| {
                 (
                     c.source.route_count(),
@@ -3473,6 +3504,8 @@ pub struct RuntimeStatus {
     /// the completeness authority. See [`FreshHold`] and the status
     /// row's doc in `status.rs`.
     pub fresh_hold: Option<(u64, u64)>,
+    /// The fresh load's inbound-first steer, while armed.
+    pub inbound_first: Option<crate::inbound::InboundFirstStatus>,
     /// What the authority can say right now — the deferral health text
     /// depends on it: an attested deployment's below-floor wait
     /// resolves through the authority and telling it to "add bird"
@@ -3977,6 +4010,139 @@ impl Core {
             return None;
         }
         Some(verdict)
+    }
+
+    /// Arm the inbound-first steer for the fresh load beginning now, when
+    /// the target has a port that may steer first: its routes drain
+    /// first, and the gate is asked every pass (`crate::inbound`).
+    fn arm_inbound_first(&mut self) {
+        let target = self.steering.target_plan();
+        let destinations = crate::steer::inbound_destinations(&target);
+        if destinations.is_empty() {
+            tracing::info!(
+                "steer-inbound-first: no port steers by destination alone, so every port \
+                 waits for the full table"
+            );
+            return;
+        }
+        let ports: Vec<String> = crate::steer::inbound_targets(&target)
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect();
+        tracing::info!(
+            ports = ?ports,
+            destinations = destinations.len(),
+            "steer-inbound-first: the routes overlapping the direction dst ports' \
+             allowlist go to VPP first, and those ports steer once VPP holds them all"
+        );
+        self.engine.set_inbound_first(destinations.clone());
+        self.inbound = Some(crate::inbound::InboundFirst::new(
+            std::time::Instant::now(),
+            destinations,
+            ports,
+        ));
+    }
+
+    /// Why the armed inbound-first steer must wait now, or `None` when its
+    /// gate passes ([`crate::inbound::judge`]). `None` too when nothing is
+    /// armed: the caller asks [`Self::inbound`] first.
+    fn inbound_hold(&self) -> Option<crate::inbound::InboundHold> {
+        let dests = &self.inbound.as_ref()?.destinations;
+        let have = self.source.route_count();
+        let attested = self.completeness.is_none()
+            || authority_current(&self.completeness, have) == Some(true)
+            || self.seeded_fresh_door_open();
+        let crate::engine::SourceBacklog {
+            routes: source_routes,
+            neighbours: source_neighbours,
+        } = self.source.backlog_split();
+        let mut inputs = crate::inbound::GateInputs {
+            attested,
+            source_routes,
+            source_neighbours,
+            allowance: caught_up_allowance(have),
+            drain_failing: self.last_drain_error.is_some(),
+            ..Default::default()
+        };
+        // The subset is read only once the cheap legs pass: it walks every
+        // route overlapping the allowlist, every pass while it waits.
+        if let Some(hold) = crate::inbound::judge_source(&inputs) {
+            return Some(hold);
+        }
+        inputs.owed = self.engine.owed_within(dests);
+        inputs.subset = self.engine.subset_counts(dests);
+        inputs.unexempted = self
+            .engine
+            .unexempted_local()
+            .into_iter()
+            .filter(|p| crate::sink::overlaps_any(*p, dests))
+            .collect();
+        inputs.mss_clamps_missing = self.engine.counts().mss_clamps_missing;
+        crate::inbound::judge_subset(&inputs)
+    }
+
+    /// A point in the load, for the inbound-first events.
+    fn inbound_milestone(&self) -> Option<crate::inbound::Milestone> {
+        let dests = &self.inbound.as_ref()?.destinations;
+        Some(crate::inbound::Milestone {
+            at: std::time::Instant::now(),
+            routes: self.engine.counts().installed,
+            inbound_routes: self.engine.subset_counts(dests).installed,
+        })
+    }
+
+    /// The link gate every steer passes, read fresh: refuses while a
+    /// member interface that carries routes cannot forward, or link state
+    /// cannot be read. See [`Effects::steer`] for why it sits at the steer
+    /// and not in the verify verdict.
+    fn link_gate(&mut self) -> Result<(), String> {
+        match self.engine.dead_members() {
+            Ok(dead) => {
+                // Only dark members that CARRY ROUTES block: a
+                // steered packet can only die on an egress some
+                // route names, and a dark port mostly has none —
+                // its BGP session died with the link. An idle dark
+                // port (the primary's uncabled eth5) degrades the
+                // report and holds nothing hostage.
+                let blocking: Vec<&crate::verify::DeadInterface> =
+                    dead.iter().filter(|d| d.in_use).collect();
+                if !blocking.is_empty() {
+                    let names: Vec<String> = blocking
+                        .iter()
+                        .map(|d| {
+                            format!("{} (admin_up={} link_up={})", d.name, d.admin_up, d.link_up)
+                        })
+                        .collect();
+                    let idle = dead.len() - blocking.len();
+                    return Err(format!(
+                        "refusing to steer: {} member interface(s) carry routes but \
+                         cannot forward: {}. A steered packet whose best path exits \
+                         a dark port is dropped, not failed over. Restore link/admin \
+                         on the port(s); the steer retries on its own at most every \
+                         {}s, or `packetframe reconfigure` asks immediately{}",
+                        names.len(),
+                        names.join(", "),
+                        crate::driver::STEER_RETRY_EVERY.as_secs(),
+                        if idle > 0 {
+                            format!(
+                                " ({idle} further dark member(s) carry no routes \
+                                 and do not block)"
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "refusing to steer: member link state could not be read from VPP \
+                     ({e}); cannot confirm every egress can forward, and a steered \
+                     miss is dropped rather than falling back"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// [`seeded_fresh_door`]'s legs, read now.
@@ -4963,6 +5129,46 @@ impl Observe for ObserveView {
         c.steer_hold().is_none() && c.steer_refusal().is_none() && (steered || c.fib_fit_to_steer())
     }
 
+    fn inbound_permitted(&mut self) -> bool {
+        let mut c = self.core.borrow_mut();
+        if c.inbound.as_ref().is_none_or(|i| i.steered.is_some()) {
+            return false;
+        }
+        let hold = c.inbound_hold();
+        let milestone = if hold.is_none() {
+            c.inbound_milestone()
+        } else {
+            None
+        };
+        let Some(i) = c.inbound.as_mut() else {
+            return false;
+        };
+        // The first time the gate opens is an event of its own, whether
+        // or not the steer then lands: on a box whose dark members
+        // refuse every steer, it is when the ports WOULD have steered.
+        if let (None, Some(m)) = (i.ready, milestone) {
+            i.ready = Some(m);
+            let load_ms = i.since_began(&m).as_millis() as u64;
+            tracing::info!(
+                ports = ?i.ports,
+                load_ms,
+                routes = m.routes,
+                inbound_routes = m.inbound_routes,
+                "inbound-first: VPP holds every route the direction dst ports' traffic can \
+                 match; steering them next"
+            );
+            event_log::Event::info(crate::MODULE_NAME, event_kind::INBOUND_FIRST_READY)
+                .field("ports", i.ports.join(","))
+                .field("load_ms", load_ms)
+                .field("routes", m.routes)
+                .field("inbound_routes", m.inbound_routes)
+                .emit();
+        }
+        let open = hold.is_none();
+        i.waiting = hold;
+        open
+    }
+
     fn fib_empty(&mut self) -> bool {
         self.core.borrow().engine.counts().installed == 0
     }
@@ -5893,6 +6099,10 @@ impl Effects for EffectsView {
 
     fn steer(&mut self) -> Result<SteerOutcome, String> {
         let mut c = self.core.borrow_mut();
+        // Every steer but the inbound-first one reconciles the whole
+        // target: an inbound-first steer's narrowed target is widened
+        // first, so whatever it adds is judged below as an addition.
+        c.steering.set_inbound_only(false);
         // The completeness gate, HERE rather than at either caller.
         //
         // Two paths reach a steer: the operator's `reconfigure`, and the
@@ -6015,55 +6225,7 @@ impl Effects for EffectsView {
         // a blackhole, and the transport being unable to answer an
         // interfaces dump is not a state to divert traffic into.
         if c.steer_diverts_traffic() {
-            match c.engine.dead_members() {
-                Ok(dead) => {
-                    // Only dark members that CARRY ROUTES block: a
-                    // steered packet can only die on an egress some
-                    // route names, and a dark port mostly has none —
-                    // its BGP session died with the link. An idle dark
-                    // port (the primary's uncabled eth5) degrades the
-                    // report and holds nothing hostage.
-                    let blocking: Vec<&crate::verify::DeadInterface> =
-                        dead.iter().filter(|d| d.in_use).collect();
-                    if !blocking.is_empty() {
-                        let names: Vec<String> = blocking
-                            .iter()
-                            .map(|d| {
-                                format!(
-                                    "{} (admin_up={} link_up={})",
-                                    d.name, d.admin_up, d.link_up
-                                )
-                            })
-                            .collect();
-                        let idle = dead.len() - blocking.len();
-                        return Err(format!(
-                            "refusing to steer: {} member interface(s) carry routes but \
-                             cannot forward: {}. A steered packet whose best path exits \
-                             a dark port is dropped, not failed over. Restore link/admin \
-                             on the port(s); the steer retries on its own at most every \
-                             {}s, or `packetframe reconfigure` asks immediately{}",
-                            names.len(),
-                            names.join(", "),
-                            crate::driver::STEER_RETRY_EVERY.as_secs(),
-                            if idle > 0 {
-                                format!(
-                                    " ({idle} further dark member(s) carry no routes \
-                                     and do not block)"
-                                )
-                            } else {
-                                String::new()
-                            }
-                        ));
-                    }
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "refusing to steer: member link state could not be read from VPP \
-                         ({e}); cannot confirm every egress can forward, and a steered \
-                         miss is dropped rather than falling back"
-                    ));
-                }
-            }
+            c.link_gate()?;
         }
         // The v6 gate was serviced above, before the hold judged the
         // target it shapes.
@@ -6077,6 +6239,107 @@ impl Effects for EffectsView {
             c.commit_drift_scope();
         } else {
             c.note_partial_steer();
+        }
+        outcome
+    }
+
+    fn steer_inbound(&mut self) -> Result<SteerOutcome, String> {
+        let mut c = self.core.borrow_mut();
+        let Some(dests) = c
+            .inbound
+            .as_ref()
+            .filter(|i| i.steered.is_none())
+            .map(|i| i.destinations.clone())
+        else {
+            return Ok(SteerOutcome::Held(
+                "no inbound-first steer is armed for this load".to_string(),
+            ));
+        };
+        // Re-judged here: the observation that injected the event is a
+        // pass old, and this is the chokepoint.
+        if let Some(hold) = c.inbound_hold() {
+            return Ok(SteerOutcome::Held(format!(
+                "refusing the inbound-first steer: {hold}"
+            )));
+        }
+        let refusal = match c.engine.run_inbound_verify(&dests) {
+            Err(e) => Some(format!(
+                "the inbound-first subset verify could not ask VPP ({e})"
+            )),
+            Ok(v) if !v.mismatches.is_empty() => Some(format!(
+                "the inbound-first subset verify found VPP disagreeing on {} of {} probe(s) \
+                 ({} route(s) in the subset, plus one lookup per allowlisted prefix): {:?}",
+                v.mismatches.len(),
+                v.sampled + dests.len(),
+                v.table,
+                v.mismatches.first()
+            )),
+            Ok(v) => {
+                tracing::info!(
+                    sampled = v.sampled,
+                    subset = v.table,
+                    destinations = dests.len(),
+                    "inbound-first subset verify passed"
+                );
+                None
+            }
+        };
+        let refusal = refusal.or_else(|| c.link_gate().err());
+        let refusal = refusal.or_else(|| {
+            (!c.steering.set_inbound_only(true)).then(|| {
+                "this steering cannot install part of its target, so the inbound-first \
+                 steer waits for the full one"
+                    .to_string()
+            })
+        });
+        let refusal = refusal.or_else(|| {
+            c.steering.target_plan().is_empty().then(|| {
+                c.steering.set_inbound_only(false);
+                "no port has an inbound-first plan any more".to_string()
+            })
+        });
+        if let Some(why) = refusal {
+            c.steering.set_inbound_only(false);
+            let changed = c.inbound.as_ref().and_then(|i| i.refused.as_deref()) != Some(&why);
+            if changed {
+                event_log::Event::info(crate::MODULE_NAME, event_kind::INBOUND_FIRST_HELD)
+                    .field("reason", why.clone())
+                    .emit();
+            }
+            if let Some(i) = c.inbound.as_mut() {
+                i.refused = Some(why.clone());
+            }
+            return Ok(SteerOutcome::Held(why));
+        }
+        let outcome = c.steering.steer();
+        c.record_steering();
+        match &outcome {
+            Ok(SteerOutcome::Steered) => {
+                c.commit_drift_scope();
+                let m = c.inbound_milestone();
+                if let (Some(i), Some(m)) = (c.inbound.as_mut(), m) {
+                    i.steered = Some(m);
+                    i.refused = None;
+                    i.waiting = None;
+                    let load_ms = i.since_began(&m).as_millis() as u64;
+                    event_log::Event::info(crate::MODULE_NAME, event_kind::INBOUND_FIRST_STEERED)
+                        .field("ports", i.ports.join(","))
+                        .field("load_ms", load_ms)
+                        .field("routes", m.routes)
+                        .field("inbound_routes", m.inbound_routes)
+                        .emit();
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                c.note_partial_steer();
+                // Nothing of it stayed in the NIC: the target goes back to
+                // the whole plan. Rules a rollback could not delete keep
+                // the narrowed target, which is what they were planned as.
+                if c.steering.installed().is_empty() {
+                    c.steering.set_inbound_only(false);
+                }
+            }
         }
         outcome
     }
@@ -6160,6 +6423,12 @@ impl Effects for EffectsView {
         // The fresh arm below re-arms it when it applies.
         c.fresh_hold = None;
         c.seeded_fresh = false;
+        // And its inbound-first steer: the fresh arm re-arms it. The
+        // steering's target goes back to the whole plan, and the drain
+        // back to key order.
+        c.inbound = None;
+        c.steering.set_inbound_only(false);
+        c.engine.set_inbound_first(Vec::new());
         // As is a release's walk: it diffed against that attempt's ledger.
         c.release_walk = None;
         // The preserved ledger, if the attach wiring handed one over:
@@ -6232,6 +6501,12 @@ impl Effects for EffectsView {
         // until the fallback tier can take over. The NIC ledger is the
         // discriminator, not the supervisor's belief, because rules in
         // the NIC are what puts packets on VPP.
+        //
+        // An inbound-first steer does not break the premise: it lands in
+        // `Syncing` only after this function ran for the fresh load, and
+        // nothing re-runs it on that process from there (a resumed attach
+        // or resync start comes from an interruption of those steps, which
+        // precede it; a seeded ledger's rejection never arms one).
         if !c.steering.installed().is_empty() {
             let capacity = c.engine.route_capacity();
             let floor = (capacity / FALLBACK_FLOOR_DIVISOR).max(1);
@@ -6353,6 +6628,9 @@ impl Effects for EffectsView {
         // encodes.
         let fresh = deferral.is_none();
         c.deferred_resync = deferral;
+        if fresh && c.inbound_first {
+            c.arm_inbound_first();
+        }
         if fresh && c.completeness.is_some() {
             tracing::info!(
                 "fresh resync under a completeness authority: routes install as the \
@@ -6374,6 +6652,18 @@ impl Effects for EffectsView {
 
     fn start_verify(&mut self) -> Result<(), StepError> {
         let mut c = self.core.borrow_mut();
+        // The load is done. Taken now, so a verify resumed after an
+        // interruption does not report it twice. An inbound-first steer
+        // that landed keeps its rules and its narrowed target until the
+        // next steer widens it (`Effects::steer`): the one this verify's
+        // `VerifyPassed` asks for, or the retry after a `VerifyIncomplete`.
+        // Until then the NIC audit judges the rules against the plan they
+        // were installed under.
+        let inbound = c.inbound.take();
+        if c.steering.installed().is_empty() {
+            c.steering.set_inbound_only(false);
+        }
+        c.engine.set_inbound_first(Vec::new());
         // A seeded ledger is verified with its PATHS compared too: the
         // preserved record's claim is "VPP holds these routes through
         // these paths", and this process never saw VPP acknowledge any
@@ -6478,6 +6768,36 @@ impl Effects for EffectsView {
                     .field("seeded", seeded)
                     .field("may_steer", verdict.may_steer)
                     .emit();
+                if let Some(i) = &inbound {
+                    let load_ms = i.began.elapsed().as_millis() as u64;
+                    let verdict_name = match event {
+                        Event::VerifyFailed => "failed",
+                        Event::VerifyIncomplete => "incomplete",
+                        _ => "passed",
+                    };
+                    tracing::info!(
+                        verdict = verdict_name,
+                        load_ms,
+                        ready_ms = ?i.ready.as_ref().map(|m| i.since_began(m).as_millis()),
+                        steered_ms = ?i.steered.as_ref().map(|m| i.since_began(m).as_millis()),
+                        "inbound-first: the full verify followed"
+                    );
+                    let mut ev = event_log::Event::info(
+                        crate::MODULE_NAME,
+                        event_kind::INBOUND_FIRST_VERIFIED,
+                    )
+                    .field("verdict", verdict_name)
+                    .field("load_ms", load_ms)
+                    .field("routes", c.engine.counts().installed)
+                    .field("steered", i.steered.is_some());
+                    if let Some(m) = &i.ready {
+                        ev = ev.field("ready_ms", i.since_began(m).as_millis() as u64);
+                    }
+                    if let Some(m) = &i.steered {
+                        ev = ev.field("steered_ms", i.since_began(m).as_millis() as u64);
+                    }
+                    ev.emit();
+                }
                 c.pending.push(event);
                 Ok(())
             }
