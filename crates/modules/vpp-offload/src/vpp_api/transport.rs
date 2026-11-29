@@ -783,6 +783,67 @@ impl Transport {
         }
     }
 
+    /// Whether a whole reply can be read without waiting: one already
+    /// buffered, or one the socket holds now. Flushes queued requests
+    /// first, as every read does, and reads what is there without blocking.
+    pub fn reply_ready(&mut self) -> Result<bool, TransportError> {
+        self.flush()?;
+        loop {
+            if let Some(len) = self.buffered_len()? {
+                if self.rx.held() >= MSG_HEADER_LEN + len {
+                    return Ok(true);
+                }
+            }
+            let need = MSG_HEADER_LEN + self.buffered_len()?.unwrap_or(0);
+            self.rx.make_room(need);
+            let end = self.rx.end;
+            let room = &mut self.rx.buf[end..];
+            // SAFETY: a valid fd we own, and a buffer `room.len()` bytes long
+            // that nothing else borrows.
+            let n = unsafe {
+                libc::recv(
+                    std::os::fd::AsRawFd::as_raw_fd(&self.sock),
+                    room.as_mut_ptr().cast(),
+                    room.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            match n {
+                0 => {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "VPP closed the API socket",
+                    )))
+                }
+                n if n > 0 => self.rx.end += n as usize,
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    match e.kind() {
+                        ErrorKind::WouldBlock => return Ok(false),
+                        ErrorKind::Interrupted => {}
+                        _ => return Err(e.into()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sleep for `d` while VPP works through the requests in flight,
+    /// charged to the wait meter as the wait on VPP it is.
+    ///
+    /// VPP writes every reply on its own as it handles it, so a reader
+    /// blocked on the socket is woken once per reply: a context switch a
+    /// route, which on a gateway's cores costs the sender more than all
+    /// its other per-route work, and on VPP's main core (where a starved
+    /// sender is moved) preempts VPP once a route as well. A caller with
+    /// many requests in flight and nothing to read naps instead, and then
+    /// reads every reply that came in meanwhile in one go.
+    pub fn nap(&mut self, d: Duration) {
+        let started = Instant::now();
+        std::thread::sleep(d);
+        self.charge(started);
+    }
+
     /// Make at least `need` unconsumed bytes available, reading whatever
     /// the socket holds each time (up to [`READ_CHUNK`] more than that).
     fn fill_to(&mut self, need: usize) -> Result<(), TransportError> {

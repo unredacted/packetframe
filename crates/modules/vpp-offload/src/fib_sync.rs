@@ -46,6 +46,52 @@ use crate::vpp_api::{Transport, TransportError};
 /// be requeued when a drain fails mid-window.
 pub const DEFAULT_WINDOW: usize = 256;
 
+/// Below this many requests in flight the drainer blocks on the next reply
+/// instead of napping ([`Nap`]): the tail of a batch, where a nap would
+/// only wait.
+pub const NAP_FLOOR: usize = 64;
+
+/// How long the drainer sleeps, with requests in flight and no reply to
+/// read, before reading every reply that came in meanwhile
+/// ([`Transport::nap`]).
+///
+/// Fitted to VPP's pace, from what each wake found: fewer than
+/// [`Nap::FEW`] replies and the nap doubles, more than [`Nap::MANY`] and it
+/// halves, to nothing when replies keep up on their own (as from a fast
+/// VPP, or one far behind the drain). Bounded by [`Nap::MAX`], short
+/// against the work it leaves VPP: a nap needs [`NAP_FLOOR`] requests in
+/// flight, a millisecond's work or more at the 20–30 µs a route VPP's main
+/// thread takes on a gateway, so it cannot leave VPP idle there, and on a
+/// faster VPP it shrinks before it would.
+#[derive(Debug, Clone, Copy, Default)]
+struct Nap {
+    len: std::time::Duration,
+    /// Replies read since the drainer last found none waiting.
+    found: usize,
+}
+
+impl Nap {
+    const FIRST: std::time::Duration = std::time::Duration::from_micros(100);
+    const MAX: std::time::Duration = std::time::Duration::from_millis(1);
+    const FEW: usize = 8;
+    const MANY: usize = 64;
+
+    /// The drainer found no reply waiting: judge the last wake, and say
+    /// how long to sleep before the next read (zero: block on it).
+    fn next(&mut self) -> std::time::Duration {
+        if self.found < Self::FEW {
+            self.len = (self.len * 2).clamp(Self::FIRST, Self::MAX);
+        } else if self.found > Self::MANY {
+            self.len /= 2;
+            if self.len < Self::FIRST {
+                self.len = std::time::Duration::ZERO;
+            }
+        }
+        self.found = 0;
+        self.len
+    }
+}
+
 /// Wire limit on paths per route: `n_paths` is a `u8`.
 ///
 /// Load-bearing rather than theoretical. The encoder writes
@@ -578,6 +624,7 @@ impl Drainer {
         // classified the next window. The requests a top-up queues go out
         // in one write, at the read that follows it.
         let low = self.window / 2;
+        let mut nap = Nap::default();
 
         loop {
             if inflight.len() <= low {
@@ -623,6 +670,21 @@ impl Drainer {
                     }
                 }
             }
+            if inflight.len() >= NAP_FLOOR {
+                match transport.reply_ready() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let d = nap.next();
+                        if !d.is_zero() {
+                            transport.nap(d);
+                        }
+                    }
+                    Err(e) => {
+                        self.unwind(pending, ledger, inflight, None, iter);
+                        return Err((stats, e));
+                    }
+                }
+            }
             let Some(f) = inflight.pop_front() else {
                 break;
             };
@@ -638,6 +700,7 @@ impl Drainer {
             let e = match transport.recv::<IpRouteAddDelReply>() {
                 Ok((context, reply)) if context == f.context => {
                     self.finish(&f, reply.retval, pending, ledger, &mut stats);
+                    nap.found += 1;
                     continue;
                 }
                 Ok((got, _)) => TransportError::ContextMismatch {
@@ -908,6 +971,42 @@ mod tests {
 
     fn nh(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn the_nap_grows_while_wakes_find_little_and_shrinks_to_nothing_when_replies_keep_up() {
+        use std::time::Duration;
+        let mut nap = Nap::default();
+        // An empty socket on the first look: the shortest nap.
+        assert_eq!(nap.next(), Nap::FIRST);
+        // Wakes that find a handful each double it, up to the cap.
+        let mut last = Nap::FIRST;
+        for _ in 0..10 {
+            nap.found = Nap::FEW - 1;
+            let d = nap.next();
+            assert!(d >= last && d <= Nap::MAX);
+            last = d;
+        }
+        assert_eq!(last, Nap::MAX);
+        // A wake in the band between FEW and MANY keeps the length.
+        nap.found = Nap::FEW;
+        assert_eq!(nap.next(), Nap::MAX);
+        // Wakes that find a crowd halve it, to zero below FIRST: the
+        // drainer then blocks on the next reply instead of sleeping.
+        let mut steps = 0;
+        loop {
+            nap.found = Nap::MANY + 1;
+            let d = nap.next();
+            steps += 1;
+            if d == Duration::ZERO {
+                break;
+            }
+            assert!(d >= Nap::FIRST);
+            assert!(steps < 10, "the nap never reached zero");
+        }
+        // And from zero, a wake that finds little starts it again.
+        nap.found = 0;
+        assert_eq!(nap.next(), Nap::FIRST);
     }
 
     fn ports() -> PortIndex {
