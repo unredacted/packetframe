@@ -315,7 +315,7 @@ With `metrics-textfile` set, the daemon rewrites a Prometheus textfile every 15 
 PacketFrame refuses settings it knows to be unsafe:
 
 - **Marvell `rvu-nicpf` before Linux 6.8** (without upstream commit `04f647c8e456`): every native detach leaks the driver's `non_qos_queues` counter, and native attach has panicked the vendor 5.15 kernel. PacketFrame refuses `native` here, and `auto` picks `generic`. If your kernel has the backport, `driver-workaround rvu-nicpf-head-shift off` lifts the refusal.
-- **Marvell `rvu-nicpf` ports in one bridge:** XDP attach and detach both bounce the link, which the bridge treats as a port-state change. Two ports flapping inside one STP/RSTP window has caused L2 loops and kernel panics. When two or more attached interfaces share a bridge master, PacketFrame paces them by `attach-settle-time` (2 seconds by default).
+- **Marvell `rvu-nicpf` ports in one bridge:** XDP attach and detach both bounce the link, which the bridge treats as a port-state change. Two ports flapping inside one STP/RSTP window has caused L2 loops and kernel panics. When two or more attached interfaces share a bridge master, PacketFrame paces them by `attach-settle-time` (2 seconds by default), and it waits the same after any attach that disturbed its link; ports outside a bridge attach without waiting.
 
 If `rx_total` climbs in step with `pass_not_ip` while `matched_*` stays at zero, the program is running but can't parse what the driver delivers. `packetframe probe` dumps the first 16 bytes of sampled frames, with a verdict:
 

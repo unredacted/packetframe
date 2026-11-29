@@ -32,6 +32,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 ### Changes
 
+**fast-path**
+
+- A start reaches a forwarding fast path with its full FIB sooner. `attach-settle-time` now holds an attach only where the link-bounce hazard is: between ports of one bridge, and after an attach that disturbed its link (a native attach, or a carrier change across it); ports outside any bridge attach at once, where before every attach after the first waited. The route-ledger seed writes each chunk's FIB entries in one batched update per family instead of one syscall per route, falling back to single writes on a kernel without batched LPM updates. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+
 **vpp-offload**
 
 - A fresh VPP's route load no longer stalls when every core outside VPP's is busy. While the core fence holds, the daemon's thread that sends VPP its routes moves onto VPP's main core once it waits longer for a CPU than VPP's main thread runs, and gets its own CPUs back when the fence is released; a `CPUAffinity=` without that core keeps it where it is. `fresh_hold_released` says whether and when it moved (`sender_core`, `sender_moved_ms`) and how much of `load_ms` waited on the route source rather than loading (`source_wait_ms`); `cores_released` adds `sender_restored`. [#436](https://github.com/unredacted/packetframe/pull/436)
