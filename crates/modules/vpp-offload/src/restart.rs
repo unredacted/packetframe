@@ -207,22 +207,24 @@ pub struct RestartWatch {
     started: Instant,
     /// Whether steering is to come back on the fresh VPP.
     will_steer: bool,
-    /// A process of the replacement has existed (spawned).
-    spawned: bool,
+    /// The supervisor's consecutive-failure count when the restart began.
+    /// A restart counts none, so any rise is the replacement failing —
+    /// observed even when the failure and the return to `Backoff` happen
+    /// within one pass (a spawn that cannot exec), where no state in
+    /// between is ever published.
+    failures_at_start: u32,
     pub api_ms: Option<u64>,
-    pub verifying_ms: Option<u64>,
     pub ready_ms: Option<u64>,
 }
 
 impl RestartWatch {
-    pub fn new(id: String, started: Instant, will_steer: bool) -> Self {
+    pub fn new(id: String, started: Instant, will_steer: bool, failures_at_start: u32) -> Self {
         Self {
             id,
             started,
             will_steer,
-            spawned: false,
+            failures_at_start,
             api_ms: None,
-            verifying_ms: None,
             ready_ms: None,
         }
     }
@@ -235,6 +237,22 @@ impl RestartWatch {
         ms(now.saturating_duration_since(self.started))
     }
 
+    /// The fresh VPP's verify verdict arrived (passed or incomplete),
+    /// reported BEFORE it is injected: a passing verify steers inside
+    /// the same injection, so the loaded moment is never published as a
+    /// state of its own.
+    pub fn verified(&mut self, now: Instant) -> Option<Milestone> {
+        if self.ready_ms.is_some() {
+            return None;
+        }
+        let at = self.elapsed_ms(now);
+        self.api_ms.get_or_insert(at);
+        self.ready_ms = Some(at);
+        Some(Milestone::Loaded {
+            done: !self.will_steer,
+        })
+    }
+
     /// Fold one published state in. Returns a milestone when one was
     /// reached; the caller drops the watch once one is [`Milestone::done`].
     ///
@@ -245,49 +263,38 @@ impl RestartWatch {
         state: State,
         steered: bool,
         steer_intended: bool,
+        failures: u32,
         now: Instant,
     ) -> Option<Milestone> {
         let at = self.elapsed_ms(now);
         match state {
-            State::Stopped => {
-                return Some(Milestone::Failed("supervision stopped".into()));
-            }
-            State::Backoff if self.spawned => {
-                return Some(Milestone::Failed(
-                    "the new VPP did not come up; the supervisor keeps retrying with backoff"
-                        .into(),
-                ));
-            }
-            State::Backoff => {}
-            State::Starting => self.spawned = true,
-            State::Syncing | State::AdoptedResyncing => {
-                self.spawned = true;
+            State::Stopped => Some(Milestone::Failed("supervision stopped".into())),
+            State::Backoff if failures > self.failures_at_start => Some(Milestone::Failed(
+                "the new VPP did not come up; the supervisor keeps retrying with backoff".into(),
+            )),
+            State::Backoff | State::Starting => None,
+            State::Syncing | State::AdoptedResyncing | State::Verifying => {
                 self.api_ms.get_or_insert(at);
-            }
-            State::Verifying => {
-                self.spawned = true;
-                self.api_ms.get_or_insert(at);
-                self.verifying_ms.get_or_insert(at);
+                None
             }
             State::Ready | State::Steered => {
-                self.spawned = true;
-                self.api_ms.get_or_insert(at);
-                let first = self.ready_ms.is_none();
-                self.ready_ms.get_or_insert(at);
+                if self.ready_ms.is_none() {
+                    // Reached without a verdict seen (an injection path
+                    // the loop does not report): loaded now, then.
+                    let loaded = self.verified(now);
+                    if !(self.will_steer && steered && state == State::Steered) {
+                        return loaded;
+                    }
+                }
                 if self.will_steer && steered && state == State::Steered {
                     return Some(Milestone::Steered);
-                }
-                if first {
-                    return Some(Milestone::Loaded {
-                        done: !self.will_steer,
-                    });
                 }
                 if self.will_steer && !steer_intended {
                     return Some(Milestone::SteerWithdrawn);
                 }
+                None
             }
         }
-        None
     }
 }
 
@@ -422,42 +429,64 @@ mod tests {
     #[test]
     fn a_steered_restart_is_done_when_steering_is_back() {
         let t0 = Instant::now();
-        let mut w = RestartWatch::new("r1".into(), t0, true);
-        assert_eq!(w.observe(State::Backoff, false, true, t(t0, 10)), None);
-        assert_eq!(w.observe(State::Starting, false, true, t(t0, 300)), None);
-        assert_eq!(w.observe(State::Syncing, false, true, t(t0, 900)), None);
-        assert_eq!(w.observe(State::Verifying, false, true, t(t0, 5_000)), None);
-        let m = w.observe(State::Ready, false, true, t(t0, 5_200)).unwrap();
+        let mut w = RestartWatch::new("r1".into(), t0, true, 0);
+        assert_eq!(w.observe(State::Backoff, false, true, 0, t(t0, 10)), None);
+        assert_eq!(w.observe(State::Starting, false, true, 0, t(t0, 300)), None);
+        assert_eq!(w.observe(State::Syncing, false, true, 0, t(t0, 900)), None);
+        assert_eq!(
+            w.observe(State::Verifying, false, true, 0, t(t0, 5_000)),
+            None
+        );
+        // The verdict, reported before the injection that steers.
+        let m = w.verified(t(t0, 5_200)).unwrap();
         assert_eq!(m, Milestone::Loaded { done: false });
         assert!(!m.done());
-        assert_eq!(w.observe(State::Ready, false, true, t(t0, 5_300)), None);
-        let m = w.observe(State::Steered, true, true, t(t0, 5_400)).unwrap();
+        assert_eq!(w.verified(t(t0, 5_201)), None, "once");
+        // ...and the pass then publishes Steered directly.
+        let m = w
+            .observe(State::Steered, true, true, 0, t(t0, 5_400))
+            .unwrap();
         assert_eq!(m, Milestone::Steered);
         assert!(m.done());
-        assert_eq!(
-            (w.api_ms, w.verifying_ms, w.ready_ms),
-            (Some(900), Some(5_000), Some(5_200))
-        );
+        assert_eq!((w.api_ms, w.ready_ms), (Some(900), Some(5_200)));
     }
 
     #[test]
     fn an_unsteered_restart_is_done_when_loaded() {
         let t0 = Instant::now();
-        let mut w = RestartWatch::new("r1".into(), t0, false);
-        w.observe(State::Starting, false, false, t(t0, 300));
-        let m = w.observe(State::Ready, false, false, t(t0, 900)).unwrap();
-        assert!(m.done());
+        let mut w = RestartWatch::new("r1".into(), t0, false, 0);
+        w.observe(State::Starting, false, false, 0, t(t0, 300));
+        assert!(w.verified(t(t0, 900)).unwrap().done());
     }
 
-    /// The restart's own backoff is not a failure; one after the spawn is.
+    /// Ready reached with no verdict seen still says loaded, and a steer
+    /// already in place on that same sample says steered after it.
     #[test]
-    fn a_backoff_after_the_spawn_is_a_failure() {
+    fn a_state_without_a_verdict_still_counts_as_loaded() {
         let t0 = Instant::now();
-        let mut w = RestartWatch::new("r1".into(), t0, true);
-        assert_eq!(w.observe(State::Backoff, false, true, t(t0, 1)), None);
-        w.observe(State::Starting, false, true, t(t0, 300));
+        let mut w = RestartWatch::new("r1".into(), t0, false, 0);
         let m = w
-            .observe(State::Backoff, false, true, t(t0, 60_300))
+            .observe(State::Ready, false, false, 0, t(t0, 900))
+            .unwrap();
+        assert_eq!(m, Milestone::Loaded { done: true });
+        let mut w = RestartWatch::new("r1".into(), t0, true, 0);
+        let m = w
+            .observe(State::Steered, true, true, 0, t(t0, 900))
+            .unwrap();
+        assert_eq!(m, Milestone::Steered);
+        assert_eq!(w.ready_ms, Some(900));
+    }
+
+    /// The restart's own backoff is not a failure; a rise in the failure
+    /// count is — even when nothing between was ever published (a spawn
+    /// that cannot exec goes Starting → Backoff within one pass).
+    #[test]
+    fn a_failure_after_the_restart_is_a_failure_even_unseen() {
+        let t0 = Instant::now();
+        let mut w = RestartWatch::new("r1".into(), t0, true, 2);
+        assert_eq!(w.observe(State::Backoff, false, true, 2, t(t0, 1)), None);
+        let m = w
+            .observe(State::Backoff, false, true, 3, t(t0, 300))
             .unwrap();
         assert!(matches!(m, Milestone::Failed(_)));
         assert!(m.done());
@@ -466,9 +495,12 @@ mod tests {
     #[test]
     fn a_withdrawn_want_ends_the_wait_for_a_steer() {
         let t0 = Instant::now();
-        let mut w = RestartWatch::new("r1".into(), t0, true);
-        w.observe(State::Ready, false, true, t(t0, 900));
-        let m = w.observe(State::Ready, false, false, t(t0, 1_900)).unwrap();
+        let mut w = RestartWatch::new("r1".into(), t0, true, 0);
+        w.verified(t(t0, 900));
+        assert_eq!(w.observe(State::Ready, false, true, 0, t(t0, 1_000)), None);
+        let m = w
+            .observe(State::Ready, false, false, 0, t(t0, 1_900))
+            .unwrap();
         assert_eq!(m, Milestone::SteerWithdrawn);
         assert!(m.done());
     }

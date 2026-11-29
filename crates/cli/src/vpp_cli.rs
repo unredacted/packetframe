@@ -67,16 +67,19 @@ fn restart(config_path: &Path, no_wait: bool, timeout: Duration) -> ExitCode {
     // Where the log ends now: this request's events are all after it.
     let from = event_log
         .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len());
+        .map_or(Cursor::default(), Cursor::at_end);
     let started = Instant::now();
     match crate::loader::vpp_restart(config_path, &id) {
         Ok(message) => println!("vpp restart {id}: {}", scrub_for_terminal(&message)),
-        Err(e) => {
+        Err(crate::loader::VppRestartError::Refused(e)) => {
             eprintln!(
                 "vpp restart {id} refused, nothing changed: {}",
                 scrub_for_terminal(&e)
             );
+            return ExitCode::from(EXIT_RUNTIME_ERROR);
+        }
+        Err(crate::loader::VppRestartError::Unknown(e)) => {
+            eprintln!("vpp restart {id}: {}", scrub_for_terminal(&e));
             return ExitCode::from(EXIT_RUNTIME_ERROR);
         }
     }
@@ -103,36 +106,78 @@ fn request_id() -> String {
     format!("r{ms}-{}", std::process::id())
 }
 
+/// Where the follow has read to: a file generation (its inode) and an
+/// offset in it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cursor {
+    ino: Option<u64>,
+    offset: u64,
+}
+
+impl Cursor {
+    fn at_end(path: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map_or(Self::default(), |m| Self {
+            ino: Some(m.ino()),
+            offset: m.len(),
+        })
+    }
+}
+
+/// Read whole lines of `path` from `offset`, handing each to `each`;
+/// returns the offset after the last whole line.
+fn read_lines(path: &Path, mut offset: u64, each: &mut dyn FnMut(&str)) -> u64 {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return offset;
+    };
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return offset;
+    }
+    let mut reader = std::io::BufReader::new(f);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if !line.ends_with('\n') {
+            // A record still being written: read it next time.
+            break;
+        }
+        offset += line.len() as u64;
+        each(&line);
+        line.clear();
+    }
+    offset
+}
+
 /// Print request `id`'s `vpp_restart` events as they land, until its last
 /// one or `timeout`.
-fn follow(path: &Path, mut offset: u64, id: &str, started: Instant, timeout: Duration) -> ExitCode {
+///
+/// Follows the file by generation: when the writer rotates, the
+/// generation read so far is now `.1`, so its tail is read there before
+/// the new file is read from its start. A length comparison cannot see a
+/// rotation once the new file has grown past the old offset.
+fn follow(path: &Path, mut at: Cursor, id: &str, started: Instant, timeout: Duration) -> ExitCode {
+    use std::os::unix::fs::MetadataExt;
+    let rotated = packetframe_common::events::rotated_path(path);
     loop {
-        // A rotation since the last read starts the file over.
-        let len = std::fs::metadata(path).map_or(0, |m| m.len());
-        if len < offset {
-            offset = 0;
-        }
         let mut done = None;
-        if let Ok(mut f) = std::fs::File::open(path) {
-            if f.seek(SeekFrom::Start(offset)).is_ok() {
-                let mut reader = std::io::BufReader::new(f);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if !line.ends_with('\n') {
-                        // A record still being written: read it next time.
-                        break;
-                    }
-                    offset += line.len() as u64;
-                    if let Some(step) = restart_step(&line, id) {
-                        println!("{}", scrub_for_terminal(&step.line));
-                        if step.done {
-                            done = Some(step.failed);
-                        }
-                    }
-                    line.clear();
+        let mut each = |line: &str| {
+            if let Some(step) = restart_step(line, id) {
+                println!("{}", scrub_for_terminal(&step.line));
+                if step.done {
+                    done = Some(step.failed);
                 }
             }
+        };
+        let current = std::fs::metadata(path).ok().map(|m| m.ino());
+        if current.is_some() && current != at.ino {
+            if at.ino.is_some() && std::fs::metadata(&rotated).ok().map(|m| m.ino()) == at.ino {
+                read_lines(&rotated, at.offset, &mut each);
+            }
+            at = Cursor {
+                ino: current,
+                offset: 0,
+            };
         }
+        at.offset = read_lines(path, at.offset, &mut each);
         match done {
             Some(false) => return ExitCode::from(EXIT_OK),
             Some(true) => return ExitCode::from(EXIT_RUNTIME_ERROR),
@@ -245,13 +290,37 @@ mod tests {
         let log = dir.join("events.log");
         let old = r#"{"ts":"t","module":"vpp-offload","event":"vpp_restart","level":"warn","request":"r1","outcome":"failed","done":true}"#;
         let new = r#"{"ts":"t","module":"vpp-offload","event":"vpp_restart","level":"info","request":"r1","outcome":"steered","done":true}"#;
+        std::fs::write(&log, format!("{old}\n")).unwrap();
+        let at = Cursor::at_end(&log);
         std::fs::write(&log, format!("{old}\n{new}\n")).unwrap();
-        let offset = old.len() as u64 + 1;
-        let code = follow(&log, offset, "r1", Instant::now(), Duration::from_secs(5));
+        let code = follow(&log, at, "r1", Instant::now(), Duration::from_secs(5));
         assert_eq!(
             code,
             ExitCode::from(EXIT_OK),
             "the stale failure is skipped"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A rotation after the cursor was taken: the terminal event went to
+    /// `.1`, and the new file has already grown past the old offset.
+    #[test]
+    fn follow_finds_the_event_in_the_rotated_generation() {
+        let dir = std::env::temp_dir().join(format!("pf-vpp-cli-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("events.log");
+        let filler = r#"{"ts":"t","module":"daemon","event":"module_health","level":"info"}"#;
+        let failed = r#"{"ts":"t","module":"vpp-offload","event":"vpp_restart","level":"warn","request":"r1","outcome":"failed","done":true}"#;
+        std::fs::write(&log, format!("{filler}\n")).unwrap();
+        let at = Cursor::at_end(&log);
+        std::fs::write(&log, format!("{filler}\n{failed}\n")).unwrap();
+        std::fs::rename(&log, packetframe_common::events::rotated_path(&log)).unwrap();
+        std::fs::write(&log, format!("{filler}\n{filler}\n{filler}\n")).unwrap();
+        let code = follow(&log, at, "r1", Instant::now(), Duration::from_secs(5));
+        assert_eq!(
+            code,
+            ExitCode::from(EXIT_RUNTIME_ERROR),
+            "the failure was found"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

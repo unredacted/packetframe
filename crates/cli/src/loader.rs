@@ -1611,24 +1611,31 @@ fn valid_restart_id(id: &str) -> bool {
 }
 
 /// Read and remove the restart request the CLI left in `state_dir`.
-/// Never follows a symlink, and reads at most a line's worth.
+///
+/// Through the descriptor-walked primitives every state record uses, so
+/// no component of the path is re-resolved between the check and the
+/// read or the unlink: only a root-owned file, in a directory only root
+/// can write, is acted on, and at most a line's worth of it.
 #[cfg(all(target_os = "linux", feature = "fast-path"))]
 fn take_restart_request(state_dir: &Path) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use packetframe_common::statefile::{read_owned_no_follow, OwnedReadError};
     let path = state_dir.join(VPP_RESTART_REQUEST_NAME);
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| format!("no restart request at {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
-    f.by_ref()
-        .take(256)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let _ = std::fs::remove_file(&path);
-    let id = String::from_utf8_lossy(&buf).trim().to_string();
+    let read = read_owned_no_follow(&path, 256);
+    // Consumed whatever it held: a request that could not be read must
+    // not be answered by the next SIGUSR2 either.
+    let _ = remove_state_record(&path);
+    let bytes = match read {
+        Ok(Some(b)) => b,
+        Ok(None) => return Err(format!("no restart request at {}", path.display())),
+        Err(OwnedReadError::Untrusted(why)) => {
+            return Err(format!("{} is not trusted: {why}", path.display()))
+        }
+        Err(OwnedReadError::TooLarge { len, max }) => {
+            return Err(format!("{} is {len} bytes, over {max}", path.display()))
+        }
+        Err(OwnedReadError::Io(e)) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let id = String::from_utf8_lossy(&bytes).trim().to_string();
     if !valid_restart_id(&id) {
         return Err(format!("malformed restart request in {}", path.display()));
     }
@@ -1783,16 +1790,27 @@ fn caught_in_status(status: &str, sig: libc::c_int) -> Option<bool> {
     Some((1..=64).contains(&sig) && mask & (1u64 << (sig - 1)) != 0)
 }
 
+/// Why `packetframe vpp restart` did not get an answer that it began.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VppRestartError {
+    /// Nothing was changed: refused by the daemon, or never delivered.
+    Refused(String),
+    /// Delivered, and no answer came: it may have gone ahead.
+    Unknown(String),
+}
+
 /// CLI entry for `packetframe vpp restart`: leave request `id` for the
 /// daemon named by the PID file, signal it, and wait for its answer —
 /// which comes once the old VPP is stopped. `Ok` carries the daemon's
 /// account of what follows.
 #[cfg(target_os = "linux")]
-pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, String> {
+pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, VppRestartError> {
+    use VppRestartError::{Refused, Unknown};
     if !valid_restart_id(id) {
-        return Err(format!("malformed request id `{id}`"));
+        return Err(Refused(format!("malformed request id `{id}`")));
     }
-    let config = Config::from_file(config_path).map_err(|e| format!("config parse: {e}"))?;
+    let config =
+        Config::from_file(config_path).map_err(|e| Refused(format!("config parse: {e}")))?;
     let state_dir = &config.global.state_dir;
     let pid_path = state_dir.join(PIDFILE_NAME);
     let marker_path = state_dir.join(VPP_RESTART_MARKER_NAME);
@@ -1804,64 +1822,64 @@ pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, String> {
     ) {
         crate::daemon_presence::DaemonPresence::Running { pid } => pid as libc::pid_t,
         crate::daemon_presence::DaemonPresence::Gone { why } => {
-            return Err(format!("no daemon is running: {why}"));
+            return Err(Refused(format!("no daemon is running: {why}")));
         }
         crate::daemon_presence::DaemonPresence::Unknown { why } => {
-            return Err(format!(
+            return Err(Refused(format!(
                 "cannot confirm the daemon named by {} ({why}); refusing to signal it",
                 pid_path.display()
-            ));
+            )));
         }
     };
     match catches_signal(pid, libc::SIGUSR2) {
         Ok(true) => {}
         Ok(false) => {
-            return Err(format!(
+            return Err(Refused(format!(
                 "the running daemon (pid {pid}) predates `packetframe vpp restart` and would \
                  exit on its signal; restart PacketFrame on this version first"
-            ))
+            )))
         }
         Err(e) => {
-            return Err(format!(
+            return Err(Refused(format!(
                 "cannot tell whether the daemon handles the request: {e}"
-            ))
+            )))
         }
     }
     write_file_no_follow(
         &state_dir.join(VPP_RESTART_REQUEST_NAME),
         &format!("{id}\n"),
     )
-    .map_err(|e| format!("writing the restart request: {e}"))?;
+    .map_err(|e| Refused(format!("writing the restart request: {e}")))?;
     let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
     if rc != 0 {
-        let _ = std::fs::remove_file(state_dir.join(VPP_RESTART_REQUEST_NAME));
-        return Err(format!(
-            "kill -USR2 {pid}: {}",
-            std::io::Error::last_os_error()
-        ));
+        let e = std::io::Error::last_os_error();
+        let _ = remove_state_record(&state_dir.join(VPP_RESTART_REQUEST_NAME));
+        return Err(Refused(format!("kill -USR2 {pid}: {e}")));
     }
     let start = std::time::Instant::now();
     let interval = std::time::Duration::from_millis(RECONFIGURE_POLL_INTERVAL_MS);
     loop {
         if let Ok(body) = std::fs::read_to_string(&marker_path) {
             if let Some(answer) = parse_restart_marker(&body, id) {
-                return answer;
+                return answer.map_err(Refused);
             }
         }
         if start.elapsed() >= VPP_RESTART_ACK_TIMEOUT {
-            return Err(format!(
-                "no answer from the daemon within {}s; `packetframe events --module \
-                 vpp-offload` records what it did with request {id}",
+            return Err(Unknown(format!(
+                "no answer from the daemon within {}s, so the restart may have gone ahead; \
+                 `packetframe events --module vpp-offload` records what it did with request {id}",
                 VPP_RESTART_ACK_TIMEOUT.as_secs()
-            ));
+            )));
         }
         std::thread::sleep(interval);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn vpp_restart(_config_path: &Path, _id: &str) -> Result<String, String> {
-    Err("vpp restart is Linux-only, the daemon cannot run on this host".into())
+pub fn vpp_restart(_config_path: &Path, _id: &str) -> Result<String, VppRestartError> {
+    Err(VppRestartError::Refused(
+        "vpp restart is Linux-only, the daemon cannot run on this host".into(),
+    ))
 }
 
 /// The daemon's answer to request `id`, or `None` while the marker holds

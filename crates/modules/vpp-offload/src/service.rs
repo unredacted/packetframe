@@ -951,7 +951,9 @@ impl SupervisionService {
     /// Ask the loop to replace the running VPP with a fresh process
     /// (`packetframe vpp restart`) and wait until the old one is stopped.
     ///
-    /// `Ok` says steering is down and the old VPP gone, and what follows;
+    /// `Ok` says steering is down and the old VPP gone, and what follows
+    /// (or that the loop is still inside the request: then the events say
+    /// how it ended);
     /// the fresh load is not waited on — the event log records its
     /// milestones under `id`. `Err` says nothing was changed (a refusal:
     /// no VPP to replace, an installed package whose API we cannot speak,
@@ -1014,10 +1016,14 @@ impl SupervisionService {
                         return outcome;
                     }
                 }
-                return Err(format!(
-                    "the supervision loop took the restart but had not stopped the old VPP \
-                     within {RESTART_BUDGET:?}; it may still go ahead. `packetframe events` \
-                     records each step under request {id}"
+                // Taken and not yet answered: the loop is inside it, and
+                // finishes it — refusals are decided before the teardown,
+                // in the same synchronous step, so all that is unknown is
+                // which. The events say.
+                return Ok(format!(
+                    "the supervision loop took the restart and had not finished stopping the \
+                     old VPP after {RESTART_BUDGET:?}; it goes ahead unless refused, and \
+                     `packetframe events` records which under request {id}"
                 ));
             }
             std::thread::sleep(STEERING_POLL);
@@ -1637,6 +1643,7 @@ fn begin_restart(
     let will_steer = sup.steer_intended();
     let stopped_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let undead = sup.is_undead();
+    let failures = sup.failures();
     tracing::info!(
         request = id,
         was_steered,
@@ -1682,7 +1689,7 @@ fn begin_restart(
     }
     Ok((
         message,
-        RestartWatch::new(id.to_string(), started, will_steer),
+        RestartWatch::new(id.to_string(), started, will_steer, failures),
     ))
 }
 
@@ -1958,6 +1965,20 @@ fn run_loop(
                 // definitely completed and definitely failed.
                 last_verify = runtime.status().last_verify;
                 last_verify_at = Some(Instant::now());
+                // The restart's loaded moment, before the injection that
+                // may steer inside it. A failed verify is the failure
+                // count's to report.
+                if !matches!(e, Event::VerifyFailed) {
+                    if let Some(w) = restart_watch.as_mut() {
+                        let now = Instant::now();
+                        if let Some(m) = w.verified(now) {
+                            emit_restart_milestone(w, &m, now);
+                            if m.done() {
+                                restart_watch = None;
+                            }
+                        }
+                    }
+                }
             }
             // The injected event's actions run synchronously HERE, and
             // its failures exist only in this Tick. Discarding it lost a
@@ -2092,7 +2113,13 @@ fn run_loop(
         if let Some(w) = restart_watch.as_mut() {
             let sup = driver.supervisor();
             let now = Instant::now();
-            if let Some(m) = w.observe(sup.state(), sup.is_steered(), sup.steer_intended(), now) {
+            if let Some(m) = w.observe(
+                sup.state(),
+                sup.is_steered(),
+                sup.steer_intended(),
+                sup.failures(),
+                now,
+            ) {
                 emit_restart_milestone(w, &m, now);
                 if m.done() {
                     restart_watch = None;

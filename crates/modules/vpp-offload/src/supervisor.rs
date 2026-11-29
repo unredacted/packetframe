@@ -584,9 +584,10 @@ pub enum Event {
     /// running and steered, where the crash path kills regardless (its
     /// process is already gone). Rule 2 applies in its strict form here.
     ///
-    /// The want is carried like a crash carries it: steered now means
-    /// steered again once the fresh load verifies, through every gate a
-    /// first steer passes. Legal wherever a process exists; elsewhere
+    /// The want is carried as it stands: wanted now means steered again
+    /// once the fresh load verifies, through every gate a first steer
+    /// passes. Unlike a crash it is never inferred from rules in place,
+    /// which outlive a `steer off` the NIC refused. Legal wherever a process exists; elsewhere
     /// the supervisor is already about to spawn the binary on disk.
     RestartRequested,
 }
@@ -1310,12 +1311,14 @@ impl Supervisor {
             // Steering first, and the kill only on its acknowledgement:
             // the process is alive and may be carrying traffic, so a
             // removal the NIC refused must leave it running rather than
-            // kill it under live rules. The want survives exactly as a
-            // crash carries it, so the replacement re-steers once it
-            // verifies.
+            // kill it under live rules. The want is left exactly as it
+            // is — not resurrected from `steered` as a crash does — so
+            // the replacement re-steers once it verifies only if steering
+            // is wanted, and a refused restart changes nothing (a refused
+            // `steer off` leaves rules in place with the want retired,
+            // and a restart must not bring the want back).
             (s, RestartRequested) if s.has_process() => {
                 if self.steered {
-                    self.steer_wanted = true;
                     self.restart_pending = true;
                     vec![Action::Unsteer]
                 } else {
@@ -3245,6 +3248,27 @@ mod tests {
         // A later ordinary acknowledgement is just that, not a late kill.
         assert!(s.on(Event::Unsteered).is_empty());
         assert_eq!(s.state(), State::Steered);
+    }
+
+    /// Rules left by a `steer off` the NIC refused are taken down by the
+    /// restart, and the retired want stays retired: neither a refused
+    /// restart nor the replacement brings it back.
+    #[test]
+    fn a_restart_never_resurrects_a_retired_want() {
+        let mut s = running_and_steered();
+        s.on(Event::UnsteerRequested);
+        s.on(Event::UnsteerFailed);
+        assert!(s.is_steered() && !s.steer_retry_pending());
+        s.on(Event::RestartRequested);
+        s.on(Event::UnsteerFailed);
+        assert!(s.is_steered(), "refused: rules still in");
+        assert_eq!(s.on(Event::RestartRequested), vec![Action::Unsteer]);
+        s.on(Event::Unsteered);
+        assert!(!s.steer_intended(), "the want stayed retired");
+        assert!(
+            converge_replacement(&mut s).is_empty(),
+            "nothing re-steered"
+        );
     }
 
     /// Not a failure: no count, no escalated backoff — a second restart
