@@ -32,9 +32,14 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 ### Changes
 
+**fast-path**
+
+- A start reaches a forwarding fast path with its full FIB sooner. `attach-settle-time` now holds an attach only where the link-bounce hazard is: between ports of one bridge, and after an attach that disturbed its link (a native attach, or a carrier change across it); ports outside any bridge attach at once, where before every attach after the first waited. The route-ledger seed writes each chunk's FIB entries in one batched update per family instead of one syscall per route, falling back to single writes on a kernel without batched LPM updates. [#441](https://github.com/unredacted/packetframe/pull/441)
+
 **vpp-offload**
 
 - A fresh VPP's route load no longer stalls when every core outside VPP's is busy. While the core fence holds, the daemon's thread that sends VPP its routes moves onto VPP's main core once it waits longer for a CPU than VPP's main thread runs, and gets its own CPUs back when the fence is released; a `CPUAffinity=` without that core keeps it where it is. `fresh_hold_released` says whether and when it moved (`sender_core`, `sender_moved_ms`) and how much of `load_ms` waited on the route source rather than loading (`source_wait_ms`); `cores_released` adds `sender_restored`. [#436](https://github.com/unredacted/packetframe/pull/436)
+- A fresh VPP's route load costs the daemon's sending thread about half the CPU it did, and a third where that thread shares VPP's main core, which shortens the load there: it writes VPP's route requests a window at a time, reads every reply already waiting at once, and sleeps briefly between reads while enough is in flight instead of waking once a route. `fresh_hold_released` adds `drain_ms` and `api_wait_ms`, the time spent sending the table and blocked on VPP's replies. [#447](https://github.com/unredacted/packetframe/pull/447)
 
 - `detach --all` and a failed attach no longer remove the VFs. Removing a VF after VPP has run can panic the octeontx2 PF driver (an oops in `otx2_vf_link_event_task`), so each VF goes back to `rvu_nicvf` and stays until the next reboot, and the next attach adopts it. Do not remove them by hand. [#446](https://github.com/unredacted/packetframe/pull/446)
 
