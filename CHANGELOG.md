@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **fast-path**
 
-- A start reaches a forwarding fast path with its full FIB sooner. `attach-settle-time` now holds an attach only where the link-bounce hazard is: between ports of one bridge, and after an attach that disturbed its link (a native attach, or a carrier change across it); ports outside any bridge attach at once, where before every attach after the first waited. The route-ledger seed writes each chunk's FIB entries in one batched update per family instead of one syscall per route, falling back to single writes on a kernel without batched LPM updates. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+- A start reaches a forwarding fast path with its full FIB sooner. `attach-settle-time` now holds an attach only where the link-bounce hazard is: between ports of one bridge, and after an attach that disturbed its link (a native attach, or a carrier change across it); ports outside any bridge attach at once, where before every attach after the first waited. The route-ledger seed writes each chunk's FIB entries in one batched update per family instead of one syscall per route, falling back to single writes on a kernel without batched LPM updates. [#441](https://github.com/unredacted/packetframe/pull/441)
 
 **vpp-offload**
 
