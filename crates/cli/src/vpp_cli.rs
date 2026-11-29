@@ -1,5 +1,6 @@
 //! `packetframe vpp`: the statistics of the VPP vpp-offload runs, read
-//! without changing anything, and the VPP lines of `packetframe status`.
+//! without changing anything, and the VPP lines of `packetframe status`;
+//! and `restart`, the one action ([`crate::vpp_restart_cli`]).
 //!
 //! Sources, in order of preference:
 //! - VPP's stats segment ([`packetframe_vpp_offload::statseg`]) for
@@ -72,6 +73,30 @@ pub enum VppOp {
     Fib,
     /// The TCP MSS clamps VPP holds, by interface.
     MssClamp,
+    /// Replace the running VPP with a fresh process while the daemon keeps
+    /// running: typically after installing a new VPP package. Steering
+    /// comes off VPP first (traffic moves to the eBPF fast path, which
+    /// stays attached with its full FIB), the old VPP is stopped, the VPP
+    /// binary now on disk is started and loaded from the daemon's route
+    /// mirror, verified, and steered again if steering is wanted (it was
+    /// on, or `steer-at-start` wants it), through the same gates as any
+    /// first steer. NICs and VFs stay bound throughout.
+    ///
+    /// Refused, with nothing changed, when the API files the installed
+    /// package ships disagree with this PacketFrame's, or when steering
+    /// cannot be taken off. Without `--no-wait` it follows the fresh load
+    /// in the event log until steering is back (or the load is verified,
+    /// when nothing is to be steered) or `--timeout` passes.
+    Restart {
+        /// Return once the old VPP is stopped instead of following the
+        /// fresh load.
+        #[arg(long)]
+        no_wait: bool,
+        /// How long to follow the fresh load: `90s`, `10m`, or seconds.
+        /// The restart carries on past it either way.
+        #[arg(long, default_value = "15m", value_parser = crate::parse_duration)]
+        timeout: Duration,
+    },
 }
 
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -83,6 +108,15 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn run(args: VppArgs) -> ExitCode {
     let op = args.op.unwrap_or(VppOp::Summary);
+    // An action on the daemon, not a read of VPP: it goes through the
+    // daemon, and needs no VPP to be found here first.
+    if let VppOp::Restart { no_wait, timeout } = op {
+        return crate::vpp_restart_cli::restart(
+            &crate::config_path_or_default(args.config),
+            no_wait,
+            timeout,
+        );
+    }
     let interval = args.interval.clamp(MIN_INTERVAL, MAX_INTERVAL);
     let path = crate::config_path_or_default(args.config);
     let config = match Config::from_file(&path) {
@@ -139,6 +173,7 @@ fn view(op: VppOp, vpp: &Vpp, interval: Duration, json: bool) -> Result<String, 
         VppOp::Memory => out(&memory(vpp, &vpp.sample()?), json, render_memory),
         VppOp::Fib => out(&vpp.fib()?, json, render_fib),
         VppOp::MssClamp => out(&vpp.mss_clamps()?, json, render_mss_clamps),
+        VppOp::Restart { .. } => unreachable!("`run` hands a restart to the daemon"),
     })
 }
 

@@ -850,29 +850,7 @@ pub fn bring_up(
     // supervisor's answer to a failed spawn is backoff-and-retry — so
     // without this, a typo'd `vpp-binary` becomes an attach that
     // "succeeds", holds VFs and hugepages, and retries forever.
-    if !vpp_binary.is_file() {
-        return Err(format!(
-            "VPP binary {} does not exist; set `vpp-binary <path>` or install the pinned \
-             VPP package",
-            vpp_binary.display()
-        ));
-    }
-    // Existing is not enough: `is_file()` says nothing about the execute
-    // bit or the mount it sits on. A `chmod -x` binary, or one dropped
-    // somewhere mounted `noexec` (which is how UniFi OS mounts `/tmp` —
-    // the obvious place to park a hand-built VPP), fails at execve with
-    // EACCES. That would be discovered by the loop's first `Start`, i.e.
-    // one step too late: it is permanent, the supervisor answers a failed
-    // spawn with backoff-and-retry, and so attach would report success
-    // and hold the VFs and hugepages forever — the exact outcome the
-    // existence check above exists to prevent, arriving one stat later.
-    if let Err(e) = check_executable(&vpp_binary) {
-        return Err(format!(
-            "VPP binary {} is not executable ({e}); `chmod +x` it, or move it off a \
-             `noexec` mount (`/tmp` is one on UniFi OS)",
-            vpp_binary.display()
-        ));
-    }
+    binary_runnable(&vpp_binary)?;
 
     // --- The first mutation.
     let ports: Vec<(String, u16)> = cfg
@@ -1038,6 +1016,36 @@ pub fn bring_up(
             ),
         }),
     }
+}
+
+/// Whether `vpp_binary` can be spawned: it exists, and is executable
+/// on its mount. Checked before attach's first mutation and before an
+/// operator restart stops the running VPP (`packetframe vpp restart`).
+pub(crate) fn binary_runnable(vpp_binary: &Path) -> Result<(), String> {
+    if !vpp_binary.is_file() {
+        return Err(format!(
+            "VPP binary {} does not exist; set `vpp-binary <path>` or install the pinned \
+             VPP package",
+            vpp_binary.display()
+        ));
+    }
+    // Existing is not enough: `is_file()` says nothing about the execute
+    // bit or the mount it sits on. A `chmod -x` binary, or one dropped
+    // somewhere mounted `noexec` (which is how UniFi OS mounts `/tmp` —
+    // the obvious place to park a hand-built VPP), fails at execve with
+    // EACCES. That would be discovered by the loop's first `Start`, i.e.
+    // one step too late: it is permanent, the supervisor answers a failed
+    // spawn with backoff-and-retry, and so attach would report success
+    // and hold the VFs and hugepages forever — the exact outcome the
+    // existence check above exists to prevent, arriving one stat later.
+    if let Err(e) = check_executable(vpp_binary) {
+        return Err(format!(
+            "VPP binary {} is not executable ({e}); `chmod +x` it, or move it off a \
+             `noexec` mount (`/tmp` is one on UniFi OS)",
+            vpp_binary.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Can this process actually `execve` `path`?

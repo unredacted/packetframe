@@ -33,6 +33,8 @@ mod sampler_cli;
 mod scrub;
 #[cfg(feature = "vpp-offload")]
 mod vpp_cli;
+#[cfg(feature = "vpp-offload")]
+mod vpp_restart_cli;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -239,7 +241,9 @@ enum Command {
     /// VPP's statistics, read without clearing or changing anything:
     /// `summary` (the default, also in `packetframe status`),
     /// `interfaces`, `errors`, `runtime`, `buffers`, `memory`, `fib`,
-    /// `mss-clamp`. Rates come from two reads `--interval` apart.
+    /// `mss-clamp`. Rates come from two reads `--interval` apart. And
+    /// `restart`: replace the running VPP with a fresh process (say, after
+    /// installing a new VPP package) without restarting the daemon.
     #[cfg(feature = "vpp-offload")]
     Vpp(vpp_cli::VppArgs),
 

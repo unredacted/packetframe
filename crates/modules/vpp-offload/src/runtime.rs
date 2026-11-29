@@ -3200,6 +3200,17 @@ impl Runtime {
     /// Whether the API handshake failed in a way retrying cannot fix
     /// (CRC mismatch, unknown message, refusal). The loop uses this to
     /// stop burning the startup budget on a VPP that can never answer.
+    /// The VPP binary every spawn executes: whatever is on disk at that
+    /// path when the spawn happens.
+    pub fn vpp_binary(&self) -> PathBuf {
+        self.core.borrow().vpp_binary.clone()
+    }
+
+    /// The supervised process's pid, when there is one.
+    pub fn vpp_pid(&self) -> Option<i32> {
+        self.core.borrow().process.as_ref().map(|p| p.pid())
+    }
+
     pub fn api_incompatible(&self) -> bool {
         self.core.borrow().engine.api_incompatible()
     }
