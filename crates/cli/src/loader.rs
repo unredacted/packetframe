@@ -114,6 +114,12 @@ const RECONFIGURE_MARKER_NAME: &str = "last-reconfigure.timestamp";
 const VPP_RESTART_REQUEST_NAME: &str = "vpp-restart.request";
 #[cfg(target_os = "linux")]
 const VPP_RESTART_MARKER_NAME: &str = "last-vpp-restart";
+/// Held (`flock`, exclusive) by a `packetframe vpp restart` from before
+/// its request is written until its answer is read: the request record
+/// has one slot, and two SIGUSR2s pending at once coalesce into one, so a
+/// second request in flight would silently replace the first.
+#[cfg(target_os = "linux")]
+const VPP_RESTART_LOCK_NAME: &str = "vpp-restart.lock";
 
 /// How long the CLI waits for the daemon to answer a restart: the
 /// module's own wait for the old VPP to stop
@@ -1832,6 +1838,19 @@ pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, VppRestartErr
             )));
         }
     };
+    // One request in flight at a time (see VPP_RESTART_LOCK_NAME). Held
+    // until this function returns.
+    let _serial = lock_restart_requests(state_dir).map_err(Refused)?;
+    // Signalled through a pidfd, validated AFTER it is opened: the pidfd
+    // pins the process, so a daemon that exited and had its pid recycled
+    // since the presence check fails the check below (another process
+    // behind the pid) or the send (ESRCH), never signals the newcomer.
+    let pidfd = PidFd::open(pid).map_err(|e| Refused(format!("pidfd_open({pid}): {e}")))?;
+    if !is_daemon_process(pid) {
+        return Err(Refused(format!(
+            "pid {pid} is no longer the daemon; nothing was signalled"
+        )));
+    }
     match catches_signal(pid, libc::SIGUSR2) {
         Ok(true) => {}
         Ok(false) => {
@@ -1851,11 +1870,9 @@ pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, VppRestartErr
         &format!("{id}\n"),
     )
     .map_err(|e| Refused(format!("writing the restart request: {e}")))?;
-    let rc = unsafe { libc::kill(pid, libc::SIGUSR2) };
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
+    if let Err(e) = pidfd.send(libc::SIGUSR2) {
         let _ = remove_state_record(&state_dir.join(VPP_RESTART_REQUEST_NAME));
-        return Err(Refused(format!("kill -USR2 {pid}: {e}")));
+        return Err(Refused(format!("signalling the daemon (pid {pid}): {e}")));
     }
     let start = std::time::Instant::now();
     let interval = std::time::Duration::from_millis(RECONFIGURE_POLL_INTERVAL_MS);
@@ -1873,6 +1890,82 @@ pub fn vpp_restart(config_path: &Path, id: &str) -> Result<String, VppRestartErr
             )));
         }
         std::thread::sleep(interval);
+    }
+}
+
+/// Take the exclusive restart-request lock in `state_dir`, through the
+/// descriptor walk every state record uses. Refuses rather than waits: a
+/// second operator is better told than queued behind a restart they did
+/// not see start.
+#[cfg(target_os = "linux")]
+fn lock_restart_requests(state_dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let dir = create_and_open_dir_no_follow(state_dir)
+        .map_err(|e| format!("opening {}: {e}", state_dir.display()))?;
+    let name = std::ffi::CString::new(VPP_RESTART_LOCK_NAME).expect("no NUL in a constant");
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "opening {}: {}",
+            state_dir.join(VPP_RESTART_LOCK_NAME).display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` was just returned by openat and is owned by nothing else.
+    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            "another `packetframe vpp restart` is waiting for the daemon's answer; let it \
+             finish, then run this again"
+                .to_string()
+        } else {
+            format!("locking {}: {e}", VPP_RESTART_LOCK_NAME)
+        });
+    }
+    Ok(f)
+}
+
+/// A process handle that cannot come to name another process.
+#[cfg(target_os = "linux")]
+struct PidFd(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: libc::pid_t) -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor from pidfd_open, owned by nothing else.
+        Ok(Self(unsafe {
+            std::fs::File::from_raw_fd(fd as libc::c_int)
+        }))
+    }
+
+    fn send(&self, sig: libc::c_int) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -4301,6 +4394,36 @@ mod vpp_restart_tests {
         assert_eq!(caught_in_status(old, libc::SIGUSR2), Some(false));
         assert_eq!(caught_in_status(old, libc::SIGHUP), Some(true));
         assert_eq!(caught_in_status("Name:\tx\n", libc::SIGUSR2), None);
+    }
+
+    /// A second request while one waits for its answer is refused; the
+    /// slot is free again once the first is done.
+    #[test]
+    fn restart_requests_are_serialized() {
+        let dir = std::env::temp_dir().join(format!("pf-restart-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = lock_restart_requests(&dir).unwrap();
+        let second = lock_restart_requests(&dir).unwrap_err();
+        assert!(
+            second.contains("another `packetframe vpp restart`"),
+            "{second}"
+        );
+        drop(first);
+        lock_restart_requests(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The handle signals the process it was opened on, and only it.
+    #[test]
+    fn a_pidfd_signals_its_own_process() {
+        let me = PidFd::open(std::process::id() as libc::pid_t).unwrap();
+        me.send(0).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let fd = PidFd::open(pid).unwrap();
+        child.wait().unwrap();
+        assert!(fd.send(0).is_err(), "a reaped process cannot be signalled");
     }
 
     #[test]

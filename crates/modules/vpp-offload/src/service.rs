@@ -1617,6 +1617,14 @@ fn begin_restart(
         });
     }
     let binary = runtime.vpp_binary();
+    // The spawn after the kill must be able to happen at all: a package
+    // that left the binary missing or unexecutable would otherwise trade
+    // a forwarding VPP for a supervisor retrying a spawn that cannot work.
+    if let Err(why) = crate::bringup::binary_runnable(&binary) {
+        return refuse(format!(
+            "{why}. Nothing was changed: the running VPP keeps forwarding"
+        ));
+    }
     let check = preflight(&binary);
     if let Preflight::Mismatch(why) = &check {
         return refuse(format!(
