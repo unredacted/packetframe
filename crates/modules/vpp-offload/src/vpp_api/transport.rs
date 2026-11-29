@@ -127,6 +127,55 @@ pub const OPTIONAL_MESSAGES: &[&str] = &[
     "mss_clamp_details",
 ];
 
+/// How much a read asks the socket for beyond what the frame being read
+/// still lacks. An `ip_route_add_del_reply` is 26 bytes framed, so one
+/// read takes a whole window of them where reading frame by frame took two
+/// syscalls a reply.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Bytes read from the socket and not yet framed: `buf[start..end]`.
+///
+/// Every frame is read through here, so nothing the socket delivered past
+/// the frame being read is lost: it is the start of the next one.
+#[derive(Default)]
+struct RxBuf {
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl RxBuf {
+    fn held(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// Room for `need` unconsumed bytes plus a [`READ_CHUNK`] to read
+    /// into: what is held moves to the front, and the buffer grows only
+    /// for a frame larger than any before it.
+    fn make_room(&mut self, need: usize) {
+        if self.start > 0 {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        let want = need.max(self.end) + READ_CHUNK;
+        if self.buf.len() < want {
+            self.buf.resize(want, 0);
+        }
+    }
+
+    /// Take the next `len` bytes as a frame's span in `buf`.
+    fn take(&mut self, len: usize) -> std::ops::Range<usize> {
+        let span = self.start..self.start + len;
+        self.start += len;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+        span
+    }
+}
+
 /// A connected, handshaken VPP API client.
 pub struct Transport {
     sock: UnixStream,
@@ -140,10 +189,15 @@ pub struct Transport {
     /// Monotonic request context. Wraps, which is fine: correlation
     /// only needs uniqueness among requests in flight, and we keep one.
     next_context: u32,
-    /// Scratch buffers, reused so a full-table load does not allocate
-    /// per route.
+    /// Scratch buffer a request's payload is encoded into, reused so a
+    /// full-table load does not allocate per route.
     tx: Vec<u8>,
-    rx: Vec<u8>,
+    /// Framed requests [`Self::queue`]d and not yet written. [`Self::flush`]
+    /// writes them in one `write_all`, and every read flushes first, so a
+    /// reply is never awaited for a request still sitting here.
+    wbuf: Vec<u8>,
+    /// What the socket delivered and no frame has consumed yet.
+    rx: RxBuf,
     /// The read/write deadline in force — see [`Self::waited`].
     timeout: Duration,
     /// Wall time spent blocked in frame I/O since the handshake. See
@@ -220,7 +274,8 @@ impl Transport {
             context_offsets: HashMap::new(),
             next_context: 1,
             tx: Vec::with_capacity(4096),
-            rx: Vec::with_capacity(4096),
+            wbuf: Vec::with_capacity(4096),
+            rx: RxBuf::default(),
             timeout,
             waited: Duration::ZERO,
             connect_deadline: Some(deadline),
@@ -275,10 +330,11 @@ impl Transport {
             /* client_index */ 0,
             context,
         );
-        self.write_frame()?;
+        self.frame_tx();
+        self.flush()?;
 
-        let payload = self.read_frame()?;
-        let mut d = Decoder::new(&payload);
+        let span = self.read_frame()?;
+        let mut d = Decoder::new(&self.rx.buf[span]);
         let reply = SockclntCreateReply::decode(&mut d)?;
         if reply.response != 0 {
             return Err(TransportError::HandshakeRefused(reply.response));
@@ -415,13 +471,42 @@ impl Transport {
     /// The caller is responsible for eventually reading exactly one
     /// reply per send: VPP answers every request, so an unread reply
     /// desynchronises the next read.
-    pub fn send<Req: Message>(&mut self, mut req: Req) -> Result<u32, TransportError> {
+    pub fn send<Req: Message>(&mut self, req: Req) -> Result<u32, TransportError> {
+        let context = self.queue(req)?;
+        self.flush()?;
+        Ok(context)
+    }
+
+    /// Queue a request WITHOUT writing it; returns the context to match
+    /// its reply by.
+    ///
+    /// For a caller sending many: a window of queued requests goes out in
+    /// one [`Self::flush`], one `write` where [`Self::send`] costs one per
+    /// request. Nothing is on the wire until a flush, or until the next
+    /// read, which flushes first. The one-reply-per-request rule of
+    /// [`Self::send`] applies.
+    pub fn queue<Req: Message>(&mut self, mut req: Req) -> Result<u32, TransportError> {
         let id = self.id_of::<Req>()?;
         let context = self.take_context();
         self.tx.clear();
         encode_request(&mut self.tx, &mut req, id, self.client_index, context);
-        self.write_frame()?;
+        self.frame_tx();
         Ok(context)
+    }
+
+    /// Write every queued request. A no-op with nothing queued.
+    ///
+    /// On an error the queue is dropped with the stream: how much of it
+    /// reached VPP is unknowable, so the caller treats every request it
+    /// has no reply to as unacknowledged, as it does for a failed send.
+    pub fn flush(&mut self) -> Result<(), TransportError> {
+        if self.wbuf.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let r = self.flush_unmetered();
+        self.charge(started);
+        r
     }
 
     /// Read one reply, returning its context alongside the decoded
@@ -431,14 +516,15 @@ impl Transport {
     /// pipelining caller has several outstanding and must decide which
     /// one this answers.
     pub fn recv<Rep: Message + Decode>(&mut self) -> Result<(u32, Rep), TransportError> {
-        let payload = self.read_frame()?;
-        let msg_id = peek_msg_id(&payload)?;
+        let span = self.read_frame()?;
+        let payload = &self.rx.buf[span];
+        let msg_id = peek_msg_id(payload)?;
         let offset = *self
             .context_offsets
             .get(&msg_id)
             .ok_or(TransportError::UnknownReplyId(msg_id))?;
-        let context = peek_context(&payload, offset)?;
-        let mut d = Decoder::new(&payload);
+        let context = peek_context(payload, offset)?;
+        let mut d = Decoder::new(payload);
         Ok((context, Rep::decode(&mut d)?))
     }
 
@@ -494,15 +580,16 @@ impl Transport {
 
         let mut out = Vec::new();
         loop {
-            let payload = self.read_frame()?;
-            let id = peek_msg_id(&payload)?;
+            let span = self.read_frame()?;
+            let payload = &self.rx.buf[span];
+            let id = peek_msg_id(payload)?;
             if id == end_id {
                 return Ok(out);
             }
             if id != item_id {
                 return Err(TransportError::UnknownReplyId(id));
             }
-            let mut d = Decoder::new(&payload);
+            let mut d = Decoder::new(payload);
             out.push(Item::decode(&mut d)?);
         }
     }
@@ -526,9 +613,10 @@ impl Transport {
         self.send(req)?;
         let mut out = Vec::new();
         loop {
-            let payload = self.read_frame()?;
-            let id = peek_msg_id(&payload)?;
-            let mut d = Decoder::new(&payload);
+            let span = self.read_frame()?;
+            let payload = &self.rx.buf[span];
+            let id = peek_msg_id(payload)?;
+            let mut d = Decoder::new(payload);
             if id == end_id {
                 return Ok((out, End::decode(&mut d)?));
             }
@@ -610,60 +698,114 @@ impl Transport {
         self.ids.get(name).copied()
     }
 
-    fn write_frame(&mut self) -> Result<(), TransportError> {
-        let started = Instant::now();
-        let r = self.write_frame_unmetered();
-        self.charge(started);
-        r
+    /// Frame the request encoded in `tx` onto the write queue.
+    fn frame_tx(&mut self) {
+        write_frame_header(&mut self.wbuf, self.tx.len());
+        self.wbuf.extend_from_slice(&self.tx);
     }
 
-    fn write_frame_unmetered(&mut self) -> Result<(), TransportError> {
+    fn flush_unmetered(&mut self) -> Result<(), TransportError> {
         self.arm_for_connect()?;
-        let mut framed = Vec::with_capacity(MSG_HEADER_LEN + self.tx.len());
-        write_frame_header(&mut framed, self.tx.len());
-        framed.extend_from_slice(&self.tx);
-        self.sock.write_all(&framed)?;
-        self.sock.flush()?;
+        let r = self
+            .sock
+            .write_all(&self.wbuf)
+            .and_then(|()| self.sock.flush());
+        self.wbuf.clear();
+        r?;
         Ok(())
     }
 
-    /// Read exactly one framed message.
+    /// Read exactly one framed message, flushing any queued requests
+    /// first, and return where its payload lies in `rx.buf` (valid until
+    /// the next read).
     ///
-    /// `read_exact` rather than a single `read`: a unix stream may
-    /// deliver a frame across several reads, and treating a short read
-    /// as a complete message is how a parser silently desynchronises.
-    fn read_frame(&mut self) -> Result<Vec<u8>, TransportError> {
-        let started = Instant::now();
-        let r = self.read_frame_unmetered();
-        self.charge(started);
+    /// Framed from a buffer rather than read one frame at a time: a unix
+    /// stream may deliver a frame across several reads, or several frames
+    /// in one, and a frame is only taken once all of its bytes are in.
+    /// Treating a short read as a complete message is how a parser
+    /// silently desynchronises.
+    ///
+    /// Metered only when the socket is read: a frame already buffered
+    /// kept nobody waiting.
+    fn read_frame(&mut self) -> Result<std::ops::Range<usize>, TransportError> {
+        self.flush()?;
+        let r = match self.buffered_frame() {
+            Ok(Some(span)) => Ok(span),
+            Ok(None) => {
+                let started = Instant::now();
+                let r = self.read_frame_unmetered();
+                self.charge(started);
+                r
+            }
+            Err(e) => Err(e),
+        };
         if r.is_ok() {
             self.answers += 1;
         }
         r
     }
 
-    fn read_frame_unmetered(&mut self) -> Result<Vec<u8>, TransportError> {
-        self.arm_for_connect()?;
-        let mut hdr = [0u8; MSG_HEADER_LEN];
-        self.sock.read_exact(&mut hdr).map_err(|e| {
-            // A closed socket mid-frame is VPP exiting, which the
-            // supervisor treats differently from a protocol fault.
-            if e.kind() == ErrorKind::UnexpectedEof {
-                std::io::Error::new(ErrorKind::ConnectionAborted, "VPP closed the API socket")
-            } else {
-                e
-            }
-        })?;
-        let len = parse_frame_header(&hdr);
+    /// The next frame, if all of it is already buffered.
+    fn buffered_frame(&mut self) -> Result<Option<std::ops::Range<usize>>, TransportError> {
+        let Some(len) = self.buffered_len()? else {
+            return Ok(None);
+        };
+        if self.rx.held() < MSG_HEADER_LEN + len {
+            return Ok(None);
+        }
+        self.rx.take(MSG_HEADER_LEN);
+        Ok(Some(self.rx.take(len)))
+    }
 
+    /// The payload length of the buffered frame header, if a whole header
+    /// is buffered.
+    fn buffered_len(&self) -> Result<Option<usize>, TransportError> {
+        if self.rx.held() < MSG_HEADER_LEN {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; MSG_HEADER_LEN];
+        hdr.copy_from_slice(&self.rx.buf[self.rx.start..self.rx.start + MSG_HEADER_LEN]);
+        let len = parse_frame_header(&hdr);
         if len > MAX_PAYLOAD {
             return Err(TransportError::PayloadTooLarge(len));
         }
-        self.rx.clear();
-        self.rx.resize(len as usize, 0);
-        self.arm_for_connect()?;
-        self.sock.read_exact(&mut self.rx)?;
-        Ok(std::mem::take(&mut self.rx))
+        Ok(Some(len as usize))
+    }
+
+    fn read_frame_unmetered(&mut self) -> Result<std::ops::Range<usize>, TransportError> {
+        loop {
+            if let Some(span) = self.buffered_frame()? {
+                return Ok(span);
+            }
+            // The header first, then (once its length is known) the rest.
+            let need = MSG_HEADER_LEN + self.buffered_len()?.unwrap_or(0);
+            self.fill_to(need)?;
+        }
+    }
+
+    /// Make at least `need` unconsumed bytes available, reading whatever
+    /// the socket holds each time (up to [`READ_CHUNK`] more than that).
+    fn fill_to(&mut self, need: usize) -> Result<(), TransportError> {
+        while self.rx.held() < need {
+            self.rx.make_room(need);
+            self.arm_for_connect()?;
+            let end = self.rx.end;
+            match self.sock.read(&mut self.rx.buf[end..]) {
+                // A closed socket, mid-frame or between frames, is VPP
+                // exiting, which the supervisor treats differently from a
+                // protocol fault.
+                Ok(0) => {
+                    return Err(TransportError::Io(std::io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "VPP closed the API socket",
+                    )))
+                }
+                Ok(n) => self.rx.end += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -817,7 +959,8 @@ mod tests {
             context_offsets: HashMap::new(),
             next_context: 1,
             tx: Vec::new(),
-            rx: Vec::new(),
+            wbuf: Vec::new(),
+            rx: RxBuf::default(),
             timeout: Duration::from_secs(1),
             waited: Duration::ZERO,
             connect_deadline: None,
@@ -928,7 +1071,8 @@ mod tests {
             context_offsets: HashMap::new(),
             next_context: 1,
             tx: Vec::new(),
-            rx: Vec::new(),
+            wbuf: Vec::new(),
+            rx: RxBuf::default(),
             timeout: Duration::from_secs(1),
             waited: Duration::ZERO,
             connect_deadline: None,
@@ -950,7 +1094,8 @@ mod tests {
         frame.extend_from_slice(&[0, 1, 2, 3]);
         theirs.write_all(&frame).unwrap();
         assert_eq!(t.answers(), 0, "a read that failed is no answer");
-        assert_eq!(t.read_frame().unwrap(), vec![0, 1, 2, 3]);
+        let span = t.read_frame().unwrap();
+        assert_eq!(&t.rx.buf[span], &[0, 1, 2, 3]);
         assert!(t.waited() >= unanswered && t.waited() <= unanswered + deadline * 2);
         assert_eq!(t.answers(), 1);
     }

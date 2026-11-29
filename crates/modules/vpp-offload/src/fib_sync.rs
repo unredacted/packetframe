@@ -20,7 +20,7 @@
 //! makes a mid-load transport failure a retry rather than a silently
 //! partial FIB.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 use packetframe_common::fib::IpPrefix;
@@ -570,97 +570,85 @@ impl Drainer {
     ) -> Result<DrainStats, (DrainStats, TransportError)> {
         let mut stats = DrainStats::default();
         let batch = pending.drain_batch(max_ops);
-        let mut inflight: Vec<InFlight> = Vec::with_capacity(self.window);
+        let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(self.window);
         let mut iter = batch.into_iter();
+        // Topped up once half the window is answered, not when all of it
+        // is: refilled only when empty, VPP's queue ran dry at every
+        // window boundary while this thread read the last replies and
+        // classified the next window. The requests a top-up queues go out
+        // in one write, at the read that follows it.
+        let low = self.window / 2;
 
         loop {
-            // Fill the window.
-            while inflight.len() < self.window {
-                let Some((prefix, op)) = iter.next() else {
-                    break;
-                };
-                match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
-                    Ok(Begun::Sent {
-                        context,
-                        op: sent,
-                        derived,
-                        via,
-                    }) => inflight.push(InFlight {
-                        context,
-                        prefix,
-                        sent,
-                        original: op,
-                        derived,
-                        via,
-                    }),
-                    // Nothing to send (withheld, unresolvable,
-                    // out-of-family): already counted, ledger already
-                    // updated.
-                    Ok(Begun::Done) => {}
-                    // `drain_batch` already removed this op, so
-                    // "leave it pending" has to be an explicit
-                    // requeue. Without it a route that arrives before
-                    // its interface index does would vanish for good:
-                    // absent from VPP, absent from the pending map,
-                    // and absent from verification — a silent hole
-                    // that nothing ever reports.
-                    Ok(Begun::Defer) => pending.requeue(prefix, op),
-                    // Parked, not dropped: the ledger keeps only the
-                    // prefix and its Withheld state, so these nexthops
-                    // are the only record of what the route should
-                    // become when headroom returns.
-                    Ok(Begun::Withhold) => pending.withhold(prefix, op),
-                    Err(e) => {
-                        self.unwind(pending, ledger, inflight, Some((prefix, op)), iter);
-                        return Err((stats, e));
-                    }
-                }
-            }
-            if inflight.is_empty() {
-                break;
-            }
-
-            // Read exactly one reply per request sent, recording
-            // answers before applying any of them. Applying as we go
-            // and bailing on the first error would strand the REST of
-            // the window: their reservations would survive and they
-            // would never be requeued — a silently partial FIB, which
-            // is the failure this whole unwind path exists to prevent.
-            let mut answered: Vec<i32> = Vec::with_capacity(inflight.len());
-            let mut failure: Option<TransportError> = None;
-            for f in inflight.iter() {
-                match transport.recv::<IpRouteAddDelReply>() {
-                    Ok((context, reply)) => {
-                        // Contexts are issued in send order and VPP
-                        // replies in order, so a mismatch means the
-                        // stream desynchronised — not something to
-                        // paper over by scanning ahead.
-                        if context != f.context {
-                            failure = Some(TransportError::ContextMismatch {
-                                expected: f.context,
-                                got: context,
-                            });
-                            break;
-                        }
-                        answered.push(reply.retval);
-                    }
-                    Err(e) => {
-                        failure = Some(e);
+            if inflight.len() <= low {
+                while inflight.len() < self.window {
+                    let Some((prefix, op)) = iter.next() else {
                         break;
+                    };
+                    match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
+                        Ok(Begun::Sent {
+                            context,
+                            op: sent,
+                            derived,
+                            via,
+                        }) => inflight.push_back(InFlight {
+                            context,
+                            prefix,
+                            sent,
+                            original: op,
+                            derived,
+                            via,
+                        }),
+                        // Nothing to send (withheld, unresolvable,
+                        // out-of-family): already counted, ledger already
+                        // updated.
+                        Ok(Begun::Done) => {}
+                        // `drain_batch` already removed this op, so
+                        // "leave it pending" has to be an explicit
+                        // requeue. Without it a route that arrives before
+                        // its interface index does would vanish for good:
+                        // absent from VPP, absent from the pending map,
+                        // and absent from verification — a silent hole
+                        // that nothing ever reports.
+                        Ok(Begun::Defer) => pending.requeue(prefix, op),
+                        // Parked, not dropped: the ledger keeps only the
+                        // prefix and its Withheld state, so these nexthops
+                        // are the only record of what the route should
+                        // become when headroom returns.
+                        Ok(Begun::Withhold) => pending.withhold(prefix, op),
+                        Err(e) => {
+                            self.unwind(pending, ledger, inflight, Some((prefix, op)), iter);
+                            return Err((stats, e));
+                        }
                     }
                 }
             }
+            let Some(f) = inflight.pop_front() else {
+                break;
+            };
 
-            for (f, retval) in inflight.iter().zip(answered.iter()) {
-                self.finish(f, *retval, pending, ledger, &mut stats);
-            }
-
-            if let Some(e) = failure {
-                let unacked = inflight.split_off(answered.len());
-                self.unwind(pending, ledger, unacked, None, iter);
-                return Err((stats, e));
-            }
-            inflight.clear();
+            // One reply, applied as it arrives. Contexts are issued in
+            // send order and VPP replies in order, so a mismatch means the
+            // stream desynchronised — not something to paper over by
+            // scanning ahead. A failure unwinds everything not yet
+            // answered, the request it failed on included: the rest of the
+            // window keeps its reservations otherwise and is never
+            // requeued, a silently partial FIB, which is the failure this
+            // whole unwind path exists to prevent.
+            let e = match transport.recv::<IpRouteAddDelReply>() {
+                Ok((context, reply)) if context == f.context => {
+                    self.finish(&f, reply.retval, pending, ledger, &mut stats);
+                    continue;
+                }
+                Ok((got, _)) => TransportError::ContextMismatch {
+                    expected: f.context,
+                    got,
+                },
+                Err(e) => e,
+            };
+            inflight.push_front(f);
+            self.unwind(pending, ledger, inflight, None, iter);
+            return Err((stats, e));
         }
 
         // Withdrawals during this drain may have freed slots. Release
@@ -733,7 +721,7 @@ impl Drainer {
                 // VPP confirms the delete fixes both: rejection retries,
                 // success records the hole.
                 if resolved.is_empty() && was_installed {
-                    let ctx = transport.send(withdraw_msg(prefix))?;
+                    let ctx = transport.queue(withdraw_msg(prefix))?;
                     return Ok(Begun::Sent {
                         context: ctx,
                         op: PendingOp::Withdraw,
@@ -797,7 +785,7 @@ impl Drainer {
                     },
                 };
                 Ok(Begun::Sent {
-                    context: transport.send(msg)?,
+                    context: transport.queue(msg)?,
                     op: PendingOp::Upsert {
                         nexthops: nexthops.clone(),
                     },
@@ -808,7 +796,7 @@ impl Drainer {
             // An authoritative withdrawal: the route source no longer
             // advertises this prefix at all.
             PendingOp::Withdraw => Ok(Begun::Sent {
-                context: transport.send(withdraw_msg(prefix))?,
+                context: transport.queue(withdraw_msg(prefix))?,
                 op: PendingOp::Withdraw,
                 derived: false,
                 via: None,
@@ -884,7 +872,7 @@ impl Drainer {
         &self,
         pending: &mut PendingMap,
         ledger: &mut RouteLedger,
-        inflight: Vec<InFlight>,
+        inflight: impl IntoIterator<Item = InFlight>,
         current: Option<(IpPrefix, PendingOp)>,
         rest: impl Iterator<Item = (IpPrefix, PendingOp)>,
     ) {
