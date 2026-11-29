@@ -1704,7 +1704,9 @@ fn emit_restart_milestone(
 
     let at = w.elapsed_ms(now);
     let mut ev = match m {
-        Milestone::Failed(_) => LogEvent::warn(crate::MODULE_NAME, kind::VPP_RESTART),
+        Milestone::Failed(_) | Milestone::Incomplete | Milestone::Superseded(_) => {
+            LogEvent::warn(crate::MODULE_NAME, kind::VPP_RESTART)
+        }
         _ => LogEvent::info(crate::MODULE_NAME, kind::VPP_RESTART),
     }
     .field("request", w.id.clone())
@@ -1731,6 +1733,23 @@ fn emit_restart_milestone(
         }
         Milestone::SteerWithdrawn => {
             ev = ev.detail("steering was withdrawn during the load; nothing more to steer");
+        }
+        Milestone::Incomplete => {
+            tracing::warn!(
+                request = %w.id,
+                ready_ms = at,
+                "VPP restart: the fresh VPP is up but its verify was incomplete; nothing is \
+                 steered onto it until a verify is clean"
+            );
+            ev = ev.detail(
+                "the fresh VPP is up but its verify was incomplete (`packetframe status`, \
+                 fib-synced); nothing is steered onto it until a verify is clean",
+            );
+        }
+        Milestone::Superseded(by) => {
+            ev = ev
+                .field("superseded_by", by.clone())
+                .detail(format!("replaced by restart {by} before it was done"));
         }
         Milestone::Failed(why) => {
             tracing::warn!(request = %w.id, reason = %why, "VPP restart: the fresh VPP did not come up");
@@ -1925,7 +1944,16 @@ fn run_loop(
         if let Some((seq, id)) = restart {
             let outcome = match begin_restart(&mut driver, &runtime, &mut fx, &id) {
                 Ok((message, watch)) => {
-                    restart_watch = Some(watch);
+                    // An earlier restart still loading is replaced by this
+                    // one, and its request is told so rather than left to
+                    // wait out its follow.
+                    if let Some(old) = restart_watch.replace(watch) {
+                        emit_restart_milestone(
+                            &old,
+                            &crate::restart::Milestone::Superseded(id.clone()),
+                            Instant::now(),
+                        );
+                    }
                     Ok(message)
                 }
                 Err(e) => Err(e),
@@ -1971,7 +1999,12 @@ fn run_loop(
                 if !matches!(e, Event::VerifyFailed) {
                     if let Some(w) = restart_watch.as_mut() {
                         let now = Instant::now();
-                        if let Some(m) = w.verified(now) {
+                        let m = if matches!(e, Event::VerifyIncomplete) {
+                            w.verified_incomplete(now)
+                        } else {
+                            w.verified(now)
+                        };
+                        if let Some(m) = m {
                             emit_restart_milestone(w, &m, now);
                             if m.done() {
                                 restart_watch = None;

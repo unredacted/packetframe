@@ -5378,9 +5378,12 @@ What it does, in order:
    wants it), through every first-steer gate. A VPP that was not steered
    stays in the staging state.
 
-The command answers once the old VPP is stopped (step 3), then follows
-the fresh load in the event log until steering is back, or until the
-load is verified when nothing is to be steered. `--no-wait` returns at
+The command answers once the old VPP is stopped (step 3). It then
+follows the fresh load in the event log the running daemon writes,
+until steering is back, or until the load is verified when nothing is
+to be steered. If the daemon took the request but gave no answer, the
+command says the restart may have gone ahead rather than that nothing
+changed. `--no-wait` returns at
 step 3; `--timeout` (default 15m) bounds the follow. The restart goes on
 either way.
 
@@ -5418,7 +5421,11 @@ Refusals, all with nothing changed:
 
 The event log records each step as `vpp_restart` with the request id
 the command printed (`outcome` `refused`, `begun`, `loaded`, `steered`,
-`failed`). The times are from the request reaching the supervision
+`incomplete`, `superseded` or `failed`). `incomplete` means the fresh VPP
+is up but its verify found routes withheld or unresolvable (the
+`fib-synced` row says which), so nothing is steered onto it until a clean
+verify. `superseded` means a second `vpp restart` replaced this one
+mid-load. The times are from the request reaching the supervision
 loop, so `steered_ms` is the whole time traffic was off VPP. The
 teardown itself is also a `vpp_teardown` with `cause: RestartRequested`.
 

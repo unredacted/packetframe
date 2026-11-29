@@ -1164,6 +1164,133 @@ fn open_generations(
     ))
 }
 
+/// Follows the log from a point, handing over each record appended
+/// since, across rotations: the reader `packetframe vpp restart` waits on
+/// its own events with.
+///
+/// Opens through the same descriptor walk as every other access to the
+/// log (no symlink at the file, none in the path unless only root could
+/// have made it) and keeps [`READ_LINE_MAX`]. A final line without its
+/// newline is a record still being written: left for the next call.
+///
+/// Tracks the generation by identity, not by length: once the writer
+/// rotates, the file read so far is `.1`, and its tail is read there
+/// before the new file is read from its start — a new file that has
+/// already grown past the old offset hides a rotation from a length
+/// comparison.
+#[derive(Debug, Clone)]
+pub struct Follower {
+    path: PathBuf,
+    /// The generation being read and the offset reached in it.
+    at: Option<((u64, u64), u64)>,
+}
+
+impl Follower {
+    /// From where the log ends now.
+    pub fn at_end(path: &Path) -> Self {
+        let at = (|| -> std::io::Result<Option<((u64, u64), u64)>> {
+            let dir = LogDir::open(parent_of(path), false)?;
+            let Some(f) = dir.open_read(file_name(path)?)? else {
+                return Ok(None);
+            };
+            let len = f.metadata()?.len();
+            Ok(identity(Some(&f))?.map(|id| (id, len)))
+        })()
+        .ok()
+        .flatten();
+        Self {
+            path: path.to_path_buf(),
+            at,
+        }
+    }
+
+    /// Every whole record appended since the last call, oldest first.
+    /// Returns how many lines did not parse.
+    pub fn read_new(&mut self, mut on: impl FnMut(Record)) -> std::io::Result<usize> {
+        let name = file_name(&self.path)?;
+        let dir = match LogDir::open(parent_of(&self.path), false) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let current = dir.open_read(name)?;
+        let current_id = identity(current.as_ref())?;
+        let mut skipped = 0;
+        match self.at {
+            Some((id, offset)) if Some(id) != current_id => {
+                if let Some(old) = dir.open_read(&rotated_name(name))? {
+                    if identity(Some(&old))? == Some(id) {
+                        read_whole_lines(old, offset, &mut on, &mut skipped)?;
+                    }
+                }
+                self.at = current_id.map(|id| (id, 0));
+            }
+            Some(_) => {}
+            None => self.at = current_id.map(|id| (id, 0)),
+        }
+        if let (Some(f), Some((id, offset))) = (current, self.at) {
+            let reached = read_whole_lines(f, offset, &mut on, &mut skipped)?;
+            self.at = Some((id, reached));
+        }
+        Ok(skipped)
+    }
+}
+
+/// Read newline-terminated lines of `f` from `offset`, records to `on`,
+/// and return the offset after the last whole line. An overlong line is
+/// skipped once its end is in view, without being buffered.
+fn read_whole_lines(
+    mut f: File,
+    offset: u64,
+    on: &mut dyn FnMut(Record),
+    skipped: &mut usize,
+) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(offset))?;
+    let mut r = BufReader::new(f);
+    let mut reached = offset;
+    let mut line = Vec::new();
+    let mut overlong = false;
+    let mut pending = 0u64;
+    loop {
+        let (used, ended) = {
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(reached);
+            }
+            let (part, used, ended) = match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (&buf[..i], i + 1, true),
+                None => (buf, buf.len(), false),
+            };
+            if !overlong {
+                if line.len() + part.len() > READ_LINE_MAX {
+                    overlong = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(part);
+                }
+            }
+            (used, ended)
+        };
+        r.consume(used);
+        pending += used as u64;
+        if ended {
+            reached += pending;
+            pending = 0;
+            if overlong {
+                *skipped += 1;
+            } else if !line.iter().all(u8::is_ascii_whitespace) {
+                match serde_json::from_slice::<Record>(&line) {
+                    Ok(rec) => on(rec),
+                    Err(_) => *skipped += 1,
+                }
+            }
+            line.clear();
+            overlong = false;
+        }
+    }
+}
+
 /// What names a file across renames: device and inode.
 #[cfg(unix)]
 fn identity(f: Option<&File>) -> std::io::Result<Option<(u64, u64)>> {
@@ -1933,5 +2060,63 @@ mod tests {
             assert!(log.status().last_error.is_some(), "{leaf}");
             log.shutdown();
         }
+    }
+    fn rec(event: &str, n: u64) -> String {
+        format!(r#"{{"ts":"t","module":"m","event":"{event}","level":"info","n":{n}}}"#)
+    }
+
+    fn follow_all(f: &mut Follower) -> Vec<u64> {
+        let mut v = Vec::new();
+        f.read_new(|r| v.push(r.fields["n"].as_u64().unwrap()))
+            .unwrap();
+        v
+    }
+
+    #[test]
+    fn a_follower_hands_over_only_what_was_appended_and_whole_lines() {
+        let d = tmpdir("follow");
+        let p = d.join("events.log");
+        std::fs::write(&p, format!("{}\n", rec("a", 1))).unwrap();
+        let mut f = Follower::at_end(&p);
+        assert!(follow_all(&mut f).is_empty());
+        let partial = rec("a", 3);
+        std::fs::write(
+            &p,
+            format!("{}\n{}\n{}", rec("a", 1), rec("a", 2), &partial[..10]),
+        )
+        .unwrap();
+        assert_eq!(follow_all(&mut f), vec![2], "the torn tail waits");
+        std::fs::write(&p, format!("{}\n{}\n{partial}\n", rec("a", 1), rec("a", 2))).unwrap();
+        assert_eq!(follow_all(&mut f), vec![3]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A rotation after the follow began, with the new file already
+    /// longer than the old offset: the tail is read from `.1`.
+    #[test]
+    fn a_follower_reads_the_rotated_tail_then_the_new_file() {
+        let d = tmpdir("follow-rot");
+        let p = d.join("events.log");
+        std::fs::write(&p, format!("{}\n", rec("a", 1))).unwrap();
+        let mut f = Follower::at_end(&p);
+        std::fs::write(&p, format!("{}\n{}\n", rec("a", 1), rec("a", 2))).unwrap();
+        std::fs::rename(&p, rotated_path(&p)).unwrap();
+        std::fs::write(
+            &p,
+            format!("{}\n{}\n{}\n", rec("a", 3), rec("a", 4), rec("a", 5)),
+        )
+        .unwrap();
+        assert_eq!(follow_all(&mut f), vec![2, 3, 4, 5]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_follower_of_a_missing_log_starts_at_its_beginning() {
+        let d = tmpdir("follow-new");
+        let p = d.join("events.log");
+        let mut f = Follower::at_end(&p);
+        std::fs::write(&p, format!("{}\n", rec("a", 7))).unwrap();
+        assert_eq!(follow_all(&mut f), vec![7]);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

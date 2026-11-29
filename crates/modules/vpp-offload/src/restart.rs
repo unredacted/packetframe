@@ -181,6 +181,12 @@ pub enum Milestone {
     /// Ready, but steering was wanted and is no longer (`steer off`
     /// during the load): nothing more to wait for.
     SteerWithdrawn,
+    /// The fresh VPP's verify found nothing wrong but its FIB incomplete
+    /// (routes withheld or unresolvable): VPP is replaced and running, not
+    /// verified clean, and nothing is steered onto it until a verify is.
+    Incomplete,
+    /// A newer restart replaced this one before it was done.
+    Superseded(String),
 }
 
 impl Milestone {
@@ -190,6 +196,8 @@ impl Milestone {
             Self::Steered => "steered",
             Self::Failed(_) => "failed",
             Self::SteerWithdrawn => "loaded",
+            Self::Incomplete => "incomplete",
+            Self::Superseded(_) => "superseded",
         }
     }
 
@@ -251,6 +259,19 @@ impl RestartWatch {
         Some(Milestone::Loaded {
             done: !self.will_steer,
         })
+    }
+
+    /// The fresh VPP's verify came back incomplete, reported before it
+    /// is injected. Ends the restart: the replacement is up, and what its
+    /// FIB is missing is `fib-synced`'s to say.
+    pub fn verified_incomplete(&mut self, now: Instant) -> Option<Milestone> {
+        if self.ready_ms.is_some() {
+            return None;
+        }
+        let at = self.elapsed_ms(now);
+        self.api_ms.get_or_insert(at);
+        self.ready_ms = Some(at);
+        Some(Milestone::Incomplete)
     }
 
     /// Fold one published state in. Returns a milestone when one was
@@ -490,6 +511,19 @@ mod tests {
             .unwrap();
         assert!(matches!(m, Milestone::Failed(_)));
         assert!(m.done());
+    }
+
+    /// An incomplete verify is not a load: its own outcome, and the end.
+    #[test]
+    fn an_incomplete_verify_ends_the_restart_as_incomplete() {
+        let t0 = Instant::now();
+        let mut w = RestartWatch::new("r1".into(), t0, true, 0);
+        let m = w.verified_incomplete(t(t0, 900)).unwrap();
+        assert_eq!(m, Milestone::Incomplete);
+        assert_eq!(m.outcome(), "incomplete");
+        assert!(m.done());
+        assert_eq!(w.verified(t(t0, 950)), None, "no loaded after it");
+        assert!(Milestone::Superseded("r2".into()).done());
     }
 
     #[test]

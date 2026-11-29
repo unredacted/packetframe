@@ -1796,6 +1796,7 @@ pub enum VppRestartError {
     /// Nothing was changed: refused by the daemon, or never delivered.
     Refused(String),
     /// Delivered, and no answer came: it may have gone ahead.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Unknown(String),
 }
 
