@@ -1249,13 +1249,15 @@ enum V6Held {
     /// not passed yet. Waits as long as the load takes: a load that stops
     /// moving is the drain's fault to report, not this gate's.
     Loading,
-    /// Loaded and checked, with unresolvable IPv6 routes no
-    /// `unresolvable-accept6` names. Held for at most
+    /// Loaded and checked, but known to be missing routes: unresolvable
+    /// ones no `unresolvable-accept6` names, or ones withheld because the
+    /// IPv6 pool is full (review finding, PR #443). Held for at most
     /// [`V6_UNRESOLVABLE_GRACE`] from `since`, then let in with them, as
-    /// the v6 half always was before this gate: a single next hop that
-    /// never resolves must not keep every IPv6 flow off VPP. IPv6 work
-    /// owed again sends it back to `Loading`, and a new check.
-    Unresolvable { since: std::time::Instant },
+    /// the v6 half always was before this gate: a next hop that never
+    /// resolves, or a pool sized too small, must not keep every IPv6 flow
+    /// off VPP, and both stay named on `fib-v6`. IPv6 work owed again sends
+    /// it back to `Loading`, and a new check.
+    Incomplete { since: std::time::Instant },
     /// The check found VPP disagreeing with the ledger on IPv6 probes.
     /// Held until a rebuild (a VPP restart, which loads afresh): a re-run
     /// draws a new sample that can simply miss the route it disagreed on.
@@ -1263,7 +1265,7 @@ enum V6Held {
 }
 
 /// How long unresolvable IPv6 routes hold the v6 half back once the table
-/// is otherwise in ([`V6Held::Unresolvable`]). Long enough for the next
+/// is otherwise in ([`V6Held::Incomplete`]). Long enough for the next
 /// hops a fresh start has not resolved yet (a neighbour the snooper seeds,
 /// a peer still coming up): IPv4's took six minutes on the reference
 /// deployment on 2026-11-28.
@@ -1313,7 +1315,7 @@ impl V6Admitted {
         match self {
             V6Admitted::Checked => "checked",
             V6Admitted::Resolved => "resolved",
-            V6Admitted::Grace => "unresolvable-grace",
+            V6Admitted::Grace => "incomplete-grace",
         }
     }
 }
@@ -1337,19 +1339,19 @@ fn v6_gate_next(
             None | Some(V6Check::Inconclusive) => Ok(V6Held::Loading),
             Some(V6Check::Mismatched(probes)) => Ok(V6Held::Mismatch { probes }),
             Some(V6Check::Matched) if unresolvable == 0 => Err(V6Admitted::Checked),
-            Some(V6Check::Matched) => Ok(V6Held::Unresolvable { since: now }),
+            Some(V6Check::Matched) => Ok(V6Held::Incomplete { since: now }),
         },
         // The table got busy again (a reload while the grace runs): it is
         // loading, and is checked afresh once it is in (review finding,
         // PR #443).
-        V6Held::Unresolvable { .. } if !loaded => Ok(V6Held::Loading),
-        V6Held::Unresolvable { .. } if unresolvable == 0 => Err(V6Admitted::Resolved),
-        V6Held::Unresolvable { since }
+        V6Held::Incomplete { .. } if !loaded => Ok(V6Held::Loading),
+        V6Held::Incomplete { .. } if unresolvable == 0 => Err(V6Admitted::Resolved),
+        V6Held::Incomplete { since }
             if now.saturating_duration_since(since) >= V6_UNRESOLVABLE_GRACE =>
         {
             Err(V6Admitted::Grace)
         }
-        held @ (V6Held::Unresolvable { .. } | V6Held::Mismatch { .. }) => Ok(held),
+        held @ (V6Held::Incomplete { .. } | V6Held::Mismatch { .. }) => Ok(held),
     }
 }
 
@@ -1365,8 +1367,8 @@ impl V6TableGate {
         };
         Some(match why {
             V6Held::Loading => "loading".to_string(),
-            V6Held::Unresolvable { since } => format!(
-                "{unresolvable} unresolvable route(s); let in anyway in {}s",
+            V6Held::Incomplete { since } => format!(
+                "{unresolvable} route(s) unresolvable or withheld; let in anyway in {}s",
                 V6_UNRESOLVABLE_GRACE
                     .saturating_sub(now.saturating_duration_since(*since))
                     .as_secs()
@@ -1384,7 +1386,7 @@ impl V6TableGate {
             V6TableGate::Open => None,
             V6TableGate::Held { why, .. } => Some(match why {
                 V6Held::Loading => "loading",
-                V6Held::Unresolvable { .. } => "unresolvable",
+                V6Held::Incomplete { .. } => "incomplete",
                 V6Held::Mismatch { .. } => "mismatch",
             }),
         }
@@ -4183,7 +4185,10 @@ impl Core {
     /// remember when; when the v6 half follows, say how long after
     /// (`v6_half_steered`).
     fn note_v6_half(&mut self) {
+        // Nothing diverts IPv6 any more (a reload dropped `v6-divert`):
+        // there is no v6 half to follow, and no gap to measure.
         if !self.engine.handback_wanted() {
+            self.v4_only_steered_at = None;
             return;
         }
         let now = std::time::Instant::now();
@@ -4252,12 +4257,55 @@ impl Core {
         self.refreshed_verify = Some(outcome);
     }
 
-    /// IPv6 routes no `unresolvable-accept6` names.
+    /// Shut the IPv6 table gate on mismatched IPv6 probes, until a VPP
+    /// restart rebuilds the table ([`V6Held::Mismatch`]). Any v6 rule in the
+    /// NIC comes out now; IPv4 is untouched.
+    fn fail_v6_table(&mut self, probes: u64) {
+        if matches!(
+            self.v6_table,
+            V6TableGate::Held {
+                why: V6Held::Mismatch { .. },
+                ..
+            }
+        ) {
+            return;
+        }
+        let since = match self.v6_table {
+            V6TableGate::Held { since, .. } => since,
+            V6TableGate::Open => std::time::Instant::now(),
+        };
+        self.v6_table = V6TableGate::Held {
+            since,
+            why: V6Held::Mismatch { probes },
+        };
+        let routes = self.engine.counts().v6.map_or(0, |v| v.installed);
+        self.announce_v6_failed(probes, routes);
+        self.apply_v6_gate(false);
+    }
+
+    fn announce_v6_failed(&self, probes: u64, routes: u64) {
+        tracing::warn!(
+            probes,
+            remedy = crate::verify::MISMATCH_REMEDY,
+            "the IPv6 table check found VPP disagreeing with the ledger; the IPv6 half of \
+             steering stays held until VPP's table is rebuilt (IPv4 is unaffected)"
+        );
+        event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_FAILED)
+            .detail(
+                "the IPv6 table check found mismatches; the IPv6 half of steering stays held \
+                 until a VPP restart rebuilds the table",
+            )
+            .field("mismatches", probes)
+            .field("routes", routes)
+            .emit();
+    }
+
+    /// IPv6 routes the table is known to be missing: unresolvable ones no
+    /// `unresolvable-accept6` names, and ones withheld by a full v6 pool.
     fn v6_unresolvable(&self) -> u64 {
-        self.engine
-            .counts()
-            .v6
-            .map_or(0, |v| v.unresolvable_unaccepted())
+        self.engine.counts().v6.map_or(0, |v| {
+            v.unresolvable_unaccepted().saturating_add(v.withheld)
+        })
     }
 
     /// Advance the IPv6 table gate ([`V6TableGate`]) on a tick whose drain
@@ -4319,28 +4367,15 @@ impl Core {
                 self.v6_table = V6TableGate::Held { since, why: next };
                 match next {
                     V6Held::Mismatch { probes } => {
-                        tracing::warn!(
-                            probes,
-                            remedy = crate::verify::MISMATCH_REMEDY,
-                            "the IPv6 table check found VPP disagreeing with the ledger; the \
-                             IPv6 half of steering stays held until VPP's table is rebuilt \
-                             (IPv4 is unaffected)"
-                        );
-                        event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_FAILED)
-                            .detail(
-                                "the IPv6 table check found mismatches; the IPv6 half of \
-                                 steering stays held until a VPP restart rebuilds the table",
-                            )
-                            .field("mismatches", probes)
-                            .field("routes", v6.installed)
-                            .emit();
+                        self.announce_v6_failed(probes, v6.installed);
                     }
-                    V6Held::Unresolvable { .. } => {
+                    V6Held::Incomplete { .. } => {
                         tracing::info!(
                             unresolvable,
                             grace_secs = V6_UNRESOLVABLE_GRACE.as_secs(),
-                            "the IPv6 table is in and checked, with unresolvable routes; the \
-                             IPv6 half waits for them, and goes in anyway after the grace"
+                            "the IPv6 table is in and checked, with routes unresolvable or \
+                             withheld; the IPv6 half waits for them, and goes in anyway after \
+                             the grace"
                         );
                     }
                     V6Held::Loading => {}
@@ -4358,9 +4393,9 @@ impl Core {
                 );
                 let ev = if admitted == V6Admitted::Grace {
                     event_log::Event::warn(crate::MODULE_NAME, event_kind::V6_TABLE_READY).detail(
-                        "the IPv6 table is in but some routes are still unresolvable; the IPv6 \
-                         half of steering is let in after the grace, and their traffic drops \
-                         or takes a less specific route in VPP",
+                        "the IPv6 table is in but some routes are still unresolvable or withheld; \
+                         the IPv6 half of steering is let in after the grace, and their traffic \
+                         drops or takes a less specific route in VPP",
                     )
                 } else {
                     event_log::Event::info(crate::MODULE_NAME, event_kind::V6_TABLE_READY)
@@ -4369,7 +4404,7 @@ impl Core {
                 ev.field("admitted", admitted.as_str())
                     .field("load_ms", load_ms)
                     .field("routes", v6.installed)
-                    .field("unresolvable", unresolvable)
+                    .field("incomplete", unresolvable)
                     .emit();
                 // The re-steer, when steered: the same transition the
                 // hand-back path makes.
@@ -6443,6 +6478,9 @@ impl Effects for EffectsView {
         // predict from the config the operator just applied.
         if outcome.is_ok() {
             c.commit_drift_scope();
+            // Nothing is steered: an IPv4-only steer is over, and a later one
+            // starts its own gap (review finding, PR #443).
+            c.v4_only_steered_at = None;
         }
         outcome
     }
@@ -6994,6 +7032,13 @@ impl Effects for EffectsView {
         let seeded = c.seeded.is_some();
         match c.engine.run_verify_paths(seeded) {
             Ok(mut verdict) => {
+                // Every convergence's verify judges the IPv6 table too, an
+                // adopted VPP's included: mismatches there shut the v6 half's
+                // gate, which a preserved VPP's earlier failed check would
+                // otherwise not survive into (review finding, PR #443).
+                if let V6Check::Mismatched(probes) = V6Check::of(verdict.outcome.v6.as_ref()) {
+                    c.fail_v6_table(probes);
+                }
                 // A failed delivery attempt narrows the verdict, because
                 // the ledger's counts cannot describe one. `apply_changes`
                 // hands an unapplied delta batch back to the source, so
@@ -7268,10 +7313,10 @@ mod tests {
         );
         assert_eq!(
             v6_gate_next(V6Held::Loading, true, Some(V6Check::Matched), 2, now),
-            Ok(V6Held::Unresolvable { since: now })
+            Ok(V6Held::Incomplete { since: now })
         );
         // Unresolvable: resolves, waits, or times out.
-        let held = V6Held::Unresolvable { since: now };
+        let held = V6Held::Incomplete { since: now };
         assert_eq!(
             v6_gate_next(
                 held,
@@ -7306,6 +7351,34 @@ mod tests {
                 later(V6_UNRESOLVABLE_GRACE)
             ),
             Ok(failed)
+        );
+    }
+
+    /// The reasons the gate gives, as the steering row prints them.
+    #[test]
+    fn the_v6_table_gate_describes_why_it_holds() {
+        let now = std::time::Instant::now();
+        let held = |why| V6TableGate::Held { since: now, why };
+        assert_eq!(V6TableGate::Open.describe(0, now), None);
+        assert_eq!(
+            held(V6Held::Loading).describe(0, now).as_deref(),
+            Some("loading")
+        );
+        assert_eq!(
+            held(V6Held::Incomplete { since: now })
+                .describe(3, now)
+                .as_deref(),
+            Some("3 route(s) unresolvable or withheld; let in anyway in 600s")
+        );
+        assert_eq!(
+            held(V6Held::Incomplete { since: now }).reason(),
+            Some("incomplete")
+        );
+        assert_eq!(
+            held(V6Held::Mismatch { probes: 2 })
+                .describe(0, now)
+                .as_deref(),
+            Some("verify found 2 mismatched probe(s); a VPP restart rebuilds the table")
         );
     }
 

@@ -1392,8 +1392,8 @@ steering   healthy — IPv4 steered; IPv6 half held for 42s: loading
 | Reason in the row | What holds it | What ends it |
 |---|---|---|
 | `loading` | IPv6 routes still owed to VPP, or its check has not passed yet | the load finishing and the check passing; a check that could not decide is retried every 10 s |
-| `N unresolvable route(s); let in anyway in Ns` | the table is in and checked, but IPv6 routes no `unresolvable-accept6` names have no next hop VPP can reach | the routes resolving, or 10 minutes, after which the IPv6 half goes in with them (as it did before 0.6.7), `v6_table_ready` is a warning and `fib-v6` names them |
-| `verify found N mismatched probe(s); a VPP restart rebuilds the table` (Degraded) | VPP disagrees with the ledger on IPv6 probes | a VPP restart, which loads afresh. A re-run would draw a new sample that can miss the prefix it disagreed on, so none is made |
+| `N route(s) unresolvable or withheld; let in anyway in Ns` | the table is in and checked but known to be missing routes: IPv6 routes no `unresolvable-accept6` names that have no next hop VPP can reach, or ones withheld because the IPv6 pool is full | the routes resolving (or the pool fitting them), or 10 minutes, after which the IPv6 half goes in without them (as it did before 0.6.7), `v6_table_ready` is a warning and `fib-v6` names them. IPv6 work owed again in the meantime sends it back to `loading` and a new check |
+| `verify found N mismatched probe(s); a VPP restart rebuilds the table` (Degraded) | VPP disagrees with the ledger on IPv6 probes, at this check or at any convergence's verify (an adopted VPP's too) | a VPP restart, which loads afresh. A re-run would draw a new sample that can miss the prefix it disagreed on, so none is made |
 
 **In the event log:** `fresh_hold_released` (`v6_owed`: IPv6 routes not
 yet in VPP) → `verify_passed` → `steering_up` → `v6_half_held`
