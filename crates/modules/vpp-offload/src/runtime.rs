@@ -812,6 +812,11 @@ struct Core {
     /// reload reaches it without this loop — see
     /// [`crate::engine::UnresolvableAccepts6`].
     unresolvable_accepts6: std::sync::Arc<crate::engine::UnresolvableAccepts6>,
+    /// The exchange LANs as the loader last published them (neigh-snoop's
+    /// `ix-mode` bridges' v4 `prefix` lines), handed to the engine at the
+    /// same points as the accept set ([`Core::sync_ix_nets`]). `None`
+    /// under `unresolvable-ix block`, or with no `ix-mode` bridge wiring.
+    ix_nets: Option<std::sync::Arc<packetframe_common::fib::SharedPrefixes>>,
     /// Set when a steering change failed PARTWAY and left rules on
     /// the NIC, so neither the old exemption set nor the new one
     /// describes what is installed.
@@ -2773,6 +2778,7 @@ impl Runtime {
                 drift_v6: crate::drift::V6DriftState::default(),
                 drift_accepts6: std::sync::Arc::default(),
                 unresolvable_accepts6: std::sync::Arc::default(),
+                ix_nets: None,
                 steer_missing: 0,
                 steer_gone_at: Vec::new(),
                 steer_stray: 0,
@@ -2961,6 +2967,14 @@ impl Runtime {
     /// Attach the `unresolvable-accept6` handle the module publishes
     /// reloads into. Without one the set is empty: every unresolvable v6
     /// route degrades `fib-v6`.
+    /// Attach the exchange LANs the loader publishes on every reload
+    /// ([`Core::sync_ix_nets`]).
+    pub fn ix_nets(&self, handle: std::sync::Arc<packetframe_common::fib::SharedPrefixes>) {
+        let mut c = self.core.borrow_mut();
+        c.ix_nets = Some(handle);
+        c.sync_ix_nets();
+    }
+
     pub fn unresolvable_accepts6(
         &self,
         handle: std::sync::Arc<crate::engine::UnresolvableAccepts6>,
@@ -3505,6 +3519,7 @@ impl Runtime {
         // Before anything below reads a count or a name, so every one of
         // them in this status is judged against the same accept set.
         self.core.borrow_mut().sync_unresolvable_accepts6();
+        self.core.borrow_mut().sync_ix_nets();
         let c = self.core.borrow();
         // ONE reading, used for both the verdict and the question of
         // whether it has been seen before: asking twice could pair a
@@ -5025,6 +5040,17 @@ impl Core {
 
     /// Hand the engine the `unresolvable-accept6` set the module last
     /// published ([`crate::engine::UnresolvableAccepts6`]).
+    /// Hand the engine the exchange LANs as last published: a reload that
+    /// changed an `ix-mode` bridge's prefixes reaches the classification
+    /// within a tick, and a removed range blocks again. A no-op when
+    /// nothing changed.
+    fn sync_ix_nets(&mut self) {
+        if let Some(h) = &self.ix_nets {
+            let nets = crate::engine::ix_nets_v4(&h.get());
+            self.engine.set_ix_nets(nets);
+        }
+    }
+
     fn sync_unresolvable_accepts6(&mut self) {
         let accepts = self.unresolvable_accepts6.get();
         self.engine.set_unresolvable_accepts6(accepts);
@@ -5041,6 +5067,7 @@ impl Core {
     /// `module_health` transitions speak at — an accepted route is a
     /// decision already made, not news.
     fn log_unresolvable(&mut self, now: std::time::Instant) {
+        self.sync_ix_nets();
         self.log_ix_waiting(now);
         self.sync_unresolvable_accepts6();
         let v4 = self.engine.unresolvable_named(false);

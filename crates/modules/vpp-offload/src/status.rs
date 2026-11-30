@@ -3056,6 +3056,7 @@ pub fn render_metrics(snap: &StatusSnapshot, module: &str) -> String {
         ] {
             // The non-gating family's extra states (see `FamilyCounts`)
             // exist only for it; IPv4's refusals are requeued, not parked.
+            let ix_waiting = [("ix_waiting", c.ix_waiting)];
             let extra: &[(&str, u64)] = if family == "ipv6" {
                 &[
                     // Beside `unresolvable`, which counts only what no
@@ -3068,7 +3069,9 @@ pub fn render_metrics(snap: &StatusSnapshot, module: &str) -> String {
                     ("dark_egress", f.dark_egress),
                 ]
             } else {
-                &[]
+                // Beside `unresolvable`, which no longer counts them, so
+                // IPv4's states still sum to its ledger.
+                &ix_waiting
             };
             for &(label, value) in [
                 ("installed", f.installed),
@@ -7869,6 +7872,21 @@ mod tests {
             metrics.contains(
                 "packetframe_vpp_routes{module=\"vpp-offload\",state=\"unresolvable\"} 0"
             ),
+            "{metrics}"
+        );
+        // Under `v6 on`, the per-family gauge carries it for IPv4 too, so
+        // IPv4's states still sum to its ledger.
+        s.counts.v6 = Some(crate::sink::FamilyCounts::default());
+        let metrics = render_metrics(&s, "vpp-offload");
+        assert!(
+            metrics.contains(
+                "packetframe_vpp_family_routes{module=\"vpp-offload\",family=\"ipv4\",\
+                 state=\"ix_waiting\"} 12"
+            ),
+            "{metrics}"
+        );
+        assert!(
+            !metrics.contains("family=\"ipv6\",state=\"ix_waiting\""),
             "{metrics}"
         );
     }

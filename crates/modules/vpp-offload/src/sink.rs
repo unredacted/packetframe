@@ -1353,6 +1353,10 @@ pub struct RouteLedger {
     /// The unresolvable IPv4 routes whose every next hop is on an
     /// exchange LAN ([`IxIndex`]). Uncapped, unlike the detail above:
     /// what decides whether a route may wait aside cannot be a sample.
+    /// A route filed here is NOT in the detail too, so thousands of
+    /// waiting routes cannot fill the capped pool before a route that
+    /// blocks arrives and leave it unnamed; the engine names the ones
+    /// here that block from this index.
     ix: IxIndex,
 }
 
@@ -1438,22 +1442,50 @@ impl RouteLedger {
     }
 
     /// The exchange LANs [`IxIndex`] files routes under: the v4 `prefix`
-    /// ranges of neigh-snoop's `ix-mode` bridges. Set before the first
-    /// route is classified; routes already unresolvable are re-filed from
-    /// the detail they were noted with.
-    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) {
+    /// ranges of neigh-snoop's `ix-mode` bridges. Returns whether they
+    /// changed.
+    ///
+    /// A change re-files every unresolvable IPv4 route the ledger holds
+    /// next hops for, both ways: one whose range was removed goes back to
+    /// the detail (under its cap), and so blocks again at once; one a new
+    /// range covers moves into the index. A route past the detail's cap
+    /// was never noted with its next hops, so a range added under it
+    /// files it only when it is next classified — until then it blocks,
+    /// the safe direction.
+    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) -> bool {
+        if nets == self.ix.nets {
+            return false;
+        }
+        let mut noted: Vec<(PrefixKey, Vec<IpAddr>)> = std::mem::take(&mut self.unresolvable_nh[0])
+            .into_iter()
+            .collect();
+        noted.extend(std::mem::take(&mut self.ix.routes));
+        noted.sort_by_key(|(k, _)| *k);
         self.ix = IxIndex {
             nets,
             ..Default::default()
         };
-        let noted: Vec<(PrefixKey, Vec<IpAddr>)> = self.unresolvable_nh[0]
-            .iter()
-            .map(|(k, nhs)| (*k, nhs.clone()))
-            .collect();
         for (key, nhs) in noted {
-            if self.ix.all_on_ix(&nhs) {
-                self.ix.insert(key, &nhs);
-            }
+            self.file_v4(key, &nhs);
+        }
+        true
+    }
+
+    /// File an unresolvable IPv4 route's next hops: in the exchange index
+    /// when every one is on an exchange LAN, otherwise in the detail
+    /// under its cap. Never both.
+    fn file_v4(&mut self, key: PrefixKey, nexthops: &[IpAddr]) {
+        if self.ix.all_on_ix(nexthops) {
+            self.unresolvable_nh[0].remove(&key);
+            self.ix.insert(key, nexthops);
+            return;
+        }
+        self.ix.remove(&key);
+        let held = &mut self.unresolvable_nh[0];
+        if let Some(nhs) = held.get_mut(&key) {
+            *nhs = nexthops.to_vec();
+        } else if held.len() < UNRESOLVABLE_DETAIL_CAP {
+            held.insert(key, nexthops.to_vec());
         }
     }
 
@@ -1503,21 +1535,22 @@ impl RouteLedger {
         {
             return;
         }
-        let held = &mut self.unresolvable_nh[usize::from(key.family == 6)];
+        if key.family == 4 {
+            self.file_v4(key, nexthops);
+            return;
+        }
+        let held = &mut self.unresolvable_nh[1];
         if let Some(nhs) = held.get_mut(&key) {
             *nhs = nexthops.to_vec();
         } else if held.len() < UNRESOLVABLE_DETAIL_CAP {
             held.insert(key, nexthops.to_vec());
         }
-        if key.family == 4 && self.ix.all_on_ix(nexthops) {
-            self.ix.insert(key, nexthops);
-        } else {
-            self.ix.remove(&key);
-        }
     }
 
     /// Up to `n` unresolvable prefixes of one family (`v6`, or v4), in
-    /// key order, each with the next hops it was classified through.
+    /// key order, each with the next hops it was classified through —
+    /// for IPv4, never one filed in the exchange index
+    /// ([`Self::ix_entries`] has those).
     /// Fewer than the family's count when the cap overflowed or a
     /// prefix was classified without its next hops being noted; the
     /// caller reports the difference as "+K more" from the exact count.
@@ -1535,6 +1568,7 @@ impl RouteLedger {
         let key = PrefixKey::from(prefix);
         self.unresolvable_nh[usize::from(key.family == 6)]
             .get(&key)
+            .or_else(|| self.ix.routes.get(&key))
             .map(Vec::as_slice)
     }
 

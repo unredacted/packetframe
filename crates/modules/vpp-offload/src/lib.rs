@@ -1223,7 +1223,7 @@ pub struct VppOffloadModule {
     local_routes: Vec<LocalRoute>,
     /// The exchange LANs, from neigh-snoop's `ix-mode` bridges. See
     /// [`Self::set_ix_nets`].
-    ix_nets: Vec<packetframe_common::config::Ipv4Prefix>,
+    ix_nets: Option<std::sync::Arc<packetframe_common::fib::SharedPrefixes>>,
     /// How `reconfigure` plans its steering target: [`live_reload_plan`]
     /// everywhere but the reload tests, whose host has neither the NIC's
     /// rule tables nor the kernel's receive MACs to read.
@@ -1283,7 +1283,7 @@ impl VppOffloadModule {
             teardown_pending: None,
             teardown_failure: None,
             local_routes: Vec::new(),
-            ix_nets: Vec::new(),
+            ix_nets: None,
             plan_reload: live_reload_plan,
         }
     }
@@ -1340,10 +1340,13 @@ impl VppOffloadModule {
     /// ([`engine::ConvergenceEngine::ix_waiting`]).
     ///
     /// A setter because they belong to the neigh-snoop section and only
-    /// the loader sees both. A plain Vec, read at attach: `ix-mode` is
-    /// restart-only, and so is this module's reading of the prefixes.
-    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) {
-        self.ix_nets = nets;
+    /// the loader sees both. A shared handle, like the allowlist's, for
+    /// the same reason: neigh-snoop's `prefix` lines are hot, and the
+    /// loader republishes them on every reload, which the supervision
+    /// loop hands the engine within a tick. A removed range must stop
+    /// letting routes wait at once.
+    pub fn set_ix_nets(&mut self, nets: std::sync::Arc<packetframe_common::fib::SharedPrefixes>) {
+        self.ix_nets = Some(nets);
     }
 
     /// Hand VPP's sampler to flow export, which the loader does when the
@@ -1721,7 +1724,7 @@ impl Module for VppOffloadModule {
                 self.sampler_ports.clone(),
                 &budget,
                 &self.local_routes,
-                &self.ix_nets,
+                self.ix_nets.clone(),
             )
         });
         let attached = match brought_up {

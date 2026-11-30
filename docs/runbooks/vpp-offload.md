@@ -1996,10 +1996,15 @@ PacketFrame does not probe, which is exactly why a next hop on it
 resolves late, and its prefixes are the LAN's own ranges. That needs no
 second list to keep in step, works before any neighbour is known (a
 route's next hop carries no device until its neighbour arrives), and
-never mistakes a transit or customer next hop for an exchange one. Both
-are read at start: `ix-mode` is restart-only in neigh-snoop, and so is
-vpp-offload's reading of the prefixes. Without a neigh-snoop section, or
-without an `ix-mode` bridge, nothing waits.
+never mistakes a transit or customer next hop for an exchange one.
+`ix-mode` itself is restart-only in neigh-snoop; its `prefix` lines are
+hot there and here: a `reconfigure` that changes them reaches vpp-offload
+within a tick, and the routes it holds are filed again. A removed range
+blocks again at once; a range added lets the routes already unresolvable
+under it wait (any beyond the first 4,096 others are filed when next
+classified, and block until then). A reload that neigh-snoop refuses
+changes nothing here either. Without a neigh-snoop section, or without
+an `ix-mode` bridge, nothing waits.
 
 **Why it is on by default.** An operator who declared `ix-mode` has
 told PacketFrame that next hops on that bridge are learned, not asked

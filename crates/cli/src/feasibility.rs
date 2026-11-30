@@ -141,10 +141,11 @@ pub fn neigh_snoop_ix_ifaces_from_config(config: &Config) -> Vec<String> {
 /// `ix-mode`, once each, in config order: the exchange LANs vpp-offload
 /// lets a route wait aside on while its next hop is not heard from yet
 /// (`ConvergenceEngine::ix_waiting`). Empty when there are none.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn neigh_snoop_ix_nets_from_config(
-    config: &Config,
-) -> Vec<packetframe_common::config::Ipv4Prefix> {
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "vpp-offload")),
+    allow(dead_code)
+)]
+pub fn neigh_snoop_ix_nets_from_config(config: &Config) -> Vec<packetframe_common::fib::IpPrefix> {
     let ix = neigh_snoop_ix_ifaces_from_config(config);
     let mut out = Vec::new();
     for m in config.modules.iter().filter(|m| m.name == "neigh-snoop") {
@@ -155,8 +156,8 @@ pub fn neigh_snoop_ix_nets_from_config(
             let std::net::IpAddr::V4(addr) = cidr.network() else {
                 continue;
             };
-            let p = packetframe_common::config::Ipv4Prefix {
-                addr,
+            let p = packetframe_common::fib::IpPrefix::V4 {
+                addr: addr.octets(),
                 prefix_len: cidr.prefix_len(),
             };
             if ix.contains(iface) && !out.contains(&p) {
@@ -1146,7 +1147,12 @@ mod summary_tests {
         .expect("parse");
         let nets: Vec<String> = neigh_snoop_ix_nets_from_config(&config)
             .iter()
-            .map(|p| format!("{}/{}", p.addr, p.prefix_len))
+            .map(|p| match p {
+                packetframe_common::fib::IpPrefix::V4 { addr, prefix_len } => {
+                    format!("{}/{prefix_len}", std::net::Ipv4Addr::from(*addr))
+                }
+                packetframe_common::fib::IpPrefix::V6 { .. } => unreachable!("v4 only"),
+            })
             .collect();
         assert_eq!(nets, ["192.0.2.0/24", "203.0.113.0/25"]);
     }

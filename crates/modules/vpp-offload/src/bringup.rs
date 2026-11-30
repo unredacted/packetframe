@@ -596,7 +596,7 @@ pub fn bring_up(
     sampler_ports: Option<Arc<packetframe_common::sampler_ports::VppSamplerPorts>>,
     budget: &McamBudget,
     local_routes: &[crate::LocalRoute],
-    ix_nets: &[packetframe_common::config::Ipv4Prefix],
+    ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
 ) -> Result<Attached, String> {
     // A core fence a previous daemon left, set while its VPP loaded and
     // never let go (it died, or was killed, first): released before
@@ -987,11 +987,7 @@ pub fn bring_up(
         cfg.steer_inbound_first,
         // `unresolvable-ix block` is no exchange LAN at all: nothing can
         // then wait aside, and every unresolvable route blocks.
-        if cfg.unresolvable_ix_withhold {
-            ix_nets.to_vec()
-        } else {
-            Vec::new()
-        },
+        ix_nets.filter(|_| cfg.unresolvable_ix_withhold),
     ) {
         Ok(attached) => Ok(attached),
         // A supervision panic is the one failure that must NOT roll back.
@@ -1107,7 +1103,7 @@ fn finish(
     sampler_dir: crate::sampler::SamplerDir,
     steer_at_start: bool,
     steer_inbound_first: bool,
-    ix_nets: Vec<packetframe_common::config::Ipv4Prefix>,
+    ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
 ) -> Result<Attached, String> {
     // --- startup.conf. Written before any process could read it, and
     // rewritten on every attach: it is a pure function of config, and
@@ -1627,7 +1623,12 @@ fn finish(
         .with_loopback6(loopback6)
         .with_self_networks(self_nets.clone())
         .with_self_networks_v6(self_nets6.clone())
-        .with_ix_nets(ix_nets)
+        .with_ix_nets(
+            ix_nets
+                .as_ref()
+                .map(|h| crate::engine::ix_nets_v4(&h.get()))
+                .unwrap_or_default(),
+        )
         .with_mss_clamps(loop_mss_clamps);
         engine.set_steer_exempts(engine_exempts.clone());
         // Per-neighbour placement reads the live kernel on Linux; the
@@ -1671,6 +1672,9 @@ fn finish(
             runtime.feed_session(handle);
         }
         runtime.steer_inbound_first(steer_inbound_first);
+        if let Some(handle) = ix_nets {
+            runtime.ix_nets(handle);
+        }
         if let Some(handle) = sampler_ports {
             runtime.publish_sampler_ports(handle);
         }
