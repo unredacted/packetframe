@@ -1354,6 +1354,55 @@ fn refusal(state: State, want_steer: bool) -> Option<String> {
     })
 }
 
+/// Take the plan a port coming up is owed ([`crate::port_wait`]), from
+/// inside the loop: the same [`apply_steering`] a reload's plan goes
+/// through, never a lever move, so the staging state stays unsteered and
+/// a steer already wanted (`steer-at-start`, or one in place) takes the
+/// port in.
+///
+/// A state that would refuse the plan untouched (VPP not converged)
+/// leaves it owed, retried on the watch's pace. Once the plan is taken
+/// it is no longer owed, whatever the steer then did: a refused steer
+/// keeps its want and the automatic retry owns it. Returns the steer's
+/// refusal, for the health surface.
+fn take_port_plan(
+    driver: &mut Driver,
+    runtime: &Runtime,
+    fx: &mut dyn crate::executor::Effects,
+) -> Option<String> {
+    let now = Instant::now();
+    let plan = runtime.port_plan(now)?;
+    let inbound =
+        plan.want_steer && driver.state() == State::Syncing && driver.supervisor().is_steered();
+    if !inbound {
+        if let Some(why) = refusal(driver.state(), plan.want_steer) {
+            runtime.port_replan_failed(now, why);
+            return None;
+        }
+    }
+    let req = SteeringRequest {
+        seq: 0,
+        targets: plan.targets,
+        scope: plan.scope,
+        want_steer: plan.want_steer,
+        lever_moved: false,
+    };
+    let outcome = apply_steering(driver, runtime, fx, &req);
+    runtime.port_replanned();
+    runtime.set_steered(driver.supervisor().is_steered());
+    match outcome {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "vpp-offload: steering took the plan with the port that came up, but the steer \
+                 was refused; the want holds and the steer is retried on its own"
+            );
+            Some(e)
+        }
+    }
+}
+
 /// Apply one steering change, from inside the loop.
 ///
 /// Split out so the two halves of a steering change — the target and
@@ -2063,6 +2112,16 @@ fn run_loop(
         runtime.set_steered(driver.supervisor().is_steered());
         runtime.fence_tick(driver.state(), Instant::now());
         runtime.irq_tick(Instant::now());
+        // Member ports' admin state: a port that went down leaves the
+        // steering's hands at once; one that came up is planned in, as a
+        // reload would be, once the loop can take a plan
+        // ([`crate::port_wait`]).
+        runtime.port_tick(Instant::now());
+        if runtime.port_replan_due(Instant::now()) {
+            if let Some(e) = take_port_plan(&mut driver, &runtime, &mut fx) {
+                failures.push(format!("Reconfigure (port came up): {e}"));
+            }
+        }
         // Retained BEFORE the terminal check below, which `break`s.
         //
         // With the assignment after it, a tick whose failures coincided
