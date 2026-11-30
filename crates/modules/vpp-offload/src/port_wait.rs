@@ -103,19 +103,23 @@ pub fn table_refused_while_down(sysfs_net: &Path, iface: &str) -> bool {
 
 /// What the supervision loop needs from the module to bring a port in.
 ///
-/// A trait so the loop's handling is tested without a NIC or a config:
-/// production is [`crate::LivePorts`].
+/// A trait so the loop's handling is tested without a NIC: production
+/// is [`crate::LivePorts`]. The config is the watch's, passed in: the
+/// one the steering the loop holds was planned from
+/// ([`PortWatch::set_config`]).
 pub trait PortService {
     /// [`admin_up_in`] for one member port.
     fn admin_up(&self, port: &str) -> Result<bool, String>;
-    /// Whether the live config asks this port to steer.
-    fn steers(&self, port: &str) -> bool;
     /// Apply `steer-capacity` to a port that just came up. Advisory, as
     /// at attach: a short table is logged and the plan says the rest.
-    fn ensure_capacity(&self, port: &str);
-    /// Plan the steering from the live config and allowlist, leaving
-    /// out the ports in `waiting`.
-    fn plan(&self, waiting: &BTreeSet<String>) -> Result<crate::SteeringInputs, String>;
+    fn ensure_capacity(&self, cfg: &crate::VppOffloadConfig, port: &str);
+    /// Plan the steering from `cfg` and the live allowlist, leaving out
+    /// the ports in `waiting`.
+    fn plan(
+        &self,
+        cfg: &crate::VppOffloadConfig,
+        waiting: &BTreeSet<String>,
+    ) -> Result<crate::SteeringInputs, String>;
 }
 
 /// A change in a port's admin state, as one check saw it.
@@ -130,6 +134,15 @@ pub enum Change {
 /// The loop's watch over the member ports' admin state.
 pub struct PortWatch {
     service: Box<dyn PortService>,
+    /// The config of the steering target the loop holds: what a port
+    /// coming up is planned from, and which waiting ports steer.
+    ///
+    /// The loop's, not the module's. A reload's config is adopted here
+    /// when the loop takes its request, in the same step as its target,
+    /// so a plan for a port coming up can never be drawn from a config
+    /// older than the target it replaces (or newer than one the loop
+    /// refused).
+    cfg: crate::VppOffloadConfig,
     /// Every member port, in config order.
     ports: Vec<String>,
     /// The ports out of the ntuple work now.
@@ -147,10 +160,16 @@ pub struct PortWatch {
 
 impl PortWatch {
     /// `waiting` is what attach found down: the ports it planned
-    /// without.
-    pub fn new(service: Box<dyn PortService>, ports: Vec<String>, waiting: &[String]) -> Self {
+    /// without. `cfg` is the config attach planned from.
+    pub fn new(
+        service: Box<dyn PortService>,
+        cfg: crate::VppOffloadConfig,
+        ports: Vec<String>,
+        waiting: &[String],
+    ) -> Self {
         Self {
             service,
+            cfg,
             ports,
             waiting: waiting.iter().cloned().collect(),
             last_check: None,
@@ -165,14 +184,19 @@ impl PortWatch {
         self.waiting.iter().cloned().collect()
     }
 
-    /// The waiting ports the live config asks to steer: what the
-    /// steering must not read as "nothing to steer".
+    /// The waiting ports the config asks to steer: what the steering
+    /// must not read as "nothing to steer".
     pub fn waiting_to_steer(&self) -> Vec<String> {
         self.waiting
             .iter()
-            .filter(|p| self.service.steers(p))
+            .filter(|p| self.cfg.ports.iter().any(|l| &l.0 == *p && l.2))
             .cloned()
             .collect()
+    }
+
+    /// Adopt the config of a steering request the loop is taking.
+    pub fn set_config(&mut self, cfg: crate::VppOffloadConfig) {
+        self.cfg = cfg;
     }
 
     /// Read the admin state if [`CHECK_EVERY`] has passed. A port whose
@@ -185,6 +209,14 @@ impl PortWatch {
         {
             return Vec::new();
         }
+        self.check(now)
+    }
+
+    /// Read the admin state now, whatever the pace: before the loop
+    /// applies a steering request, so the steering's dark set is the one
+    /// the request was planned against (a reload plans around a port it
+    /// finds down, and may find it down before the paced check has).
+    pub fn check(&mut self, now: Instant) -> Vec<Change> {
         self.last_check = Some(now);
         let mut changes = Vec::new();
         let mut errors = Vec::new();
@@ -224,7 +256,7 @@ impl PortWatch {
                         "vpp-offload: member port came up; applying steer-capacity and planning \
                          steering with it"
                     );
-                    self.service.ensure_capacity(p);
+                    self.service.ensure_capacity(&self.cfg, p);
                     self.replan_at = Some(now);
                     self.replan_failing = None;
                 }
@@ -242,7 +274,7 @@ impl PortWatch {
     /// Plan the steering without the ports still waiting. A plan that
     /// cannot be made is retried after [`REPLAN_EVERY`].
     pub fn plan(&mut self, now: Instant) -> Option<crate::SteeringInputs> {
-        match self.service.plan(&self.waiting) {
+        match self.service.plan(&self.cfg, &self.waiting) {
             Ok(p) => Some(p),
             Err(e) => {
                 self.replan_failed(now, format!("planning failed: {e}"));
@@ -294,11 +326,12 @@ impl PortService for NoPorts {
     fn admin_up(&self, _port: &str) -> Result<bool, String> {
         Ok(true)
     }
-    fn steers(&self, _port: &str) -> bool {
-        false
-    }
-    fn ensure_capacity(&self, _port: &str) {}
-    fn plan(&self, _waiting: &BTreeSet<String>) -> Result<crate::SteeringInputs, String> {
+    fn ensure_capacity(&self, _cfg: &crate::VppOffloadConfig, _port: &str) {}
+    fn plan(
+        &self,
+        _cfg: &crate::VppOffloadConfig,
+        _waiting: &BTreeSet<String>,
+    ) -> Result<crate::SteeringInputs, String> {
         Err("no module to plan from".into())
     }
 }
@@ -402,13 +435,14 @@ mod tests {
                 .map(|(_, s)| s.clone())
                 .unwrap_or(Ok(true))
         }
-        fn steers(&self, port: &str) -> bool {
-            port != "eth5"
-        }
-        fn ensure_capacity(&self, port: &str) {
+        fn ensure_capacity(&self, _cfg: &crate::VppOffloadConfig, port: &str) {
             self.0.borrow_mut().capacity.push(port.to_string());
         }
-        fn plan(&self, waiting: &BTreeSet<String>) -> Result<crate::SteeringInputs, String> {
+        fn plan(
+            &self,
+            _cfg: &crate::VppOffloadConfig,
+            waiting: &BTreeSet<String>,
+        ) -> Result<crate::SteeringInputs, String> {
             let mut w = self.0.borrow_mut();
             w.plans.push(waiting.clone());
             match &w.plan_error {
@@ -419,6 +453,17 @@ mod tests {
                     want_steer: true,
                 }),
             }
+        }
+    }
+
+    /// eth2 and eth3 `steer on`, eth5 `steer off`.
+    fn cfg() -> crate::VppOffloadConfig {
+        crate::VppOffloadConfig {
+            ports: [("eth2", true), ("eth3", true), ("eth5", false)]
+                .iter()
+                .map(|(p, s)| (p.to_string(), 1, *s, Vec::new(), None))
+                .collect(),
+            ..Default::default()
         }
     }
 
@@ -433,7 +478,12 @@ mod tests {
         let world = Rc::new(RefCell::new(World::default()));
         set(&world, "eth2", Ok(false));
         let ports = vec!["eth2".to_string(), "eth3".to_string(), "eth5".to_string()];
-        let mut watch = PortWatch::new(Box::new(Fake(world.clone())), ports, &["eth2".into()]);
+        let mut watch = PortWatch::new(
+            Box::new(Fake(world.clone())),
+            cfg(),
+            ports,
+            &["eth2".into()],
+        );
         let t0 = Instant::now();
         assert_eq!(watch.waiting(), vec!["eth2".to_string()]);
         assert_eq!(watch.waiting_to_steer(), vec!["eth2".to_string()]);
@@ -472,12 +522,44 @@ mod tests {
         assert_eq!(watch.waiting_to_steer(), vec!["eth2".to_string()]);
     }
 
+    /// Which waiting ports steer follows the config the loop adopts, not
+    /// only admin transitions: a reload turning a down port `steer on`
+    /// must make the steering wait for it at once. And a forced check
+    /// sees a port go down before the paced one would.
+    #[test]
+    fn the_adopted_config_decides_which_waiting_ports_steer_and_a_forced_check_is_not_paced() {
+        let world = Rc::new(RefCell::new(World::default()));
+        set(&world, "eth5", Ok(false));
+        let mut watch = PortWatch::new(
+            Box::new(Fake(world.clone())),
+            cfg(),
+            vec!["eth2".into(), "eth5".into()],
+            &["eth5".into()],
+        );
+        assert!(watch.waiting_to_steer().is_empty(), "eth5 is steer off");
+        let mut on = cfg();
+        on.ports[2].2 = true;
+        watch.set_config(on);
+        assert_eq!(watch.waiting_to_steer(), vec!["eth5".to_string()]);
+
+        let t0 = Instant::now();
+        assert!(watch.tick(t0).is_empty());
+        set(&world, "eth2", Ok(false));
+        // Paced: the tick right after sees nothing; a forced check does.
+        assert!(watch.tick(t0 + Duration::from_millis(5)).is_empty());
+        assert_eq!(
+            watch.check(t0 + Duration::from_millis(6)),
+            vec![Change::Down("eth2".into())]
+        );
+    }
+
     #[test]
     fn an_unreadable_flags_word_neither_takes_a_port_in_nor_out() {
         let world = Rc::new(RefCell::new(World::default()));
         set(&world, "eth2", Err("gone".into()));
         let mut watch = PortWatch::new(
             Box::new(Fake(world.clone())),
+            cfg(),
             vec!["eth2".into(), "eth3".into()],
             &["eth2".into()],
         );
@@ -495,6 +577,7 @@ mod tests {
         world.borrow_mut().plan_error = Some("over budget".into());
         let mut watch = PortWatch::new(
             Box::new(Fake(world.clone())),
+            cfg(),
             vec!["eth2".into()],
             &["eth2".into()],
         );

@@ -2611,10 +2611,20 @@ impl crate::runtime::Steering for NtupleSteering {
     }
 
     fn unsteer(&mut self) -> Result<(), String> {
+        // A dark port's rules cannot come out: the driver refuses every
+        // ntuple ioctl while the port is down ([`crate::port_wait`]). Not
+        // attempted, and kept recorded — they are inert until the port
+        // comes back, and the plan made then (from the config that asked
+        // for this removal) removes them. Still a failure here: `Ok`
+        // releases the VF, and these rules divert into it again the
+        // moment the port is up.
+        let (parked, victims): (Vec<_>, Vec<_>) = std::mem::take(&mut self.installed)
+            .into_iter()
+            .partition(|e| self.is_dark(&e.0));
         // Same routine the rollback uses, so the two cannot disagree
         // about what happens to a rule that would not come out.
-        let victims = std::mem::take(&mut self.installed);
         let failed = self.remove_all(victims);
+        self.installed.extend(parked.iter().cloned());
         // The plan describes the LEDGER, so it goes when the ledger
         // does. `remove_all` pushes every rule it could not clear back
         // into `installed`, so an empty ledger here means nothing is
@@ -2625,15 +2635,30 @@ impl crate::runtime::Steering for NtupleSteering {
         if self.installed.is_empty() {
             self.installed_as = None;
         }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
+        let mut errors = Vec::new();
+        if !failed.is_empty() {
+            errors.push(format!(
                 "{} ntuple rule(s) could not be removed ({}); traffic is still being steered \
                  into the VF, so it must not be released",
                 failed.len(),
                 failed.join(", ")
-            ))
+            ));
+        }
+        if !parked.is_empty() {
+            let mut ports: Vec<&str> = parked.iter().map(|(i, _)| i.as_str()).collect();
+            ports.dedup();
+            errors.push(format!(
+                "{} ntuple rule(s) on administratively down port(s) {ports:?} cannot be removed \
+                 while the port is down (the driver refuses every ntuple operation there); they \
+                 divert nothing until it comes up, stay recorded, and are removed when it comes \
+                 up and the steering is planned again. The VF is not released until then",
+                parked.len()
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -5084,6 +5109,46 @@ mod tests {
             audit.missing.is_empty() && audit.stray.is_empty(),
             "{audit:?}"
         );
+    }
+
+    /// An unsteer — the rollback, or a teardown — with rules recorded on a
+    /// dark port takes out everything it can reach, does not ask the
+    /// driver about the dark port at all, keeps its rules recorded, and
+    /// says so as a failure: `Ok` would release the VF they divert into
+    /// once the port is up. Once the port is back, the same unsteer
+    /// completes.
+    #[test]
+    fn an_unsteer_with_a_dark_port_removes_the_rest_and_keeps_its_rules() {
+        use crate::runtime::Steering as _;
+        sys::reset();
+        let ports = vec![("eth2".to_string(), 0u32), ("eth3".to_string(), 0u32)];
+        let mut s = steering(ports, plan_for(&[[192, 0, 2, 0]]));
+        assert!(matches!(s.steer(), Ok(SteerOutcome::Steered)));
+        sys::wedge_table(&["eth2"]);
+        s.set_out_of_service(&["eth2".to_string()], &[]);
+
+        let e = s.unsteer().expect_err("eth2's rules are still in the NIC");
+        assert!(
+            e.contains("administratively down") && e.contains("eth2"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("could not be removed ("),
+            "no ioctl was tried: {e}"
+        );
+        assert!(s.installed().iter().all(|(i, _)| i == "eth2"));
+        assert!(!s.installed().is_empty());
+        assert!(
+            sys::rules().iter().all(|(i, _)| i == "eth2"),
+            "eth3's rules are out"
+        );
+        assert!(!s.installed_plan().is_empty(), "kept for the reclaim");
+
+        sys::reset_wedges();
+        s.set_out_of_service(&[], &[]);
+        s.unsteer().expect("back up: the rest comes out");
+        assert!(s.installed().is_empty());
+        assert!(sys::rules().is_empty());
     }
 
     /// Every port the config steers is down: the steer is refused, so the

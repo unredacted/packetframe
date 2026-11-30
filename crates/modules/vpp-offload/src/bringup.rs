@@ -784,6 +784,7 @@ pub fn bring_up_waiting(
         .with_out_of_service(waiting, &waiting_to_steer);
     let port_watch_inputs = (
         ports_service,
+        cfg.clone(),
         member_ports
             .iter()
             .map(|(i, _)| i.clone())
@@ -1153,6 +1154,7 @@ fn finish(
     steer_inbound_first: bool,
     port_watch_inputs: (
         Box<dyn crate::port_wait::PortService + Send>,
+        VppOffloadConfig,
         Vec<String>,
         Vec<String>,
     ),
@@ -1726,8 +1728,10 @@ fn finish(
         // Member ports' admin state, from the ones attach found down
         // ([`crate::port_wait`]).
         {
-            let (service, ports, waiting) = port_watch_inputs;
-            runtime.port_watch(crate::port_wait::PortWatch::new(service, ports, &waiting));
+            let (service, cfg, ports, waiting) = port_watch_inputs;
+            runtime.port_watch(crate::port_wait::PortWatch::new(
+                service, cfg, ports, &waiting,
+            ));
         }
         // What a VPP this loop spawns leaves behind, under `state-dir`,
         // which outlives a reboot: `crate::process::DIAG_DIR_NAME`. None

@@ -1308,11 +1308,6 @@ pub struct VppOffloadModule {
     /// everywhere but the reload tests, whose host has neither the NIC's
     /// rule tables nor the kernel's receive MACs to read.
     plan_reload: ReloadPlanner,
-    /// `cfg` as the supervision loop's port watch reads it: set at
-    /// attach and by every accepted reload, so a port that comes up is
-    /// planned from the config in force, not the one attach saw
-    /// ([`LivePorts`]).
-    live_cfg: std::sync::Arc<std::sync::Mutex<VppOffloadConfig>>,
 }
 
 /// Plans a reload's steering target from the new config, the live
@@ -1362,11 +1357,10 @@ fn live_reload_plan(
 }
 
 /// What the supervision loop's port watch asks of the module
-/// ([`port_wait::PortService`]): the live config (as the last accepted
-/// reload left it), the live allowlist, and the NIC and kernel as they
-/// are now.
+/// ([`port_wait::PortService`]): the live allowlist, the state file, and
+/// the NIC and kernel as they are now. The config is the watch's own:
+/// the one of the target the loop holds.
 pub struct LivePorts {
-    cfg: std::sync::Arc<std::sync::Mutex<VppOffloadConfig>>,
     allowlist: std::sync::Arc<SharedAllowlist>,
     state_dir: std::path::PathBuf,
     sysfs: port_wait::SysfsAdmin,
@@ -1377,17 +1371,7 @@ impl port_wait::PortService for LivePorts {
         self.sysfs.admin_up(port)
     }
 
-    fn steers(&self, port: &str) -> bool {
-        self.cfg
-            .lock()
-            .expect("config lock")
-            .ports
-            .iter()
-            .any(|p| p.0 == port && p.2)
-    }
-
-    fn ensure_capacity(&self, port: &str) {
-        let cfg = self.cfg.lock().expect("config lock").clone();
+    fn ensure_capacity(&self, cfg: &VppOffloadConfig, port: &str) {
         let others: Vec<String> = cfg
             .ports
             .iter()
@@ -1397,11 +1381,14 @@ impl port_wait::PortService for LivePorts {
         // Only this port: the others were sized at attach, or will be
         // when they come up. Nothing to hand back on failure — a port
         // left short is logged, and the plan reads the real table.
-        let _ = apply_steer_capacity(&cfg, &capacity::Live, &others);
+        let _ = apply_steer_capacity(cfg, &capacity::Live, &others);
     }
 
-    fn plan(&self, waiting: &std::collections::BTreeSet<String>) -> Result<SteeringInputs, String> {
-        let cfg = self.cfg.lock().expect("config lock").clone();
+    fn plan(
+        &self,
+        cfg: &VppOffloadConfig,
+        waiting: &std::collections::BTreeSet<String>,
+    ) -> Result<SteeringInputs, String> {
         let allowlist = self.allowlist.get();
         let ledger = resources::ResourceState::load(&self.state_dir).unwrap_or_else(|e| {
             tracing::warn!(
@@ -1413,7 +1400,7 @@ impl port_wait::PortService for LivePorts {
         });
         let waiting: Vec<String> = waiting.iter().cloned().collect();
         let target = steering_target_waiting(
-            &cfg,
+            cfg,
             &allowlist,
             planning_table(ledger),
             &topology::kernel_receive_macs,
@@ -1423,7 +1410,7 @@ impl port_wait::PortService for LivePorts {
         )?;
         Ok(SteeringInputs {
             targets: target.targets,
-            scope: drift::DriftScope::from_config(&cfg, &allowlist),
+            scope: drift::DriftScope::from_config(cfg, &allowlist),
             want_steer: target.want_steer,
         })
     }
@@ -1445,7 +1432,6 @@ impl VppOffloadModule {
             teardown_failure: None,
             local_routes: Vec::new(),
             plan_reload: live_reload_plan,
-            live_cfg: std::sync::Arc::new(std::sync::Mutex::new(VppOffloadConfig::default())),
         }
     }
 
@@ -1877,9 +1863,7 @@ impl Module for VppOffloadModule {
         // pool would otherwise stay drained until reboot.
         let resized = apply_steer_capacity(&self.cfg, &capacity::Live, &waiting);
         let sysfs_net = paths.sys.sysfs_net.clone();
-        *self.live_cfg.lock().expect("config lock") = self.cfg.clone();
         let live_ports = LivePorts {
-            cfg: self.live_cfg.clone(),
             allowlist: self.allowlist.clone(),
             state_dir: self.state_dir.clone(),
             sysfs: port_wait::SysfsAdmin(sysfs_net.clone()),
@@ -2008,6 +1992,14 @@ impl Module for VppOffloadModule {
             &new.mss_clamps,
         ));
 
+        // A plan the loop took on its own for a port that came up
+        // ([`port_wait`]) replaced the steering it holds: the record of
+        // that follows it, or an unchanged reload would be compared with
+        // the target from before and sent as a change, which a converging
+        // loop refuses.
+        if let Some(auto) = attached.service.take_auto_steering() {
+            attached.held_steering = Some(auto);
+        }
         let allowlist = self.allowlist.get();
         let target = (self.plan_reload)(&new, &allowlist, &self.state_dir)
             .map_err(|e| ModuleError::other(MODULE_NAME, e))?;
@@ -2087,7 +2079,8 @@ impl Module for VppOffloadModule {
             let advice = attached.service.resend_advice(planned.want_steer);
             if advice != service::ResendAdvice::Send {
                 if advice == service::ResendAdvice::SkipAndNudge {
-                    attached.service.nudge_steering(
+                    attached.service.nudge_steering_for(
+                        std::sync::Arc::new(new.clone()),
                         planned.targets.clone(),
                         planned.scope.clone(),
                         planned.want_steer,
@@ -2099,12 +2092,12 @@ impl Module for VppOffloadModule {
                      applied unchanged without waiting on the supervision loop"
                 );
                 attached.mss_clamps.publish(new.mss_clamps.clone());
-                *self.live_cfg.lock().expect("config lock") = new.clone();
                 self.cfg = new;
                 return Ok(());
             }
         }
-        let outcome = attached.service.apply_steering(
+        let outcome = attached.service.apply_steering_for(
+            std::sync::Arc::new(new.clone()),
             planned.targets.clone(),
             planned.scope.clone(),
             planned.want_steer,
@@ -2121,7 +2114,6 @@ impl Module for VppOffloadModule {
         // that was never installed, so a failed canary step would look
         // like a no-op change and never be retried.
         attached.mss_clamps.publish(new.mss_clamps.clone());
-        *self.live_cfg.lock().expect("config lock") = new.clone();
         self.cfg = new;
         Ok(())
     }
@@ -3554,6 +3546,33 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(requests(&m), 0, "the loop was not asked");
+        m.detach().expect("the stand-in loop stops");
+    }
+
+    /// The loop took a plan on its own for a port that came up
+    /// ([`port_wait`]), so what it holds is no longer what attach planned.
+    /// An unchanged reload during a convergence is compared with what the
+    /// loop holds now, and so is still applied without asking it — the
+    /// loop would refuse a steering change while converging.
+    #[test]
+    fn an_unchanged_reload_after_a_port_came_up_is_still_not_sent() {
+        let section = steered_section(vec![]);
+        let mut m = behind_a_wedged_loop(&section, published_in(State::Syncing, false));
+        let a = m.attached.as_mut().expect("attached");
+        let now_held = a.held_steering.clone().expect("held");
+        assert!(!now_held.targets.is_empty(), "the port steers");
+        // What attach planned while the port was down: no target.
+        a.held_steering = Some(SteeringInputs {
+            targets: Vec::new(),
+            ..now_held.clone()
+        });
+        a.service.auto_steered_for_test(now_held.clone());
+        reload(&mut m, &section).expect("nothing changed against what the loop holds");
+        assert_eq!(requests(&m), 0, "the loop was not asked");
+        assert_eq!(
+            m.attached.as_ref().expect("attached").held_steering,
+            Some(now_held)
+        );
         m.detach().expect("the stand-in loop stops");
     }
 

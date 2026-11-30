@@ -5272,14 +5272,22 @@ the port comes back reclaims them. If every port the config steers is
 waiting, a steer is refused rather than reported as "nothing to steer",
 so a `steer-at-start` want holds until one comes up.
 
-Two things to know:
+Three things to know:
 
-- `packetframe detach` with rules recorded on a port that is down
-  cannot remove them. It fails and keeps the VF, as it does for any
-  rule that will not come out. Bring the port up (or wait for the
-  platform to), then detach again.
+- Removing steering (the rollback, `steer off` on every port) while a
+  port that is down still holds rules takes out everything else, and
+  fails for that port's rules, naming them. They divert nothing while
+  the port is down. When it comes up, the plan made then, from the
+  `steer off` config, removes them. Until they are out, the VF is not
+  released.
+- `packetframe detach` in the same state fails and keeps the VF, as it
+  does for any rule that will not come out. Bring the port up (or wait
+  for the platform to), then detach again.
 - A reload while a port is down plans around it too, so `packetframe
-  reconfigure` does not fail because of it.
+  reconfigure` does not fail because of it. The plan for a port that
+  comes up is always drawn from the config of the steering the daemon
+  holds, so a reload and a port coming up at the same time cannot undo
+  each other.
 
 ### A member port needs two things admin-up does not give it
 
