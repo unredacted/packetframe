@@ -1933,9 +1933,10 @@ route-source advertisements, the route source's identity, when its oldest
 routes were last confirmed, and whether the completeness authority
 vouched for it, under which scope. The snapshot is a programmer command,
 so it is one moment of the mirror in command order: no route event lands
-halfway through it. It holds the programmer for the encode (about 340 ms
-for 1.35M routes on a VM; time it on the gateway), during which route
-events queue, as they do behind any walk. XDP keeps forwarding, and the
+halfway through it. It holds the programmer for the encode, during which
+route events queue, as they do behind any walk: 1.5 s for 1.36M routes
+(an 18 MB record) on a cn9670 gateway, once per interval; the transfer
+and the standby's checks took another 0.9 s, off the programmer. XDP keeps forwarding, and the
 BGP session's keepalives run on their own thread. Everything else (the
 key, the MAC, the transfer) runs on the pusher's own thread. A snapshot
 that waits more than 30 s behind a walk is skipped until the next
