@@ -35,6 +35,13 @@ pub mod local_nexthops;
 /// Linux's, behind a plain-`std::fs` fallback.
 pub mod route_ledger;
 
+/// Ungated for the same reason: the replica's wire protocol, what a
+/// standby keeps, its status row and its threads use only `std::net` and
+/// the ledger's own checks, so a push and a receive are tested end to end
+/// over loopback on the macOS dev loop. The programmer that snapshots and
+/// seeds is Linux's.
+pub mod replica;
+
 /// Ungated for the same reason: the neighbour resolver's supervision
 /// decisions, its resync reconciliation and its health row are pure, so
 /// the rules that decide a restart are tested on the macOS dev loop. The

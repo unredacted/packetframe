@@ -1394,6 +1394,13 @@ whatever the upstreams say. If that happens while an upstream is still
 loading, the GC also removes the seeded routes the replay has not
 reached, from a steered VPP too.
 
+**An HA standby.** A standby whose route source has never connected
+seeds from the replica the primary pushes, at the route source's first
+connect ([replicating the
+ledger](packetframe-fib.md#replicating-the-ledger-to-a-standby)), and an
+attested replica applied in full takes this door exactly as a start's
+seed does.
+
 **What still waits for the authority:** a seed that is not whole (its
 writer had no authority, the authority did not say yes at the stop, it
 said yes under another `integrity-authority`, or this start applied it

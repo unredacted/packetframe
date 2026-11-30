@@ -1261,6 +1261,7 @@ mod tests {
                 unconfirmed: 10,
                 stream_started_at: None,
                 reconciled: None,
+                from_replica: false,
             });
         }
         let mut checker = FrrAuthorityChecker::with_vtysh(

@@ -483,7 +483,7 @@ impl ProgrammerHarness {
         Arc<RecordingSink>,
         packetframe_fast_path::fib::route_ledger::SharedLedgerStatus,
     ) {
-        Self::seeded_with(seed, completeness, feed_session, SeedWrites::Batched)
+        Self::seeded_with(seed, completeness, feed_session, SeedWrites::Batched, None)
     }
 
     /// [`Self::with_seed_and_tier`], writing the seed's FIB entries as
@@ -493,6 +493,7 @@ impl ProgrammerHarness {
         completeness: Option<Arc<packetframe_common::fib::TableCompleteness>>,
         feed_session: Option<Arc<packetframe_common::fib::FeedSession>>,
         writes: SeedWrites,
+        adopter: Option<packetframe_fast_path::fib::replica::Adopter>,
     ) -> (
         Self,
         Arc<RecordingSink>,
@@ -534,6 +535,9 @@ impl ProgrammerHarness {
             if let Some(h) = &feed_session {
                 h.mark_mirror_seeded();
             }
+        }
+        if let Some(a) = adopter {
+            programmer.set_replica_adopter(a);
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5588,6 +5592,7 @@ fn a_preserving_stop_and_the_next_start_round_trip_the_mirror() {
             status: status.clone(),
             identity: Some(IDENTITY.into()),
             dry_run: None,
+            replica: Default::default(),
         },
     )
     .expect("RouteController::start");
@@ -5729,6 +5734,7 @@ fn a_preserving_stop_finishes_a_gc_under_way() {
             status: packetframe_fast_path::fib::route_ledger::shared_status(),
             identity: Some(IDENTITY.into()),
             dry_run: None,
+            replica: Default::default(),
         },
     )
     .expect("RouteController::start");
@@ -5832,6 +5838,7 @@ fn a_preserving_stop_mid_gc_writes_the_mirror_the_gc_leaves() {
             status: packetframe_fast_path::fib::route_ledger::shared_status(),
             identity: Some(IDENTITY.into()),
             dry_run: None,
+            replica: Default::default(),
         },
     )
     .expect("RouteController::start");
@@ -5924,7 +5931,7 @@ fn seed_outcome(writes: SeedWrites, failing: &[(u32, i32)]) -> SeedOutcome {
     use ledger::*;
     let routes = seed_table();
     let (h, sink, status) =
-        ProgrammerHarness::seeded_with(Some(ledger(&routes, now_unix())), None, None, writes);
+        ProgrammerHarness::seeded_with(Some(ledger(&routes, now_unix())), None, None, writes, None);
     // The seed runs when the current-thread runtime is first driven, so on
     // the thread driving it here.
     let counts = std::thread::scope(|s| {
@@ -6207,5 +6214,502 @@ fn measure_full_table_walks() {
          (whole, longest poll): seed {seed_took:?}, Resync {resync_took:?}, GC {gc_took:?}, \
          PeerDown {peer_down_took:?}; RSS MiB: seeded {rss_seeded}, after GC {rss_gc}, \
          after PeerDown {rss_peer_down}, peak {rss_peak}"
+    );
+}
+
+// --- route-ledger-replica ----------------------------------------------------
+
+mod replica_support {
+    use super::ledger::*;
+    use super::*;
+    use packetframe_fast_path::fib::replica::{shared_status, Adopter, SharedReplicaStatus};
+    use packetframe_fast_path::fib::route_ledger::{
+        encode, LedgerMeta, LedgerRoute, OwnedExpectations,
+    };
+
+    pub fn standby_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("pf-replica-it-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d
+    }
+
+    /// What the standby judges a replica against: this harness's route
+    /// source, under the harness authority's scope.
+    pub fn exp() -> OwnedExpectations {
+        OwnedExpectations {
+            spec: packetframe_common::config::RouteLedgerSpec::default(),
+            forwarding_mode: packetframe_common::config::ForwardingMode::PacketframeFib,
+            identity: Some(IDENTITY.into()),
+            single_peer: None,
+            attestation_scope: Some(SCOPE.into()),
+        }
+    }
+
+    pub fn adopter(dir: &std::path::Path) -> (Adopter, SharedReplicaStatus) {
+        let status = shared_status();
+        (
+            Adopter {
+                path: dir.join(packetframe_fast_path::fib::replica::REPLICA_FILE_NAME),
+                exp: exp(),
+                status: status.clone(),
+            },
+            status,
+        )
+    }
+
+    /// An attested replica of `routes`, kept in `dir` as the listener keeps one.
+    pub fn place(dir: &std::path::Path, routes: &[LedgerRoute], confirmed_at_unix: u64) {
+        let meta = LedgerMeta {
+            writer_version: "test".into(),
+            written_at_unix: now_unix(),
+            confirmed_at_unix,
+            attested_for: SCOPE.into(),
+            identity: IDENTITY.into(),
+        };
+        packetframe_fast_path::fib::route_ledger::write_file(
+            &dir.join(packetframe_fast_path::fib::replica::REPLICA_FILE_NAME),
+            &encode(&meta, routes).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub fn standby(
+        dir: &std::path::Path,
+        session: Option<Arc<packetframe_common::fib::FeedSession>>,
+    ) -> (
+        ProgrammerHarness,
+        Arc<RecordingSink>,
+        packetframe_fast_path::fib::route_ledger::SharedLedgerStatus,
+        SharedReplicaStatus,
+    ) {
+        let (a, rstatus) = adopter(dir);
+        let completeness = Some(Arc::new(packetframe_common::fib::TableCompleteness::new()));
+        let (h, sink, status) = ProgrammerHarness::seeded_with(
+            None,
+            completeness,
+            session,
+            SeedWrites::Batched,
+            Some(a),
+        );
+        (h, sink, status, rstatus)
+    }
+}
+
+/// The standby's whole path with real maps on both sides: a primary's
+/// programmer snapshots its mirror, the snapshot is pushed over TCP to a
+/// listener that judges and keeps it, and the standby's first connect
+/// seeds an empty mirror from it with every route the primary had.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_primary_snapshot_pushed_to_a_standby_seeds_it_at_the_first_connect() {
+    use ledger::*;
+    use packetframe_fast_path::fib::programmer::AdoptOutcome;
+    use packetframe_fast_path::fib::replica::{
+        push_snapshot, spawn_listener, ListenConfig, PushConfig, Snapshot,
+    };
+    use replica_support::*;
+
+    // The primary: a live session's table.
+    let (primary, _sink, _status) = ProgrammerHarness::with_seed(None);
+    let table = [quarter(0), quarter(1), quarter(2), v6_48()];
+    primary.run(async {
+        for p in table {
+            let nh = if matches!(p, IpPrefix::V6 { .. }) {
+                nh6()
+            } else {
+                nh_a()
+            };
+            primary
+                .handle
+                .apply_route_event(add(p, nh))
+                .await
+                .expect("add");
+        }
+    });
+    let written_at_unix = now_unix();
+    let enc = primary
+        .run(async {
+            primary
+                .handle
+                .encode_ledger(IDENTITY.into(), written_at_unix)
+                .await
+        })
+        .expect("snapshot");
+    assert_eq!(enc.counts.prefixes(), 4);
+
+    // The standby's listener.
+    let dir = standby_dir("e2e");
+    let key = dir.join("replica.key");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&key, "0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let on = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let rx_status = packetframe_fast_path::fib::replica::shared_status();
+    let _listener = spawn_listener(
+        ListenConfig {
+            on,
+            from: "127.0.0.1".parse().unwrap(),
+            key: key.clone(),
+            dir: dir.clone(),
+            exp: exp(),
+        },
+        rx_status.clone(),
+    )
+    .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while rx_status
+        .lock()
+        .unwrap()
+        .listen
+        .as_ref()
+        .unwrap()
+        .bound
+        .is_err()
+    {
+        assert!(std::time::Instant::now() < until, "listener never bound");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    push_snapshot(
+        &PushConfig {
+            to: on,
+            key,
+            every: Duration::from_secs(300),
+        },
+        &Snapshot {
+            bytes: enc.bytes,
+            counts: enc.counts,
+            written_at_unix,
+            confirmed_at_unix: enc.confirmed_at_unix,
+            attested: enc.attested,
+            took: enc.took,
+        },
+        Duration::from_secs(10),
+    )
+    .expect("the standby keeps the push");
+
+    // The standby: an empty mirror until its route source connects.
+    let (standby, sink, status, rstatus) = standby(&dir, None);
+    assert_eq!(
+        standby
+            .run(async { standby.handle.mirror_counts().await })
+            .unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        standby
+            .run(async { standby.handle.adopt_replica().await })
+            .unwrap(),
+        AdoptOutcome::Adopted
+    );
+    // Queued behind the seed.
+    assert_eq!(
+        standby
+            .run(async { standby.handle.mirror_counts().await })
+            .unwrap(),
+        (3, 1)
+    );
+    for p in table {
+        assert!(
+            has(&standby, p),
+            "{p:?} forwards on the standby from the replica"
+        );
+    }
+    assert_eq!(
+        sink.calls()
+            .iter()
+            .filter(|c| matches!(c, SinkCall::Resolved(..)))
+            .count(),
+        4,
+        "the second tier hears the adopted routes like any install"
+    );
+    {
+        let st = status.lock().unwrap();
+        let s = st.seed.as_ref().unwrap();
+        assert!(s.from_replica && s.applied_at.is_some());
+        assert_eq!(s.unconfirmed, 4);
+        let row = st.subsystem_health(now_unix(), std::time::Instant::now());
+        assert!(
+            row.message
+                .as_deref()
+                .unwrap()
+                .starts_with("seeded 3 IPv4 + 1 IPv6 (replica "),
+            "{row:?}"
+        );
+    }
+    assert!(matches!(
+        rstatus.lock().unwrap().adoption,
+        Some(packetframe_fast_path::fib::replica::Adoption::Adopted { .. })
+    ));
+    // Once per process: a later connect does nothing.
+    assert_eq!(
+        standby
+            .run(async { standby.handle.adopt_replica().await })
+            .unwrap(),
+        AdoptOutcome::NotConfigured
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An attested replica, adopted whole, opens the same legs of a fresh
+/// VPP's seeded door that a start's attested seed opens: mirror seeded,
+/// seed whole, expiry at the replica's oldest routes plus max-age; and the
+/// session's first raise is its first epoch.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn an_adopted_attested_replica_opens_the_seeded_door_legs() {
+    use ledger::*;
+    use packetframe_common::fib::FeedSession;
+    use packetframe_fast_path::fib::programmer::AdoptOutcome;
+    use replica_support::*;
+    let dir = standby_dir("door");
+    let confirmed = now_unix() - 60;
+    place(
+        &dir,
+        &[route(quarter(0), nh_a()), route(v6_48(), nh6())],
+        confirmed,
+    );
+    let session = Arc::new(FeedSession::new());
+    let (h, _sink, status, _r) = standby(&dir, Some(session.clone()));
+    let before = session.liveness();
+    assert!(
+        !before.mirror_seeded && !before.up && before.epoch == 0,
+        "{before:?}"
+    );
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::Adopted
+    );
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (1, 1)
+    );
+    // The BGP listener raises the session at its first UPDATE.
+    session.set_up(true);
+    let l = session.liveness();
+    assert!(l.mirror_seeded && l.seed_whole && l.up, "{l:?}");
+    assert_eq!(l.epoch, 1, "the first session: the door's epoch");
+    let max_age = packetframe_common::config::ROUTE_LEDGER_DEFAULT_MAX_AGE_SECS;
+    assert_eq!(l.seed_expires_at_unix, confirmed + max_age);
+    assert!(status.lock().unwrap().seed.as_ref().unwrap().attested);
+    // The live session's first route lifts the seed's attestation block,
+    // as after a start's seed.
+    assert!(status.lock().unwrap().attestation_blocker().is_some());
+    h.run(async {
+        h.handle
+            .apply_route_event(add(quarter(0), nh_a()))
+            .await
+            .unwrap()
+    });
+    assert!(status.lock().unwrap().attestation_blocker().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only the first connect into an empty mirror adopts: never over routes
+/// a session already sent, never after a start seeded from its own
+/// ledger, and with no replica held, nothing. The resolver's own routes
+/// do not count as the mirror's.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_replica_is_adopted_only_at_the_first_connect_into_an_empty_mirror() {
+    use ledger::*;
+    use packetframe_fast_path::fib::programmer::AdoptOutcome;
+    use replica_support::*;
+    let replica_routes = [route(quarter(0), nh_a()), route(quarter(1), nh_a())];
+
+    // A session already sent a route.
+    let dir = standby_dir("not-empty");
+    place(&dir, &replica_routes, now_unix());
+    let (h, _sink, _st, rstatus) = standby(&dir, None);
+    h.run(async {
+        h.handle
+            .apply_route_event(add(quarter(3), nh_b()))
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::NotAdopted("mirror-not-empty")
+    );
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (1, 0)
+    );
+    assert!(matches!(
+        &rstatus.lock().unwrap().adoption,
+        Some(packetframe_fast_path::fib::replica::Adoption::NotAdopted {
+            code: "mirror-not-empty",
+            ..
+        })
+    ));
+    drop(h);
+
+    // A session ended with a GC that left nothing: still not the first.
+    let (h, _sink, _st, _r) = standby(&dir, None);
+    h.run(async {
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::NotAdopted("mirror-not-empty")
+    );
+    drop(h);
+
+    // The start seeded from its own ledger.
+    let (a, _r) = adopter(&dir);
+    let (h, _sink, _st) = ProgrammerHarness::seeded_with(
+        Some(ledger(&[route(quarter(2), nh_a())], now_unix())),
+        None,
+        None,
+        SeedWrites::Batched,
+        Some(a),
+    );
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::NotAdopted("seeded-at-start")
+    );
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (1, 0)
+    );
+    drop(h);
+
+    // The resolver's local-prefix route is no session's: adopted.
+    let (h, _sink, _st, _r) = standby(&dir, None);
+    h.run(async {
+        h.handle
+            .apply_route_event(RouteEvent::Add {
+                peer_id: PeerId::local_arp(1),
+                prefix: IpPrefix::V4 {
+                    addr: [192, 0, 2, 99],
+                    prefix_len: 32,
+                },
+                nexthops: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))],
+                path_id: None,
+                local_pref: None,
+                origin_asn: None,
+            })
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::Adopted
+    );
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (3, 0)
+    );
+    drop(h);
+
+    // No replica: refused by name, and the mirror loads cold.
+    let empty = standby_dir("none");
+    let (h, _sink, st, rstatus) = standby(&empty, None);
+    assert_eq!(
+        h.run(async { h.handle.adopt_replica().await }).unwrap(),
+        AdoptOutcome::NotAdopted("missing")
+    );
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (0, 0)
+    );
+    assert!(st.lock().unwrap().seed.is_none());
+    assert!(rstatus.lock().unwrap().adoption.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty);
+}
+
+/// A replica adopted at the connect seeds ahead of every route the
+/// session then sends, as a start's seed does: a live advertisement
+/// queued right behind the adoption replaces the seeded copy, and the GC
+/// keeps exactly what the session re-advertised.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_route_event_never_overtakes_an_adopted_replica() {
+    use ledger::*;
+    use replica_support::*;
+    let prefixes: Vec<IpPrefix> = many_v6_64s(10_000);
+    let routes: Vec<_> = prefixes.iter().map(|p| route(*p, nh6())).collect();
+    let dir = standby_dir("order");
+    place(&dir, &routes, now_unix());
+    let (h, sink, _st, _r) = standby(&dir, None);
+    let last = *prefixes.last().unwrap();
+    let live_nh = IpAddr::V6("2001:db8::2".parse().unwrap());
+    h.run(async {
+        // As the BGP listener does at the handshake: queued, not awaited.
+        h.handle.queue_adopt_replica().await.unwrap();
+        h.handle
+            .apply_route_event(add(last, live_nh))
+            .await
+            .unwrap();
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (0, 1)
+    );
+    let last_word = sink
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| matches!(c, SinkCall::Resolved(p, _) | SinkCall::Withdrawn(p) if *p == last));
+    assert_eq!(last_word, Some(SinkCall::Resolved(last, vec![live_nh])));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A periodic snapshot is one moment of the mirror in command order: the
+/// routes queued before it are all in it, the ones queued after it none.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_replica_snapshot_is_one_moment_of_the_mirror() {
+    use ledger::*;
+    use packetframe_fast_path::fib::route_ledger::RouteLedger;
+    let (h, _sink, _st) = ProgrammerHarness::with_seed(None);
+    let before = many_v6_64s(3_000);
+    let after: Vec<IpPrefix> = (0..3_000u32)
+        .map(|i| {
+            let mut a = v6("2001:db8:d::");
+            a[6..8].copy_from_slice(&(i as u16).to_be_bytes());
+            IpPrefix::V6 {
+                addr: a,
+                prefix_len: 64,
+            }
+        })
+        .collect();
+    let enc = h.run(async {
+        for p in &before {
+            h.handle.queue_route_event(add(*p, nh6())).await.unwrap();
+        }
+        let snap = h.handle.encode_ledger(IDENTITY.into(), now_unix());
+        let later = async {
+            for p in &after {
+                h.handle.queue_route_event(add(*p, nh6())).await.unwrap();
+            }
+        };
+        let (snap, ()) = tokio::join!(snap, later);
+        snap.expect("snapshot")
+    });
+    let decoded = RouteLedger::decode(enc.bytes).unwrap();
+    let mut got: Vec<IpPrefix> = decoded.routes().map(|r| r.prefix).collect();
+    got.sort_by_key(|p| format!("{p:?}"));
+    let mut want = before.clone();
+    want.sort_by_key(|p| format!("{p:?}"));
+    assert_eq!(got, want);
+    assert_eq!(
+        h.run(async { h.handle.mirror_counts().await }).unwrap(),
+        (0, 6_000)
     );
 }

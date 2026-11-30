@@ -12,6 +12,7 @@ how to roll back to the kernel-FIB path if something goes wrong.
 - [Connected fast-path (v0.2.1)](#connected-fast-path-v021)
 - [WAN egress](#wan-egress)
 - [Restarts: the route ledger](#restarts-the-route-ledger)
+- [Replicating the ledger to a standby](#replicating-the-ledger-to-a-standby)
 - [Cutover and rollback](#cutover-and-rollback)
 - [Triage by symptom](#triage-by-symptom)
 - [Resolved items](#resolved-items)
@@ -1865,6 +1866,241 @@ vpp-offload section, so such a box had no restart that seeds.
   running packetframe sweeps the mirror at its early End-of-RIB (the
   known limitation under [graceful
   restart](#graceful-restart-on-the-feed-session)).
+
+## Replicating the ledger to a standby
+
+### The problem
+
+In an HA pair the standby gateway runs PacketFrame (and VPP) the whole
+time, but it has no route source while it is passive: the platform runs
+no routing daemon there and keeps its WAN ports down. At a failover the
+platform brings the WAN up and starts the routing daemon, the route
+source connects to the standby's PacketFrame, and the whole table loads
+cold from the transits: on a full table, about 15 minutes.
+
+A rebooted box already avoids that: its route ledger seeds the mirror at
+the start, and vpp-offload's [seeded fresh
+door](vpp-offload.md#a-fresh-vpp-and-a-seeded-mirror) steers on an
+attested seed before the upstreams send End-of-RIB. A standby that has
+run for days has no ledger fresh enough to use, and a ledger is read
+only at a start. Nothing an operator can do outside PacketFrame closes
+that gap: a clean stop is the only time the primary writes a ledger, and
+restarting the standby at the failover would re-attach everything at the
+worst moment (and a hook on the platform's VRRP daemon is not durable on
+it). So the primary sends the standby a ledger every few minutes, and
+the standby seeds from the newest one when its route source first
+connects, exactly as a start seeds from its own.
+
+### Configuring it
+
+Both directives live in the fast-path block, are off by default, and are
+read at start. Give both boxes both lines, each pointing at the other:
+whichever box is primary pushes, and the standby keeps and adopts. A
+passive box has nothing to push (its mirror holds no route-source
+route); its row says so, and that is not a failure.
+
+```
+# on box A (198.51.100.1), its peer B is 198.51.100.2; mirrored on B
+route-ledger-replica push 198.51.100.2:7179 key /etc/packetframe/replica.key every 300
+route-ledger-replica listen 198.51.100.1:7179 from 198.51.100.2 key /etc/packetframe/replica.key dir /run/packetframe/replica
+```
+
+- `push <addr>:<port>`: the other box's HA-link address. `every`
+  60..=3600 seconds, default 300, and below `route-ledger max-age`.
+- `listen <addr>:<port>`: this box's HA-link address, never the
+  wildcard. `from`: the only address that may push; every other
+  connection is closed unread.
+- `key`: the same secret on both boxes, at least 32 bytes (for example
+  `openssl rand -hex 32 > replica.key`), mode 0600, owned by root, in a
+  directory only root can write. Re-read at every push and connection, so
+  rotating it needs no restart (pushes fail until both boxes hold the
+  new one).
+- `dir`: where the standby keeps the one replica,
+  `fast-path-route-ledger.replica.bin`. Put it on tmpfs (`/run/...`): it
+  is rewritten every interval (~19 MB on a full table), which tmpfs takes
+  without flash wear, and it survives a PacketFrame restart, which is
+  all it needs to.
+
+The config check refuses either line without `forwarding-mode
+packetframe-fib`, a `route-source` and `route-ledger on`, a second
+`push` or `listen` line, and an `every` at or past `max-age`.
+
+### The primary's side
+
+Every `every` seconds (the first a minute after the start) a thread asks
+the programmer for the same record a clean stop writes: the mirror's
+route-source advertisements, the route source's identity, when its oldest
+routes were last confirmed, and whether the completeness authority
+vouched for it, under which scope. The snapshot is a programmer command,
+so it is one moment of the mirror in command order: no route event lands
+halfway through it. It holds the programmer for the encode (about 340 ms
+for 1.35M routes on a VM; time it on the gateway), during which route
+events queue, as they do behind any walk. XDP keeps forwarding, and the
+BGP session's keepalives run on their own thread. Everything else (the
+key, the MAC, the transfer) runs on the pusher's own thread. A snapshot
+that waits more than 30 s behind a walk is skipped until the next
+interval.
+
+A clean stop pushes the ledger it just wrote, within 5 s after the
+ledger's own budget; past that the stop goes on and the standby keeps
+what it had.
+
+**Transport.** One TCP connection per push, built into PacketFrame
+rather than rsync or scp over SSH: those would need a root SSH key on
+the primary that opens a root shell on the standby, a known-hosts
+entry, and a timer or script outside PacketFrame, which the platform does
+not keep across firmware upgrades. The push needs one shared secret and
+can do nothing but offer a ledger, which is then judged like any other.
+
+1. The standby greets with a fresh 32-byte random nonce.
+2. The primary sends its clock, the record's length, the record, and
+   HMAC-SHA256 over the nonce and all of that under the shared key.
+3. The standby verifies the MAC, judges the record, and answers kept or
+   rejected with its reason, which the primary reports.
+
+The nonce makes a captured push useless on any later connection, and the
+MAC covers the length and the clock as well as the record. The channel
+is not encrypted: the record is the routing table the box forwards on.
+Bounds: the length is checked before a byte is read (256 MiB at most; a
+full table is ~19 MB), each read and write has a 15 s timeout, a whole
+push 120 s, connections are served one at a time, and a connection that
+kept nothing costs 2 s before the next is accepted.
+
+### The standby's side
+
+**Receiving.** A push is kept only if it passes every check a start
+makes of its own ledger, as of its arrival: an intact record of a format
+this build reads, for the same route source (identity and BGP peer id),
+oldest routes within `max-age`, under `forwarding-mode packetframe-fib`.
+Its attestation counts only under the standby's own `integrity-authority`
+scope, as a start's does. On top of those, the two boxes' clocks must
+agree within 60 s (`clock-skew`), or the record's age cannot be read
+here. A kept push replaces the previous one atomically (temp file, fsync,
+rename), so a reader sees the old replica or the new one, never part of
+either. A rejected one leaves the previous one in place.
+
+**Adopting.** When the route source's session is established for the
+first time in this process (BGP: the OPEN exchange; BMP: the Initiation
+message), before any of its routes is dispatched, the programmer reads
+the replica back with the ledger's provenance checks (the file and `dir`
+must be root's own and closed to others), judges it again as of now, and
+if it passes and the mirror holds no route-source route, seeds from it
+exactly as a start seeds: unseen, longest prefix first, ahead of every
+route the session then sends, with the second tier hearing every seeded
+route. From there it is an ordinary seed: the replay confirms it, the
+first `InitiationComplete` removes what the route source no longer has,
+and with `integrity-authority frr` that GC waits for the upstreams
+([the held GC](#the-gc-over-earlier-routes-waits-for-frrs-upstreams)).
+The replica is not consumed; the next push replaces it.
+
+Adoption is at the session's establishment rather than at its first
+route because FRR in restart mode holds its first UPDATE back for
+`select-defer-time`; the eBPF tier forwards on the replica meanwhile.
+
+It is decided once per process, at the first connect, and refused by
+name:
+
+| `reason` | When |
+|---|---|
+| `mirror-not-empty` | The route source had already sent this process routes (a session before this one) |
+| `seeded-at-start` | This start seeded from its own route ledger, which is this box's own table |
+| `missing` | No replica kept |
+| `too-old`, `identity`, `peer-id`, `clock`, `corrupt`, `format-version`, `untrusted`, `unreadable`, `too-large` | As for a start's ledger ([the table above](#what-the-next-start-does-with-it)); the replica is left in place |
+
+The resolver's own routes (`local-prefix`, `fallback-default`) are not
+route-source routes and do not count against an empty mirror.
+
+### With vpp-offload on the standby
+
+The seeded door needs `require-table-complete on` and a completeness
+authority, as after a reboot. With them, a fresh VPP's convergence on a
+passive standby holds in its fresh-resync hold (`Syncing`) on an empty
+mirror: the authority cannot attest a table that is not there, the
+phase deadline is extended while it waits, and no port steers. At the
+failover:
+
+1. The route source connects; the replica is adopted and seeds the
+   mirror, and VPP loads it as the seed lands. The feed is marked seeded
+   before the session's first UPDATE raises it.
+2. The first UPDATE raises the session: its first epoch. An attested
+   replica applied in full is a whole seed, with the same expiry a
+   start's would have (its oldest routes plus `max-age`).
+3. Once the authority's only objection is upstreams still loading and
+   VPP holds the whole mirror, the seeded fresh door releases the hold;
+   verify and the first steer follow as after a reboot.
+
+An unattested replica (no authority on the primary, a scope that
+differs, or a push taken during a cold load) still seeds the eBPF tier,
+but the door waits for the authority as before.
+
+### Risks, and what bounds each
+
+- **A replica from before a large topology change.** It forwards like
+  any seed until the replay replaces it: never past `max-age` after its
+  oldest routes were confirmed, which the adoption checks and the held GC
+  enforces. With pushes every 5 minutes it is at most about 5 minutes old
+  at a failover, plus the upstreams' load. Lower `max-age` to tighten it.
+- **A replica written mid-update.** The snapshot is one moment in
+  command order on the primary, and the receive is atomic on the
+  standby; a push cut off anywhere is not kept. A table caught partway
+  through a cold load on the primary is kept unattested and does not open
+  the door.
+- **Split brain** (both boxes master; VRRP's problem). Each box's mirror
+  then holds routes from its own session, so neither adopts: adoption
+  needs a mirror no route source has spoken to. Pushes in both
+  directions are kept and never used.
+- **Clock skew.** Refused at 60 s (`clock-skew`), with the skew in the
+  journal and the event; fix NTP on both boxes.
+- **A box that fails back and over again.** After a fail-back the old
+  standby keeps the mirror its last session left (as after any session
+  loss), so a later takeover in the same process is `mirror-not-empty`
+  and loads as a reconnect does. Restarting PacketFrame on a box that
+  has just become standby again clears that.
+- **The key.** Whoever holds it can offer routes; they are still judged
+  like any ledger (route source, age, format). Keep it root's alone on
+  both boxes.
+- **Disk wear.** `dir` on tmpfs costs RAM (one record) and no flash.
+- **The primary's programmer.** One encode per interval, as above.
+
+### What you see
+
+```
+route-ledger replica pushed; the standby kept it  to=198.51.100.2:7179 prefixes_v4=... bytes=... snapshot_ms=... transfer_ms=... attested=true
+route-ledger replica received and kept: the route source's first connect seeds from it  age_secs=... attested=true skew_secs=0
+the route source connected for the first time to an empty mirror: seeding it from the route-ledger replica before its first route
+route mirror seeded from the route ledger: ...  origin=replica
+```
+
+The `route-ledger-replica` status row, one part per configured role:
+`push to <addr>: kept 2m ago, N IPv4 + M IPv6, attested` (or `failing
+(<age> ago): <why>`, or on the passive box `nothing to push`), `listen on <addr> from <addr>: holding N IPv4 + M
+IPv6, 3m old, attested` (or `no replica yet`, `; last push rejected
+(<age> ago): <why>`, `, past max-age: would load cold`), and once the
+route source has connected `adopted at the route source's first connect`
+or `not adopted: <why>`. Degraded while pushes fail or the listener
+cannot bind, and on a standby still waiting for its route source, while
+the latest push was rejected or the replica is too old to adopt: each
+means a failover would load cold. A box pushing its own table, or past
+its one adoption, has no use for the replica and only reports its age.
+The
+`route-ledger` row reads `seeded N IPv4 + M IPv6 (replica … old` after an
+adoption.
+
+Events: `route_ledger_replica_push` and `route_ledger_replica_receive`
+(`ok`, and `reason` when false; only on a change, not every interval),
+`route_ledger_replica_adoption` (`adopted`, `reason`), and
+`route_ledger_seeded` with `origin: replica`. Textfile gauges:
+
+```
+packetframe_fib_route_ledger_replica_pushes_total{module="fast-path",outcome="kept|failed"}
+packetframe_fib_route_ledger_replica_last_push_age_seconds{module="fast-path"}
+packetframe_fib_route_ledger_replica_received_total{module="fast-path",outcome="kept|rejected"}
+packetframe_fib_route_ledger_replica_age_seconds{module="fast-path"}   # the held replica's oldest routes
+packetframe_fib_route_ledger_replica_adopted{module="fast-path"}        # 1 adopted, 0 not
+```
+
+**Turning it off.** Remove the lines and restart. The standby's mirror
+then loads cold at a failover, as before.
 
 ## Cutover and rollback
 

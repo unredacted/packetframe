@@ -642,6 +642,18 @@ pub enum ModuleDirective {
         spec: RouteLedgerSpec,
         line: usize,
     },
+    /// `route-ledger-replica push <addr>:<port> key <path> [every <s>]`
+    /// or `route-ledger-replica listen <addr>:<port> from <ip> key <path>
+    /// dir <path>`: replicate the route ledger to an HA standby, which
+    /// adopts it when its route source first connects. Absent ⇒ off. At
+    /// most one `push` and one `listen` per section; both on one box is
+    /// the symmetric HA pair. Read at start. See
+    /// `docs/runbooks/packetframe-fib.md`, "Replicating the ledger to a
+    /// standby".
+    RouteLedgerReplica {
+        spec: RouteLedgerReplicaSpec,
+        line: usize,
+    },
     /// `coalesce [rx-usecs <n>] [rx-frames <n>] [tx-usecs <n>]
     /// [tx-frames <n>]` — NIC interrupt coalescing applied to every
     /// interface this module attaches (never to one it does not), via
@@ -1518,6 +1530,47 @@ impl Default for RouteLedgerSpec {
     }
 }
 
+/// Default for `route-ledger-replica push ... every`: five minutes, so a
+/// standby's replica is at most that old at a failover, well inside the
+/// default `max-age` (30 minutes) with the upstreams' reload still to
+/// come.
+pub const ROUTE_LEDGER_REPLICA_DEFAULT_EVERY_SECS: u64 = 300;
+
+/// Allowed range for `route-ledger-replica push ... every`. A minute up:
+/// each push holds the programmer for one snapshot of the mirror. An
+/// hour down: past that a replica is older than most `max-age` settings
+/// before the next one lands.
+pub const ROUTE_LEDGER_REPLICA_EVERY_SECS: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// One `route-ledger-replica` line, resolved.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub enum RouteLedgerReplicaSpec {
+    /// The running daemon snapshots its route mirror every `every_secs`
+    /// and pushes it to the standby at `to`, authenticated with the
+    /// shared key in `key`.
+    Push {
+        to: std::net::SocketAddr,
+        key: PathBuf,
+        every_secs: u64,
+    },
+    /// Accept pushes on `on` from `from` only, authenticated with the key
+    /// in `key`, and keep the newest one that passes the seed checks in
+    /// `dir`. Adopted when the route source first connects to an empty
+    /// mirror.
+    Listen {
+        on: std::net::SocketAddr,
+        from: IpAddr,
+        key: PathBuf,
+        dir: PathBuf,
+    },
+}
+
+impl RouteLedgerReplicaSpec {
+    fn is_push(&self) -> bool {
+        matches!(self, RouteLedgerReplicaSpec::Push { .. })
+    }
+}
+
 /// One `fib-*-max-entries` directive. Parsed but not runtime-applied
 /// see the doc on [`ModuleDirective::FibSize`].
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -2202,6 +2255,59 @@ impl Config {
         self.validate_interfaces_in(Path::new("/sys/class/net"))
     }
 
+    /// `route-ledger-replica` replicates what the route ledger holds and
+    /// seeds as the ledger seeds, so it needs what the ledger needs: the
+    /// PacketFrame FIB, a route source, and the ledger on. A push interval
+    /// at or past `max-age` would leave the standby's replica too old to
+    /// adopt for most of every interval.
+    fn validate_route_ledger_replica(fp: &ModuleSection) -> Result<(), ConfigError> {
+        let mut replicas = fp.directives.iter().filter_map(|d| match d {
+            ModuleDirective::RouteLedgerReplica { spec, line } => Some((spec, *line)),
+            _ => None,
+        });
+        let Some((_, first_line)) = replicas.clone().next() else {
+            return Ok(());
+        };
+        let mode = fp.directives.iter().find_map(|d| match d {
+            ModuleDirective::ForwardingMode(f) => Some(*f),
+            _ => None,
+        });
+        let source = fp
+            .directives
+            .iter()
+            .any(|d| matches!(d, ModuleDirective::RouteSource(_)));
+        let ledger = fp
+            .directives
+            .iter()
+            .find_map(|d| match d {
+                ModuleDirective::RouteLedger { spec, .. } => Some(*spec),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if mode != Some(ForwardingMode::PacketframeFib) || !source || !ledger.enabled {
+            return Err(ConfigError::parse(
+                first_line,
+                "`route-ledger-replica` needs `forwarding-mode packetframe-fib`, a `route-source \
+                 bgp|bmp` and `route-ledger on` (the default): it replicates the route ledger, \
+                 and only that combination writes or seeds one",
+            ));
+        }
+        if let Some((_, line)) = replicas.find(|(s, _)| {
+            matches!(s, RouteLedgerReplicaSpec::Push { every_secs, .. } if *every_secs >= ledger.max_age_secs)
+        }) {
+            return Err(ConfigError::parse(
+                line,
+                format!(
+                    "`route-ledger-replica push ... every` must be shorter than `route-ledger \
+                     max-age` ({} s): a replica older than max-age is refused, so the standby \
+                     would hold none for most of each interval",
+                    ledger.max_age_secs
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Cross-directive checks for `module fast-path` alone.
     ///
     /// Separate from [`Self::validate_vpp_offload`] because that one
@@ -2276,6 +2382,8 @@ impl Config {
                 ));
             }
         }
+
+        Self::validate_route_ledger_replica(fp)?;
 
         let frr = fp.directives.iter().find_map(|d| match d {
             ModuleDirective::IntegrityAuthority(IntegrityAuthoritySpec::Frr {
@@ -4619,6 +4727,28 @@ fn parse(input: &str) -> Result<Config, ConfigError> {
                             ));
                         }
                     }
+                    // One standby to push to and one place to listen: a
+                    // second line of either would be a second replica,
+                    // and the standby keeps one.
+                    if let ModuleDirective::RouteLedgerReplica { spec, .. } = &d {
+                        if let Some(prev) = modules[i].directives.iter().find_map(|e| match e {
+                            ModuleDirective::RouteLedgerReplica { spec: s, line }
+                                if s.is_push() == spec.is_push() =>
+                            {
+                                Some(*line)
+                            }
+                            _ => None,
+                        }) {
+                            let role = if spec.is_push() { "push" } else { "listen" };
+                            return Err(ConfigError::parse(
+                                line,
+                                format!(
+                                    "duplicate `route-ledger-replica {role}` (first on line \
+                                     {prev})"
+                                ),
+                            ));
+                        }
+                    }
                     // One rule set per section: a second line would
                     // raise the question of whether its keep list
                     // applies to the first line's sources, and the
@@ -5410,6 +5540,7 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
             Ok(ModuleDirective::FibCache(on))
         }
         "route-ledger" => parse_route_ledger(line, rest),
+        "route-ledger-replica" => parse_route_ledger_replica(line, rest),
         "coalesce" => parse_coalesce(line, rest),
         "bridge-resolve" => parse_single_arg(line, rest, "bridge-resolve", |t| {
             let v: ToggleAutoOnOff = t.parse().map_err(|e: String| e)?;
@@ -6584,6 +6715,119 @@ fn parse_route_ledger<'a>(
         spec.max_age_secs = secs;
     }
     Ok(ModuleDirective::RouteLedger { spec, line })
+}
+
+/// `route-ledger-replica push <addr>:<port> key <path> [every <seconds>]`
+/// or `route-ledger-replica listen <addr>:<port> from <ip> key <path> dir
+/// <path>`. Keywords in any order after the address, each once.
+fn parse_route_ledger_replica<'a>(
+    line: usize,
+    mut rest: impl Iterator<Item = &'a str>,
+) -> Result<ModuleDirective, ConfigError> {
+    const USAGE: &str = "form: `route-ledger-replica push <addr>:<port> key <path> [every \
+                         <seconds>]` or `route-ledger-replica listen <addr>:<port> from <ip> key \
+                         <path> dir <path>`";
+    let err =
+        |msg: String| ConfigError::parse(line, format!("route-ledger-replica: {msg} ({USAGE})"));
+    let role = rest
+        .next()
+        .ok_or_else(|| err("requires push or listen".into()))?;
+    let push = match role {
+        "push" => true,
+        "listen" => false,
+        other => return Err(err(format!("expects push or listen, got `{other}`"))),
+    };
+    let addr_tok = rest
+        .next()
+        .ok_or_else(|| err(format!("`{role}` requires <addr>:<port>")))?;
+    let addr: std::net::SocketAddr = addr_tok.parse().map_err(|_| {
+        err(format!(
+            "`{addr_tok}` is not <addr>:<port> (an IPv6 address goes in brackets: \
+             `[2001:db8::1]:7179`)"
+        ))
+    })?;
+    if addr.port() == 0 {
+        return Err(err("port 0 is not a port".into()));
+    }
+    if addr.ip().is_unspecified() {
+        return Err(err(format!(
+            "`{addr_tok}`: give the HA link's own address, not the wildcard"
+        )));
+    }
+    let abs = |key: &str, tok: &str| -> Result<PathBuf, ConfigError> {
+        let p = PathBuf::from(tok);
+        if !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(err(format!(
+                "`{key}` needs an absolute path without `..`, got `{tok}`"
+            )));
+        }
+        Ok(p)
+    };
+    let (mut key, mut every, mut from, mut dir) = (None, None, None, None);
+    while let Some(k) = rest.next() {
+        let v = rest
+            .next()
+            .ok_or_else(|| err(format!("`{k}` requires a value")))?;
+        let dup = |seen: bool| {
+            if seen {
+                Err(err(format!("`{k}` given twice")))
+            } else {
+                Ok(())
+            }
+        };
+        match (k, push) {
+            ("key", _) => {
+                dup(key.is_some())?;
+                key = Some(abs(k, v)?);
+            }
+            ("every", true) => {
+                dup(every.is_some())?;
+                let secs: u64 = v
+                    .parse()
+                    .map_err(|_| err(format!("`every` expects whole seconds, got `{v}`")))?;
+                if !ROUTE_LEDGER_REPLICA_EVERY_SECS.contains(&secs) {
+                    return Err(err(format!(
+                        "`every {secs}` out of range [{}, {}] seconds",
+                        ROUTE_LEDGER_REPLICA_EVERY_SECS.start(),
+                        ROUTE_LEDGER_REPLICA_EVERY_SECS.end()
+                    )));
+                }
+                every = Some(secs);
+            }
+            ("from", false) => {
+                dup(from.is_some())?;
+                let ip: IpAddr = v
+                    .parse()
+                    .map_err(|_| err(format!("`from` expects an IP address, got `{v}`")))?;
+                from = Some(ip);
+            }
+            ("dir", false) => {
+                dup(dir.is_some())?;
+                dir = Some(abs(k, v)?);
+            }
+            (other, _) => {
+                return Err(err(format!("`{role}` takes no parameter `{other}`")));
+            }
+        }
+    }
+    let key = key.ok_or_else(|| err(format!("`{role}` requires `key <path>`")))?;
+    let spec = if push {
+        RouteLedgerReplicaSpec::Push {
+            to: addr,
+            key,
+            every_secs: every.unwrap_or(ROUTE_LEDGER_REPLICA_DEFAULT_EVERY_SECS),
+        }
+    } else {
+        RouteLedgerReplicaSpec::Listen {
+            on: addr,
+            from: from.ok_or_else(|| {
+                err("`listen` requires `from <ip>`: only the other box may push".into())
+            })?,
+            key,
+            dir: dir.ok_or_else(|| err("`listen` requires `dir <path>`".into()))?,
+        }
+    };
+    Ok(ModuleDirective::RouteLedgerReplica { spec, line })
 }
 
 fn parse_coalesce<'a>(
@@ -9969,6 +10213,138 @@ module vpp-offload
             }
             other => panic!("expected Parse, got {other:?}"),
         }
+    }
+
+    const REPLICA_BASE: &str = "\
+module fast-path
+  attach eth2 generic
+  forwarding-mode packetframe-fib
+  route-source bgp 127.0.0.1:1179 local-as 65000 peer-as 65000
+";
+
+    fn replicas_of(lines: &str) -> Result<Vec<RouteLedgerReplicaSpec>, String> {
+        let c = Config::parse(&format!("{REPLICA_BASE}{lines}")).map_err(|e| e.to_string())?;
+        c.validate_fast_path().map_err(|e| e.to_string())?;
+        Ok(c.modules[0]
+            .directives
+            .iter()
+            .filter_map(|d| match d {
+                ModuleDirective::RouteLedgerReplica { spec, .. } => Some(spec.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[test]
+    fn route_ledger_replica_parses_both_roles() {
+        let got = replicas_of(
+            "  route-ledger-replica push 198.51.100.2:7179 key /etc/pf/replica.key\n  \
+             route-ledger-replica listen [2001:db8::1]:7179 from 2001:db8::2 dir \
+             /run/pf/replica key /etc/pf/replica.key\n",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                RouteLedgerReplicaSpec::Push {
+                    to: "198.51.100.2:7179".parse().unwrap(),
+                    key: "/etc/pf/replica.key".into(),
+                    every_secs: ROUTE_LEDGER_REPLICA_DEFAULT_EVERY_SECS,
+                },
+                RouteLedgerReplicaSpec::Listen {
+                    on: "[2001:db8::1]:7179".parse().unwrap(),
+                    from: "2001:db8::2".parse().unwrap(),
+                    key: "/etc/pf/replica.key".into(),
+                    dir: "/run/pf/replica".into(),
+                },
+            ]
+        );
+        let every =
+            replicas_of("  route-ledger-replica push 198.51.100.2:7179 every 60 key /etc/pf/k\n")
+                .unwrap();
+        assert!(matches!(
+            every[0],
+            RouteLedgerReplicaSpec::Push { every_secs: 60, .. }
+        ));
+        // Absent: nothing replicates.
+        assert!(replicas_of("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_ledger_replica_refuses_malformed_lines() {
+        for (line, want) in [
+            ("route-ledger-replica", "requires push or listen"),
+            ("route-ledger-replica send 198.51.100.2:7179 key /k", "expects push or listen"),
+            ("route-ledger-replica push", "requires <addr>:<port>"),
+            ("route-ledger-replica push 198.51.100.2 key /k", "is not <addr>:<port>"),
+            ("route-ledger-replica push 2001:db8::1:7179 key /k", "is not <addr>:<port>"),
+            ("route-ledger-replica push 198.51.100.2:0 key /k", "port 0"),
+            ("route-ledger-replica push 0.0.0.0:7179 key /k", "not the wildcard"),
+            ("route-ledger-replica push 198.51.100.2:7179", "requires `key <path>`"),
+            ("route-ledger-replica push 198.51.100.2:7179 key k", "absolute path"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /a/../k", "absolute path"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /k key /j", "given twice"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /k every 59", "out of range"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /k every 3601", "out of range"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /k every x", "whole seconds"),
+            ("route-ledger-replica push 198.51.100.2:7179 key /k from 198.51.100.1", "no parameter `from`"),
+            ("route-ledger-replica push 198.51.100.2:7179 key", "requires a value"),
+            ("route-ledger-replica listen 198.51.100.1:7179 key /k dir /d", "requires `from <ip>`"),
+            ("route-ledger-replica listen 198.51.100.1:7179 from 198.51.100.2 key /k", "requires `dir <path>`"),
+            ("route-ledger-replica listen 198.51.100.1:7179 from x key /k dir /d", "expects an IP"),
+            ("route-ledger-replica listen 198.51.100.1:7179 from 198.51.100.2 key /k dir /d every 60", "no parameter `every`"),
+        ] {
+            let e = replicas_of(&format!("  {line}\n")).unwrap_err();
+            assert!(e.contains(want), "{line}: {e}");
+        }
+    }
+
+    #[test]
+    fn route_ledger_replica_takes_one_line_per_role() {
+        let push = "  route-ledger-replica push 198.51.100.2:7179 key /k\n";
+        let listen =
+            "  route-ledger-replica listen 198.51.100.1:7179 from 198.51.100.2 key /k dir /d\n";
+        assert_eq!(replicas_of(&format!("{push}{listen}")).unwrap().len(), 2);
+        let e = replicas_of(&format!("{push}{push}")).unwrap_err();
+        assert!(e.contains("duplicate `route-ledger-replica push`"), "{e}");
+        let e = replicas_of(&format!("{listen}{listen}")).unwrap_err();
+        assert!(e.contains("duplicate `route-ledger-replica listen`"), "{e}");
+    }
+
+    #[test]
+    fn route_ledger_replica_needs_what_the_ledger_needs() {
+        let push = "  route-ledger-replica push 198.51.100.2:7179 key /k\n";
+        for bad in [
+            format!("module fast-path\n  attach eth2 generic\n{push}"),
+            format!(
+                "module fast-path\n  attach eth2 generic\n  forwarding-mode compare\n  \
+                 route-source bgp 127.0.0.1:1179 local-as 65000 peer-as 65000\n{push}"
+            ),
+            format!(
+                "module fast-path\n  attach eth2 generic\n  forwarding-mode packetframe-fib\n{push}"
+            ),
+            format!("{REPLICA_BASE}  route-ledger off\n{push}"),
+        ] {
+            let e = Config::parse(&bad)
+                .unwrap()
+                .validate_fast_path()
+                .unwrap_err();
+            assert!(
+                format!("{e}").contains("needs `forwarding-mode packetframe-fib`"),
+                "{e}"
+            );
+        }
+        // The interval must leave the replica young enough to adopt.
+        let e = replicas_of(
+            "  route-ledger on max-age 300\n  route-ledger-replica push 198.51.100.2:7179 key /k\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("shorter than `route-ledger max-age`"), "{e}");
+        replicas_of(
+            "  route-ledger on max-age 300\n  route-ledger-replica push 198.51.100.2:7179 key /k \
+             every 120\n",
+        )
+        .unwrap();
     }
 
     #[test]

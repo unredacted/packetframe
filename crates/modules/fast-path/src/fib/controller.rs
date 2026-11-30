@@ -290,6 +290,13 @@ pub struct RouteController {
     /// What the neighbour resolver publishes about itself; read by the
     /// `neigh-resolver` health row and the metrics.
     neigh_status: SharedResolverStatus,
+    /// `route-ledger-replica`'s threads: stopped before the runtime goes.
+    replica_workers: Vec<crate::fib::replica::Worker>,
+    /// `route-ledger-replica push`, for the push a clean stop makes.
+    replica_push: Option<(
+        crate::fib::replica::PushConfig,
+        crate::fib::replica::SharedReplicaStatus,
+    )>,
 }
 
 /// The route ledger, for [`RouteController::start`]: the seed a start
@@ -303,6 +310,20 @@ pub struct LedgerWiring {
     /// `dry-run`'s gate: the programmer lets an `until-seeded` hold go when
     /// the mirror is whole ([`crate::dry_run_gate`]). `None` in harnesses.
     pub dry_run: Option<crate::dry_run_gate::DryRunGate>,
+    /// `route-ledger-replica`. Default: neither role.
+    pub replica: ReplicaWiring,
+}
+
+/// `route-ledger-replica`, for [`RouteController::start`]
+/// ([`crate::fib::replica`]).
+#[derive(Default)]
+pub struct ReplicaWiring {
+    /// `push`: snapshot the mirror every interval and push it.
+    pub push: Option<crate::fib::replica::PushConfig>,
+    /// `listen`: keep pushes, and adopt the kept one at the route
+    /// source's first connect.
+    pub listen: Option<crate::fib::replica::ListenConfig>,
+    pub status: Option<crate::fib::replica::SharedReplicaStatus>,
 }
 
 /// What a preserving stop did with the ledger, for the caller's log and
@@ -398,6 +419,7 @@ impl RouteController {
             status: ledger_status,
             identity: ledger_identity,
             dry_run,
+            replica,
         } = ledger;
         let RouteFeed {
             source: route_source,
@@ -500,6 +522,15 @@ impl RouteController {
                      hold will not end on its own (a reload with `dry-run off` ends it)"
                 ),
             }
+        }
+        // The standby's replica, adopted at the route source's first
+        // connect if the mirror is still empty then.
+        if let (Some(l), Some(status)) = (&replica.listen, &replica.status) {
+            programmer.set_replica_adopter(crate::fib::replica::Adopter {
+                path: l.path(),
+                exp: l.exp.clone(),
+                status: status.clone(),
+            });
         }
         if let Some(seed) = seed {
             programmer.set_seed(seed);
@@ -852,6 +883,32 @@ impl RouteController {
             }
         }
 
+        let mut replica_workers = Vec::new();
+        if let (Some(l), Some(status)) = (replica.listen, &replica.status) {
+            match crate::fib::replica::spawn_listener(l, status.clone()) {
+                Ok(w) => replica_workers.push(w),
+                Err(e) => {
+                    tracing::error!(error = %e, "route-ledger replica listener thread could not start")
+                }
+            }
+        }
+        let mut replica_push = None;
+        if let (Some(p), Some(status), Some(identity)) =
+            (replica.push, &replica.status, ledger_identity.clone())
+        {
+            let snapshot =
+                replica_snapshotter(runtime.handle().clone(), prog_handle.clone(), identity);
+            match crate::fib::replica::spawn_pusher(p.clone(), status.clone(), snapshot) {
+                Ok(w) => {
+                    replica_workers.push(w);
+                    replica_push = Some((p, status.clone()));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "route-ledger replica pusher thread could not start")
+                }
+            }
+        }
+
         Ok(Self {
             runtime: Some(runtime),
             shutdown_token,
@@ -868,6 +925,8 @@ impl RouteController {
             ledger_status,
             ledger_identity,
             neigh_status,
+            replica_workers,
+            replica_push,
         })
     }
 
@@ -947,9 +1006,25 @@ impl RouteController {
             encoded.confirmed_at_unix,
             encoded.attested,
         );
+        // The standby gets this one too, the freshest it can have.
+        let replica = self
+            .replica_push
+            .as_ref()
+            .map(|_| crate::fib::replica::Snapshot {
+                bytes: encoded.bytes.clone(),
+                counts,
+                written_at_unix,
+                confirmed_at_unix,
+                attested,
+                took: encode,
+            });
         let started = Instant::now();
         if let Err(e) = write_within(state_dir, encoded.bytes, remaining) {
             return Preserved::NotWritten(e);
+        }
+        let write = started.elapsed();
+        if let (Some(snap), Some((cfg, status))) = (replica, &self.replica_push) {
+            final_replica_push(cfg, status, snap);
         }
         Preserved::Written {
             counts,
@@ -958,7 +1033,7 @@ impl RouteController {
             written_at_unix,
             attested,
             encode,
-            write: started.elapsed(),
+            write,
         }
     }
 
@@ -1004,6 +1079,9 @@ impl RouteController {
     /// runtime. Drops any tasks that blow past the timeout, they'd
     /// leak otherwise when the runtime finalizes.
     pub fn shutdown(mut self) {
+        for w in &mut self.replica_workers {
+            w.stop();
+        }
         self.shutdown_token.cancel();
         if let Some(runtime) = self.runtime.take() {
             let anyip_addr = self.anyip_addr.take();
@@ -1038,6 +1116,89 @@ impl RouteController {
     pub fn programmer_handle(&self) -> FibProgrammerHandle {
         self.prog_handle.clone()
     }
+}
+
+/// The pusher's snapshot: the record a clean stop would write, taken on
+/// the programmer. Spawned on the runtime and waited for over a std
+/// channel, not with a tokio timer: the pusher is a std thread, and a
+/// timer polled from it after the runtime has shut down panics (an abort
+/// in the release build).
+fn replica_snapshotter(
+    rt: tokio::runtime::Handle,
+    prog: FibProgrammerHandle,
+    identity: String,
+) -> impl FnMut() -> Result<Option<crate::fib::replica::Snapshot>, String> + Send + 'static {
+    use crate::fib::replica::SNAPSHOT_BUDGET;
+    move || {
+        let written_at_unix = crate::fib::route_ledger::now_unix();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let prog = prog.clone();
+        let identity = identity.clone();
+        // A passive box's mirror holds no route-source route: nothing to
+        // push, which is not a failure.
+        rt.spawn(async move {
+            let r = match prog.has_session_routes().await {
+                Ok(false) => Ok(None),
+                Ok(true) => prog
+                    .encode_ledger(identity, written_at_unix)
+                    .await
+                    .map(Some),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(SNAPSHOT_BUDGET) {
+            Ok(Ok(None)) => Ok(None),
+            Ok(Ok(Some(e))) => Ok(Some(crate::fib::replica::Snapshot {
+                bytes: e.bytes,
+                counts: e.counts,
+                written_at_unix,
+                confirmed_at_unix: e.confirmed_at_unix,
+                attested: e.attested,
+                took: e.took,
+            })),
+            Ok(Err(why)) => Err(format!("no snapshot: {why}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "the programmer did not snapshot the mirror within {} s (a walk under way?)",
+                SNAPSHOT_BUDGET.as_secs()
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the programmer has shut down".into())
+            }
+        }
+    }
+}
+
+/// A clean stop's push of the ledger it just wrote, bounded by
+/// [`crate::fib::replica::FINAL_PUSH_BUDGET`] on a helper thread: past it
+/// the stop goes on, and the standby keeps the replica it had.
+fn final_replica_push(
+    cfg: &crate::fib::replica::PushConfig,
+    status: &crate::fib::replica::SharedReplicaStatus,
+    snap: crate::fib::replica::Snapshot,
+) {
+    use crate::fib::replica::{push_snapshot, record_push, FINAL_PUSH_BUDGET};
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = {
+        let cfg = cfg.clone();
+        std::thread::Builder::new()
+            .name("pf-ledger-replica-fin".into())
+            .spawn(move || {
+                let r = push_snapshot(&cfg, &snap, FINAL_PUSH_BUDGET).map(|t| Some((snap, t)));
+                let _ = tx.send(r);
+            })
+    };
+    let outcome = match spawned {
+        Err(e) => Err(format!("could not start the push thread: {e}")),
+        Ok(_) => match rx.recv_timeout(FINAL_PUSH_BUDGET + Duration::from_millis(500)) {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "did not finish within its {} s budget at the stop",
+                FINAL_PUSH_BUDGET.as_secs()
+            )),
+        },
+    };
+    record_push(status, outcome);
 }
 
 /// Wait up to [`SHUTDOWN_TIMEOUT`] for a cancelled controller task to
@@ -1089,6 +1250,9 @@ impl Drop for RouteController {
         let Some(runtime) = self.runtime.take() else {
             return; // explicit shutdown() already ran
         };
+        for w in &mut self.replica_workers {
+            w.stop();
+        }
         self.shutdown_token.cancel();
         if let Some(task) = self.programmer_task.take() {
             runtime.block_on(drain_task(task));

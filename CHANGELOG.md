@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.8] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- New `route-ledger-replica` (default off) for an HA pair: the box with a table pushes its route ledger to the standby every `every` seconds (default 300) and at a clean stop, authenticated with HMAC-SHA256 under a shared key, and the standby keeps the newest push that passes every seed check. When its route source first connects to an empty mirror, the standby seeds from that replica as a start seeds from its own ledger, so it forwards on the table at once and an attested replica opens a fresh VPP's seeded door. A new `route-ledger-replica` status row, events `route_ledger_replica_push`, `route_ledger_replica_receive` and `route_ledger_replica_adoption`, and `route_ledger_seeded` adds `origin`. [#458](https://github.com/unredacted/packetframe/pull/458)
+
 ## [0.6.7] - 2026-11-30
 
 A point release on 0.6.6, about how long a fresh VPP takes to carry traffic and what a restart costs. A fresh VPP's route load uses about half the CPU on PacketFrame's side, can no longer be starved off its cores, and asks the completeness authority as soon as VPP holds the table. Under `v6 on` it steers IPv4 without waiting for IPv6. With the new `steer-inbound-first`, it steers `direction dst` ports before the rest of the table is in. `packetframe vpp restart` swaps VPP without stopping PacketFrame, and a daemon that crashed or was killed comes back on systemd's next restart. A 0.6.6 config and route ledger carry over unchanged.
