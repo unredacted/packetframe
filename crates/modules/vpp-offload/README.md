@@ -117,6 +117,10 @@ module vpp-offload
   `require-table-complete` and `vpp-binary` cover delivery to local
   prefixes, which side of a flow is steered, the wait for a converged
   table, and the binary path.
+- `unresolvable-ix withhold|block` (default `withhold`) decides whether
+  an unresolvable IPv4 route waiting only on exchange members not heard
+  from yet (next hops in a neigh-snoop `ix-mode` bridge's prefixes) waits
+  out of VPP instead of holding the first steer.
 - `v6 on` carries the IPv6 table in VPP. `v6-divert <vid>,…|untagged`
   on a `port` line then steers IPv6 by frame (below), `steer-keep6`
   keeps IPv6 services on the kernel, `drift-accept6` acknowledges

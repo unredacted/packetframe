@@ -938,6 +938,9 @@ struct Core {
     /// The named unresolvable routes as last written to the event log
     /// ([`UnresolvableLog`]).
     unresolvable_log: UnresolvableLog,
+    /// The same for the next hops routes wait on at an exchange, paced
+    /// the same way (only its first list is used).
+    ix_waiting_log: UnresolvableLog,
 }
 
 /// How often, at most, a changed set of named unresolvable routes is
@@ -2788,6 +2791,7 @@ impl Runtime {
                 reverify: crate::verify::ReverifySchedule::default(),
                 refreshed_verify: None,
                 unresolvable_log: UnresolvableLog::default(),
+                ix_waiting_log: UnresolvableLog::default(),
             })),
         }
     }
@@ -3569,6 +3573,7 @@ impl Runtime {
             shadowed_routes: c.engine.shadowed_routes(),
             kernel_delivered_routes: c.engine.kernel_delivered_routes(),
             unresolvable_named: c.engine.unresolvable_named(false),
+            ix_waiting_named: c.engine.ix_waiting_named(),
             unresolvable_named_v6: if c.engine.counts().v6.is_some() {
                 c.engine.unresolvable_named(true)
             } else {
@@ -3895,6 +3900,9 @@ pub struct RuntimeStatus {
     pub kernel_delivered_routes: u64,
     /// [`crate::engine::ConvergenceEngine::unresolvable_named`], IPv4.
     pub unresolvable_named: Vec<String>,
+    /// [`crate::engine::ConvergenceEngine::ix_waiting_named`]: the next
+    /// hops the routes waiting on exchange members wait on.
+    pub ix_waiting_named: Vec<String>,
     /// The same for IPv6, less the routes an `unresolvable-accept6`
     /// names; empty under `v6 off`.
     pub unresolvable_named_v6: Vec<String>,
@@ -5033,6 +5041,7 @@ impl Core {
     /// `module_health` transitions speak at — an accepted route is a
     /// decision already made, not news.
     fn log_unresolvable(&mut self, now: std::time::Instant) {
+        self.log_ix_waiting(now);
         self.sync_unresolvable_accepts6();
         let v4 = self.engine.unresolvable_named(false);
         let (v6, v6_accepted) = if self.engine.counts().v6.is_some() {
@@ -5077,6 +5086,40 @@ impl Core {
         } else {
             event.field("ipv6_accepted", v6_accepted.join("; ")).emit();
         }
+    }
+
+    /// Write the routes waiting on exchange members to the event log when
+    /// the next hops they wait on (with their route counts) change, paced
+    /// like the unresolvable routes: the count falling is routes joining
+    /// VPP, and `detail: none` says the last one has. At `info`: waiting
+    /// is a designed state, which degrades nothing
+    /// ([`crate::engine::ConvergenceEngine::ix_waiting`]).
+    fn log_ix_waiting(&mut self, now: std::time::Instant) {
+        let named = self.engine.ix_waiting_named();
+        if !self.ix_waiting_log.due(now, &named, &[], &[]) {
+            return;
+        }
+        if named.is_empty() {
+            tracing::info!(
+                "no route waits on an IX next hop any more: each has joined VPP, resolved \
+                 another way, or left the table"
+            );
+            event_log::Event::info(crate::MODULE_NAME, event_kind::IX_WAITING_ROUTES)
+                .detail("none")
+                .emit();
+            return;
+        }
+        let routes = self.engine.counts().ix_waiting;
+        tracing::info!(
+            routes,
+            nexthops = ?named,
+            "routes wait on IX next hops not yet heard: out of VPP, their steered traffic \
+             follows the default route, and each joins VPP when its next hop is heard"
+        );
+        event_log::Event::info(crate::MODULE_NAME, event_kind::IX_WAITING_ROUTES)
+            .field("routes", routes)
+            .field("nexthops", named.join("; "))
+            .emit();
     }
 
     /// Whether the FIB itself is fit to take traffic.

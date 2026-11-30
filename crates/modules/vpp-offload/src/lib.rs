@@ -125,6 +125,11 @@ pub struct VppOffloadConfig {
     /// ports once VPP holds every route their traffic can match
     /// ([`crate::inbound`]). Read at attach.
     pub steer_inbound_first: bool,
+    /// `unresolvable-ix`: whether an unresolvable IPv4 route waiting on
+    /// exchange members not heard from yet waits aside (`withhold`, the
+    /// default, `true`) instead of blocking
+    /// ([`crate::engine::ConvergenceEngine::ix_waiting`]). Read at attach.
+    pub unresolvable_ix_withhold: bool,
     /// The address VPP's loopback holds; every member port is
     /// unnumbered to it.
     ///
@@ -299,6 +304,9 @@ impl VppOffloadConfig {
             // Safe by default: absent config must not mean "divert
             // traffic into whatever the mirror happens to hold".
             require_table_complete: true,
+            // The state a steered VPP already lives in when an exchange
+            // member goes quiet; see `ConvergenceEngine::ix_waiting`.
+            unresolvable_ix_withhold: true,
             ..Self::default()
         };
         for d in directives {
@@ -341,6 +349,7 @@ impl VppOffloadConfig {
                 ModuleDirective::VppRequireTableComplete(v) => out.require_table_complete = *v,
                 ModuleDirective::VppSteerAtStart(v) => out.steer_at_start = *v,
                 ModuleDirective::VppSteerInboundFirst(v) => out.steer_inbound_first = *v,
+                ModuleDirective::VppUnresolvableIx(v) => out.unresolvable_ix_withhold = *v,
                 ModuleDirective::VppV6(v) => out.v6 = *v,
                 ModuleDirective::VppLoopbackAddress(p) => out.loopback_address = Some(*p),
                 ModuleDirective::VppLoopbackAddress6(a) => out.loopback_address6 = Some(*a),
@@ -524,6 +533,16 @@ impl VppOffloadConfig {
                  takes steering off at any time, early or not",
                 onoff(self.steer_inbound_first),
                 onoff(new.steer_inbound_first)
+            ));
+        }
+        // Read at attach into the engine, like `steer-inbound-first`.
+        if self.unresolvable_ix_withhold != new.unresolvable_ix_withhold {
+            let mode = |v: bool| if v { "withhold" } else { "block" };
+            return Err(format!(
+                "`unresolvable-ix` changed ({} → {}); it is read at attach, so the running \
+                 daemon would keep the old value — restart to apply",
+                mode(self.unresolvable_ix_withhold),
+                mode(new.unresolvable_ix_withhold)
             ));
         }
         // Restart-only for a different reason than everything above:
@@ -1202,6 +1221,9 @@ pub struct VppOffloadModule {
     /// Loader-resolved `local-route` set (config triple + kernel bridge
     /// device). See [`Self::set_local_routes`].
     local_routes: Vec<LocalRoute>,
+    /// The exchange LANs, from neigh-snoop's `ix-mode` bridges. See
+    /// [`Self::set_ix_nets`].
+    ix_nets: Vec<packetframe_common::config::Ipv4Prefix>,
     /// How `reconfigure` plans its steering target: [`live_reload_plan`]
     /// everywhere but the reload tests, whose host has neither the NIC's
     /// rule tables nor the kernel's receive MACs to read.
@@ -1261,6 +1283,7 @@ impl VppOffloadModule {
             teardown_pending: None,
             teardown_failure: None,
             local_routes: Vec::new(),
+            ix_nets: Vec::new(),
             plan_reload: live_reload_plan,
         }
     }
@@ -1308,6 +1331,19 @@ impl VppOffloadModule {
     /// that could make a snapshot stale.
     pub fn set_local_routes(&mut self, routes: Vec<LocalRoute>) {
         self.local_routes = routes;
+    }
+
+    /// Hand the module the exchange LANs: the IPv4 `prefix` ranges of the
+    /// bridges neigh-snoop declares `ix-mode`. An unresolvable IPv4 route
+    /// whose every next hop lies in one, none heard from yet, waits aside
+    /// instead of holding steering
+    /// ([`engine::ConvergenceEngine::ix_waiting`]).
+    ///
+    /// A setter because they belong to the neigh-snoop section and only
+    /// the loader sees both. A plain Vec, read at attach: `ix-mode` is
+    /// restart-only, and so is this module's reading of the prefixes.
+    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) {
+        self.ix_nets = nets;
     }
 
     /// Hand VPP's sampler to flow export, which the loader does when the
@@ -1685,6 +1721,7 @@ impl Module for VppOffloadModule {
                 self.sampler_ports.clone(),
                 &budget,
                 &self.local_routes,
+                &self.ix_nets,
             )
         });
         let attached = match brought_up {
@@ -2803,6 +2840,7 @@ mod tests {
             require_table_complete: true,
             steer_at_start: false,
             steer_inbound_first: false,
+            unresolvable_ix_withhold: true,
             steer_exempts: vec![],
             local_routes: vec![],
             local_routes6: vec![],

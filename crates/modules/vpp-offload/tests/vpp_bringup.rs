@@ -190,6 +190,7 @@ impl Host {
             require_table_complete: false,
             steer_at_start: false,
             steer_inbound_first: false,
+            unresolvable_ix_withhold: true,
             steer_direction: Default::default(),
             loopback_address6: None,
             loopback_address: Some(packetframe_common::config::Ipv4Prefix {
@@ -231,6 +232,7 @@ fn a_fresh_attach_acquires_renders_and_supervises() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .expect("bring-up");
@@ -390,6 +392,7 @@ fn an_irq_on_a_vpp_core_is_moved_and_the_attach_proceeds() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("the IRQ is packetframe's to move now, not a refusal");
 
@@ -442,6 +445,7 @@ fn a_non_member_nics_irq_on_a_vpp_core_is_moved_too() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("attach");
 
@@ -493,6 +497,7 @@ fn a_non_member_irq_the_kernel_will_not_move_does_not_refuse() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("a port VPP does not own must not keep VPP from starting");
     let last = attached.service.stop().published.expect("final status");
@@ -520,6 +525,7 @@ fn a_config_that_cannot_work_touches_nothing() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .err()
     .expect("must fail");
@@ -537,6 +543,7 @@ fn a_config_that_cannot_work_touches_nothing() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .err()
@@ -561,6 +568,7 @@ fn a_config_that_cannot_work_touches_nothing() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .err()
     .expect("must fail");
@@ -583,6 +591,7 @@ fn a_config_that_cannot_work_touches_nothing() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .err()
@@ -651,6 +660,7 @@ fn an_inactive_iommu_is_refused_before_any_mutation() {
             None,
             &McamBudget::default(),
             &[],
+            &[],
         )
         .err()
         .expect("must refuse without an active IOMMU");
@@ -716,6 +726,7 @@ fn an_irq_the_kernel_will_not_move_still_refuses_the_attach() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .err()
     .expect("must fail");
@@ -766,6 +777,7 @@ fn a_failure_after_acquisition_releases_what_it_took() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .err()
@@ -884,6 +896,7 @@ fn a_steer_on_port_with_nothing_steerable_is_refused() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .err()
     .expect("steer on with nothing steerable must be refused");
@@ -912,6 +925,7 @@ fn a_steer_on_port_with_nothing_steerable_is_refused() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     );
     assert!(
@@ -952,6 +966,7 @@ fn an_incomplete_recorded_identity_refuses_rather_than_spawning() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("first attach");
     drop(attached);
@@ -984,6 +999,7 @@ fn an_incomplete_recorded_identity_refuses_rather_than_spawning() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .err()
@@ -1039,6 +1055,7 @@ fn steering_rules_from_a_dead_vpp_are_not_left_unaccounted() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("first attach");
     drop(attached);
@@ -1073,6 +1090,7 @@ fn steering_rules_from_a_dead_vpp_are_not_left_unaccounted() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .expect("second attach");
@@ -1116,6 +1134,7 @@ fn a_recorded_ledger_withholds_the_vf_until_the_rules_are_confirmed_gone() {
         None,
         &McamBudget::default(),
         &[],
+        &[],
     )
     .expect("first attach");
     drop(attached);
@@ -1145,6 +1164,7 @@ fn a_recorded_ledger_withholds_the_vf_until_the_rules_are_confirmed_gone() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .expect("attach");
@@ -1189,6 +1209,7 @@ fn requiring_completeness_with_no_publisher_is_refused_at_attach() {
         None,
         None,
         &McamBudget::default(),
+        &[],
         &[],
     )
     .err()

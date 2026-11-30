@@ -329,7 +329,18 @@ pub struct SinkCounts {
     pub installed: u64,
     pub installing: u64,
     pub withheld: u64,
+    /// Unresolvable IPv4 routes, less [`Self::ix_waiting`]: the ones that
+    /// block a first steer and fail verify. The ledger's own count is
+    /// every unresolvable route; the engine takes the waiting ones out
+    /// ([`crate::engine::ConvergenceEngine::counts`]).
     pub unresolvable: u64,
+    /// Unresolvable IPv4 routes that wait aside instead
+    /// ([`crate::engine::ConvergenceEngine::ix_waiting`]): every next hop
+    /// is an exchange member not heard from yet, and VPP holds a default
+    /// route to carry their steered traffic meanwhile. Not in
+    /// `unresolvable`, so they block nothing and degrade nothing. The
+    /// ledger leaves this zero and the engine fills it in.
+    pub ix_waiting: u64,
     /// The router's own connected subnets, left out of VPP, that no
     /// `steer-exempt` covers. Never tallied by the ledger — those routes
     /// never enter it — the engine fills it in
@@ -443,6 +454,12 @@ impl SinkCounts {
     /// And a configured `mss-clamp vlan` not in place
     /// (`mss_clamps_missing`): config validation let the steer through
     /// because VPP was to clamp that VLAN.
+    ///
+    /// Not an unresolvable route that waits on an exchange member
+    /// ([`Self::ix_waiting`]): its steered traffic follows VPP's default
+    /// route out of the box rather than dying in VPP, which is the state
+    /// a steered VPP already lives in whenever an exchange neighbour goes
+    /// quiet after the steer.
     ///
     /// This deliberately governs only **first-attach**. Once traffic is
     /// steered, a single later withheld route must not tear steering
@@ -844,6 +861,27 @@ impl NexthopMap {
     /// if any.
     pub fn device_of(&self, nexthop: &IpAddr) -> Option<&str> {
         self.device_of.get(nexthop).map(String::as_str)
+    }
+
+    /// Whether `nexthop` is still waiting to be heard rather than mapped
+    /// wrong: nothing has reported a neighbour for it, or it is a bridge
+    /// neighbour the FDB has not placed behind any port yet, or it
+    /// resolves now (its routes are on their way back to the drain).
+    /// `false` for every reason [`Self::why_unresolved`] gives that is a
+    /// mapping the operator must fix — a device that is not a VPP port, a
+    /// VLAN not declared, a neighbour placed behind a non-member or on a
+    /// tagged VLAN with no BVI — because waiting does not clear those.
+    pub fn not_yet_heard(&self, nexthop: &IpAddr) -> bool {
+        let Some(dev) = self.device_of.get(nexthop) else {
+            return true;
+        };
+        if self.resolve(nexthop).is_some() {
+            return true;
+        }
+        match self.kind_of(dev) {
+            Some(DevKind::BridgeVlan { .. }) => self.placement(nexthop).is_none(),
+            _ => false,
+        }
     }
 
     /// Why `nexthop` does not resolve, in the operator's terms — the
@@ -1312,6 +1350,73 @@ pub struct RouteLedger {
     /// ([`Self::set_slot`], [`Self::clear_state`]), so a name is never
     /// older than the state it explains.
     unresolvable_nh: [BTreeMap<PrefixKey, Vec<IpAddr>>; 2],
+    /// The unresolvable IPv4 routes whose every next hop is on an
+    /// exchange LAN ([`IxIndex`]). Uncapped, unlike the detail above:
+    /// what decides whether a route may wait aside cannot be a sample.
+    ix: IxIndex,
+}
+
+/// The unresolvable IPv4 routes whose every next hop lies inside an
+/// exchange LAN — the v4 `prefix` ranges of neigh-snoop's `ix-mode`
+/// bridges — with the next hops each was classified through, so the
+/// engine can tell which of them wait only on members it has not heard
+/// from yet ([`crate::engine::ConvergenceEngine::ix_waiting`]) without
+/// walking a million-route table.
+///
+/// Keyed by address alone, never by why the route is unresolvable: the
+/// reason belongs to the next hop's current state, which the engine reads
+/// live. Entries come and go with the route's `Unresolvable` state, as the
+/// detail does ([`RouteLedger::settle_detail`]). A route server's table at
+/// a large exchange is tens of thousands of routes, which is what bounds
+/// this.
+#[derive(Debug, Default)]
+pub struct IxIndex {
+    nets: Vec<packetframe_common::config::Ipv4Prefix>,
+    routes: BTreeMap<PrefixKey, Vec<IpAddr>>,
+    /// How many indexed routes name each next hop.
+    via: BTreeMap<IpAddr, u64>,
+}
+
+impl IxIndex {
+    /// Whether every one of `nexthops` lies on an exchange LAN (and there
+    /// is at least one).
+    fn all_on_ix(&self, nexthops: &[IpAddr]) -> bool {
+        !nexthops.is_empty()
+            && nexthops.iter().all(|nh| match nh {
+                IpAddr::V4(a) => self.nets.iter().any(|n| v4_net_contains(n, *a)),
+                IpAddr::V6(_) => false,
+            })
+    }
+
+    fn insert(&mut self, key: PrefixKey, nexthops: &[IpAddr]) {
+        self.remove(&key);
+        for nh in nexthops {
+            *self.via.entry(*nh).or_default() += 1;
+        }
+        self.routes.insert(key, nexthops.to_vec());
+    }
+
+    fn remove(&mut self, key: &PrefixKey) {
+        let Some(old) = self.routes.remove(key) else {
+            return;
+        };
+        for nh in old {
+            if let Some(n) = self.via.get_mut(&nh) {
+                *n -= 1;
+                if *n == 0 {
+                    self.via.remove(&nh);
+                }
+            }
+        }
+    }
+}
+
+/// Whether `net` holds `a`.
+fn v4_net_contains(net: &packetframe_common::config::Ipv4Prefix, a: std::net::Ipv4Addr) -> bool {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(net.prefix_len))
+        .unwrap_or(0);
+    u32::from(a) & mask == u32::from(net.addr) & mask
 }
 
 /// How many unresolvable prefixes per family the ledger remembers the
@@ -1328,7 +1433,62 @@ impl RouteLedger {
             paths: PathSets::default(),
             v4_via_refs: std::collections::HashMap::new(),
             unresolvable_nh: [BTreeMap::new(), BTreeMap::new()],
+            ix: IxIndex::default(),
         }
+    }
+
+    /// The exchange LANs [`IxIndex`] files routes under: the v4 `prefix`
+    /// ranges of neigh-snoop's `ix-mode` bridges. Set before the first
+    /// route is classified; routes already unresolvable are re-filed from
+    /// the detail they were noted with.
+    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) {
+        self.ix = IxIndex {
+            nets,
+            ..Default::default()
+        };
+        let noted: Vec<(PrefixKey, Vec<IpAddr>)> = self.unresolvable_nh[0]
+            .iter()
+            .map(|(k, nhs)| (*k, nhs.clone()))
+            .collect();
+        for (key, nhs) in noted {
+            if self.ix.all_on_ix(&nhs) {
+                self.ix.insert(key, &nhs);
+            }
+        }
+    }
+
+    /// The exchange LANs set by [`Self::set_ix_nets`], for a caller
+    /// rebuilding the ledger to carry across.
+    pub fn ix_nets(&self) -> Vec<packetframe_common::config::Ipv4Prefix> {
+        self.ix.nets.clone()
+    }
+
+    /// How many unresolvable IPv4 routes have every next hop on an
+    /// exchange LAN ([`IxIndex`]).
+    pub fn ix_routes(&self) -> u64 {
+        self.ix.routes.len() as u64
+    }
+
+    /// Each next hop those routes name, with how many name it, in
+    /// address order.
+    pub fn ix_nexthops(&self) -> impl Iterator<Item = (IpAddr, u64)> + '_ {
+        self.ix.via.iter().map(|(nh, n)| (*nh, *n))
+    }
+
+    /// Those routes, in key order, each with its next hops.
+    pub fn ix_entries(&self) -> impl Iterator<Item = (IpPrefix, &[IpAddr])> + '_ {
+        self.ix
+            .routes
+            .iter()
+            .map(|(k, nhs)| ((*k).into(), nhs.as_slice()))
+    }
+
+    /// One prefix's next hops, if it is one of those routes.
+    pub fn ix_nexthops_of(&self, prefix: IpPrefix) -> Option<&[IpAddr]> {
+        self.ix
+            .routes
+            .get(&PrefixKey::from(prefix))
+            .map(Vec::as_slice)
     }
 
     /// Remember the next hops an `Unresolvable` prefix was classified
@@ -1348,6 +1508,11 @@ impl RouteLedger {
             *nhs = nexthops.to_vec();
         } else if held.len() < UNRESOLVABLE_DETAIL_CAP {
             held.insert(key, nexthops.to_vec());
+        }
+        if key.family == 4 && self.ix.all_on_ix(nexthops) {
+            self.ix.insert(key, nexthops);
+        } else {
+            self.ix.remove(&key);
         }
     }
 
@@ -1378,6 +1543,7 @@ impl RouteLedger {
     fn settle_detail(&mut self, key: &PrefixKey, st: Option<RouteState>) {
         if st != Some(RouteState::NotInstalled(NotInstalled::Unresolvable)) {
             self.unresolvable_nh[usize::from(key.family == 6)].remove(key);
+            self.ix.remove(key);
         }
     }
 

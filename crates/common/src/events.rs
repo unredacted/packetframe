@@ -161,6 +161,10 @@ pub mod kind {
     /// The set of named unresolvable routes changed (rate-limited at the
     /// source); `detail` "none" once it empties.
     pub const UNRESOLVABLE_ROUTES: &str = "unresolvable_routes";
+    /// The unresolvable IPv4 routes waiting aside on exchange members not
+    /// heard from yet changed (vpp-offload, rate-limited at the source):
+    /// `routes`, `nexthops`; `detail` "none" once nothing waits.
+    pub const IX_WAITING_ROUTES: &str = "ix_waiting_routes";
     /// A port's driver declined an RSS-action keep rule, so its keeps
     /// deliver to PF queue 0 (`port`, `detail` the driver's answer). Once
     /// per port per process.

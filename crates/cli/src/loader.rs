@@ -729,6 +729,11 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
                     Ok(lr) => m.set_local_routes(lr),
                     Err(e) => return Err(RunError::Startup(e)),
                 }
+                // The exchange LANs, from the snooper's `ix-mode` bridges:
+                // a route waiting only on members not heard from yet does
+                // not hold steering. Same edge as fast-path's ix-mode.
+                #[cfg(feature = "neigh-snoop")]
+                m.set_ix_nets(crate::feasibility::neigh_snoop_ix_nets_from_config(&config));
                 if let Some(c) = &completeness {
                     m.set_completeness(c.clone());
                 }
