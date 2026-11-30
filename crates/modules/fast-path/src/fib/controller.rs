@@ -292,10 +292,12 @@ pub struct RouteController {
     neigh_status: SharedResolverStatus,
     /// `route-ledger-replica`'s threads: stopped before the runtime goes.
     replica_workers: Vec<crate::fib::replica::Worker>,
-    /// `route-ledger-replica push`, for the push a clean stop makes.
+    /// `route-ledger-replica push`, for the push a clean stop makes, and
+    /// the gate it closes on the periodic pusher first.
     replica_push: Option<(
         crate::fib::replica::PushConfig,
         crate::fib::replica::SharedReplicaStatus,
+        std::sync::Arc<crate::fib::replica::PushGate>,
     )>,
 }
 
@@ -898,10 +900,16 @@ impl RouteController {
         {
             let snapshot =
                 replica_snapshotter(runtime.handle().clone(), prog_handle.clone(), identity);
-            match crate::fib::replica::spawn_pusher(p.clone(), status.clone(), snapshot) {
+            let gate = crate::fib::replica::PushGate::new();
+            match crate::fib::replica::spawn_pusher(
+                p.clone(),
+                status.clone(),
+                gate.clone(),
+                snapshot,
+            ) {
                 Ok(w) => {
                     replica_workers.push(w);
-                    replica_push = Some((p, status.clone()));
+                    replica_push = Some((p, status.clone(), gate));
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "route-ledger replica pusher thread could not start")
@@ -971,6 +979,10 @@ impl RouteController {
         let Some(runtime) = self.runtime.as_ref() else {
             return Preserved::NotWritten("the control plane has already shut down".into());
         };
+        // No periodic push after this one's snapshot: it would be older.
+        if let Some((_, _, gate)) = &self.replica_push {
+            gate.close();
+        }
         let prog = self.prog_handle.clone();
         let written_at_unix = now_unix();
         let started = Instant::now();
@@ -1006,10 +1018,12 @@ impl RouteController {
             encoded.confirmed_at_unix,
             encoded.attested,
         );
-        // The standby gets this one too, the freshest it can have.
+        // The standby gets this one too, the freshest it can have, unless
+        // this box is not the one being fed (see `replica_snapshot`).
         let replica = self
             .replica_push
             .as_ref()
+            .filter(|_| !encoded.unconfirmed)
             .map(|_| crate::fib::replica::Snapshot {
                 bytes: encoded.bytes.clone(),
                 counts,
@@ -1023,8 +1037,8 @@ impl RouteController {
             return Preserved::NotWritten(e);
         }
         let write = started.elapsed();
-        if let (Some(snap), Some((cfg, status))) = (replica, &self.replica_push) {
-            final_replica_push(cfg, status, snap);
+        if let (Some(snap), Some((cfg, status, gate))) = (replica, &self.replica_push) {
+            final_replica_push(cfg, status, gate, snap);
         }
         Preserved::Written {
             counts,
@@ -1127,29 +1141,20 @@ fn replica_snapshotter(
     rt: tokio::runtime::Handle,
     prog: FibProgrammerHandle,
     identity: String,
-) -> impl FnMut() -> Result<Option<crate::fib::replica::Snapshot>, String> + Send + 'static {
+) -> impl FnMut() -> Result<crate::fib::replica::Pushable, String> + Send + 'static {
     use crate::fib::replica::SNAPSHOT_BUDGET;
     move || {
         let written_at_unix = crate::fib::route_ledger::now_unix();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let prog = prog.clone();
         let identity = identity.clone();
-        // A passive box's mirror holds no route-source route: nothing to
-        // push, which is not a failure.
+        // A box not being fed has nothing to push, which is not a failure.
         rt.spawn(async move {
-            let r = match prog.has_session_routes().await {
-                Ok(false) => Ok(None),
-                Ok(true) => prog
-                    .encode_ledger(identity, written_at_unix)
-                    .await
-                    .map(Some),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(r);
+            let _ = tx.send(prog.replica_snapshot(identity, written_at_unix).await);
         });
         match rx.recv_timeout(SNAPSHOT_BUDGET) {
-            Ok(Ok(None)) => Ok(None),
-            Ok(Ok(Some(e))) => Ok(Some(crate::fib::replica::Snapshot {
+            Ok(Ok(Err(nothing))) => Ok(Err(nothing)),
+            Ok(Ok(Ok(e))) => Ok(Ok(crate::fib::replica::Snapshot {
                 bytes: e.bytes,
                 counts: e.counts,
                 written_at_unix,
@@ -1171,20 +1176,24 @@ fn replica_snapshotter(
 
 /// A clean stop's push of the ledger it just wrote, bounded by
 /// [`crate::fib::replica::FINAL_PUSH_BUDGET`] on a helper thread: past it
-/// the stop goes on, and the standby keeps the replica it had.
+/// the stop goes on, and the standby keeps the replica it had. It waits
+/// its turn behind a periodic push already under way, so that older one
+/// cannot land after it.
 fn final_replica_push(
     cfg: &crate::fib::replica::PushConfig,
     status: &crate::fib::replica::SharedReplicaStatus,
+    gate: &std::sync::Arc<crate::fib::replica::PushGate>,
     snap: crate::fib::replica::Snapshot,
 ) {
-    use crate::fib::replica::{push_snapshot, record_push, FINAL_PUSH_BUDGET};
+    use crate::fib::replica::{push_final, record_push, FINAL_PUSH_BUDGET};
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let spawned = {
         let cfg = cfg.clone();
+        let gate = gate.clone();
         std::thread::Builder::new()
             .name("pf-ledger-replica-fin".into())
             .spawn(move || {
-                let r = push_snapshot(&cfg, &snap, FINAL_PUSH_BUDGET).map(|t| Some((snap, t)));
+                let r = push_final(&cfg, &gate, &snap).map(|t| Ok((snap, t)));
                 let _ = tx.send(r);
             })
     };

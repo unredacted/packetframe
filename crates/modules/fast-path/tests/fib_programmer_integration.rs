@@ -6253,7 +6253,7 @@ mod replica_support {
         (
             Adopter {
                 path: dir.join(packetframe_fast_path::fib::replica::REPLICA_FILE_NAME),
-                exp: exp(),
+                exp: packetframe_fast_path::fib::replica::shared_expectations(exp()),
                 status: status.clone(),
             },
             status,
@@ -6359,7 +6359,7 @@ fn a_primary_snapshot_pushed_to_a_standby_seeds_it_at_the_first_connect() {
             from: "127.0.0.1".parse().unwrap(),
             key: key.clone(),
             dir: dir.clone(),
-            exp: exp(),
+            exp: packetframe_fast_path::fib::replica::shared_expectations(exp()),
         },
         rx_status.clone(),
     )
@@ -6712,4 +6712,50 @@ fn a_replica_snapshot_is_one_moment_of_the_mirror() {
         h.run(async { h.handle.mirror_counts().await }).unwrap(),
         (0, 6_000)
     );
+}
+
+/// A box pushes only while its route source feeds it: nothing from an
+/// empty mirror, nothing once a `Resync` (the session went down) leaves
+/// its routes unconfirmed, and its table again once a new session has
+/// re-confirmed every route. The stop's ledger is still written while
+/// they are unconfirmed, and says so.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_box_whose_route_source_went_down_has_nothing_to_push() {
+    use ledger::*;
+    use packetframe_fast_path::fib::replica::{NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED};
+    let (h, _sink, _st) = ProgrammerHarness::with_seed(None);
+    let snap = |h: &ProgrammerHarness| {
+        h.run(async { h.handle.replica_snapshot(IDENTITY.into(), now_unix()).await })
+            .expect("programmer")
+    };
+    assert_eq!(snap(&h).unwrap_err(), NOTHING_NO_ROUTES);
+    let table = [quarter(0), quarter(1)];
+    h.run(async {
+        for p in table {
+            h.handle.apply_route_event(add(p, nh_a())).await.unwrap();
+        }
+    });
+    assert_eq!(snap(&h).expect("fed").counts.prefixes(), 2);
+    // The session goes down: its routes stay for the next one, unconfirmed.
+    h.run(async { h.handle.apply_route_event(RouteEvent::Resync).await })
+        .unwrap();
+    assert_eq!(snap(&h).unwrap_err(), NOTHING_UNCONFIRMED);
+    let enc = h
+        .run(async { h.handle.encode_ledger(IDENTITY.into(), now_unix()).await })
+        .expect("the stop's ledger");
+    assert!(enc.unconfirmed);
+    // A new session re-confirms them all and reaches End-of-RIB.
+    h.run(async {
+        for p in table {
+            h.handle.apply_route_event(add(p, nh_a())).await.unwrap();
+        }
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    let fed = snap(&h).expect("fed again");
+    assert_eq!(fed.counts.prefixes(), 2);
+    assert!(!fed.unconfirmed);
 }

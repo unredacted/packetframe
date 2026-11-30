@@ -1894,10 +1894,14 @@ connects, exactly as a start seeds from its own.
 ### Configuring it
 
 Both directives live in the fast-path block, are off by default, and are
-read at start. Give both boxes both lines, each pointing at the other:
-whichever box is primary pushes, and the standby keeps and adopts. A
-passive box has nothing to push (its mirror holds no route-source
-route); its row says so, and that is not a failure.
+read at start; a reload that changes `route-ledger max-age` reaches the
+standby's checks at once. Give both boxes both lines, each pointing at
+the other: whichever box is primary pushes, and the standby keeps and
+adopts. A box pushes only while its route source feeds it: a passive box
+has nothing to push (no route-source routes), and neither has a box
+whose route source has gone down (it keeps its last session's routes for
+the next one, unconfirmed) until a new session has confirmed every route
+again. Its row says which, and that is not a failure.
 
 ```
 # on box A (198.51.100.1), its peer B is 198.51.100.2; mirrored on B
@@ -1944,7 +1948,10 @@ interval.
 
 A clean stop pushes the ledger it just wrote, within 5 s after the
 ledger's own budget; past that the stop goes on and the standby keeps
-what it had.
+what it had. No periodic push starts after the stop's snapshot, and the
+stop's push waits for one already under way, so an older snapshot never
+lands after it. A stop on a box whose route source is down writes its
+ledger and pushes nothing.
 
 **Transport.** One TCP connection per push, built into PacketFrame
 rather than rsync or scp over SSH: those would need a root SSH key on
@@ -2050,6 +2057,9 @@ but the door waits for the authority as before.
   then holds routes from its own session, so neither adopts: adoption
   needs a mirror no route source has spoken to. Pushes in both
   directions are kept and never used.
+- **The former primary's table.** A box whose route source went down
+  stops pushing until a new session has confirmed every route, so the
+  new primary never receives the old one's unfed table.
 - **Clock skew.** Refused at 60 s (`clock-skew`), with the skew in the
   journal and the event; fix NTP on both boxes.
 - **A box that fails back and over again.** After a fail-back the old
@@ -2074,9 +2084,12 @@ route mirror seeded from the route ledger: ...  origin=replica
 
 The `route-ledger-replica` status row, one part per configured role:
 `push to <addr>: kept 2m ago, N IPv4 + M IPv6, attested` (or `failing
-(<age> ago): <why>`, or on the passive box `nothing to push`), `listen on <addr> from <addr>: holding N IPv4 + M
-IPv6, 3m old, attested` (or `no replica yet`, `; last push rejected
-(<age> ago): <why>`, `, past max-age: would load cold`), and once the
+(<age> ago): <why>`, or `nothing to push (<why>)` on a box not being
+fed), `listen on <addr> from <addr>: holding N IPv4 + M IPv6, 3m old,
+attested` (or `no replica yet`, `the replica kept before this start:
+<why>` when the one an earlier process kept no longer passes, `; last
+push rejected (<age> ago): <why>`, `, past max-age: would load cold`),
+and once the
 route source has connected `adopted at the route source's first connect`
 or `not adopted: <why>`. Degraded while pushes fail or the listener
 cannot bind, and on a standby still waiting for its route source, while

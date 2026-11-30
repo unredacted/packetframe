@@ -881,6 +881,8 @@ pub struct ActiveState {
     /// `route-ledger-replica`'s status, when either role is configured.
     /// Read at start, like the threads it reports on.
     pub replica_status: Option<crate::fib::replica::SharedReplicaStatus>,
+    /// What the standby judges replicas against; a reload refreshes it.
+    pub replica_exp: Option<crate::fib::replica::SharedExpectations>,
     /// The `route-ledger-replica` lines this start runs, so a reload that
     /// changes them can say it takes effect at the next start.
     pub replica_specs: Vec<packetframe_common::config::RouteLedgerReplicaSpec>,
@@ -1023,6 +1025,7 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
         route_ledger: route_ledger_spec_from_cfg(cfg),
         ledger_status: crate::fib::route_ledger::shared_status(),
         replica_status: None,
+        replica_exp: None,
         replica_specs: replica_specs_from_cfg(cfg),
         one_way: std::sync::Arc::new(crate::fib::one_way::OneWayWatch::new(
             cfg.section.directives.to_vec(),
@@ -1050,7 +1053,7 @@ pub(crate) fn route_ledger_spec_from_cfg(
 /// What a route ledger is judged against under this config: the start's
 /// own ledger, and the standby's replica as it arrives and when it is
 /// adopted.
-fn ledger_expectations(
+pub(crate) fn ledger_expectations(
     state: &ActiveState,
     cfg: &ModuleConfig<'_>,
 ) -> crate::fib::route_ledger::OwnedExpectations {
@@ -1109,12 +1112,14 @@ fn replica_wiring(
                 spec: RouteLedgerReplicaSpec::Listen { on, from, key, dir },
                 ..
             } => {
+                let exp = crate::fib::replica::shared_expectations(ledger_expectations(state, cfg));
+                state.replica_exp = Some(exp.clone());
                 w.listen = Some(crate::fib::replica::ListenConfig {
                     on: *on,
                     from: *from,
                     key: key.clone(),
                     dir: dir.clone(),
-                    exp: ledger_expectations(state, cfg),
+                    exp,
                 });
             }
             _ => {}
@@ -4740,6 +4745,7 @@ mod tests {
             route_ledger: packetframe_common::config::RouteLedgerSpec::default(),
             ledger_status: crate::fib::route_ledger::shared_status(),
             replica_status: None,
+            replica_exp: None,
             replica_specs: Vec::new(),
             one_way: Default::default(),
             dry_run_gate: crate::dry_run_gate::DryRunGate::new(

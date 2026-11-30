@@ -386,7 +386,7 @@ fn adopter(dir: &Path) -> (Adopter, SharedReplicaStatus) {
     (
         Adopter {
             path: dir.join(REPLICA_FILE_NAME),
-            exp: exp(),
+            exp: shared_expectations(exp()),
             status: status.clone(),
         },
         status,
@@ -497,7 +497,7 @@ fn a_listener_keeps_a_push_from_its_peer_and_says_so() {
             from: "127.0.0.1".parse().unwrap(),
             key: key_file(&d),
             dir: d.clone(),
-            exp: exp(),
+            exp: shared_expectations(exp()),
         },
         status.clone(),
     )
@@ -553,7 +553,7 @@ fn a_listener_ignores_every_other_address() {
             from: "192.0.2.200".parse().unwrap(),
             key: key_file(&d),
             dir: d.clone(),
-            exp: exp(),
+            exp: shared_expectations(exp()),
         },
         status.clone(),
     )
@@ -608,7 +608,7 @@ fn the_pusher_pushes_on_its_interval_and_reports_failures_once() {
         every_secs: 60,
         last_kept: None,
         failing: None,
-        idle: false,
+        idle: None,
         kept_total: 0,
         failed_total: 0,
     });
@@ -623,7 +623,7 @@ fn the_pusher_pushes_on_its_interval_and_reports_failures_once() {
     }
     record_push(
         &status,
-        Ok(Some((snapshot(record(0)), Duration::from_millis(3)))),
+        Ok(Ok((snapshot(record(0)), Duration::from_millis(3)))),
     );
     let st = status.lock().unwrap();
     let p = st.push.as_ref().unwrap();
@@ -652,6 +652,7 @@ fn a_stopped_pusher_exits_without_pushing() {
                 every: Duration::from_secs(3600),
             },
             status,
+            PushGate::new(),
             move || {
                 pushed.store(true, Ordering::Release);
                 Err("unused".into())
@@ -692,6 +693,7 @@ fn the_row_says_what_a_failover_would_seed_from() {
         bound: Ok(()),
         held: h,
         rejecting: None,
+        refused_at_start: None,
         kept_total: 1,
         rejected_total: 0,
         max_age_secs: 1800,
@@ -761,11 +763,11 @@ fn a_passive_box_has_nothing_to_push_and_that_is_healthy() {
         every_secs: 300,
         last_kept: None,
         failing: None,
-        idle: false,
+        idle: None,
         kept_total: 0,
         failed_total: 0,
     });
-    record_push(&status, Ok(None));
+    record_push(&status, Ok(Err(NOTHING_NO_ROUTES)));
     let row = status.lock().unwrap().subsystem_health(now_unix());
     assert_eq!(row.state, HealthState::Healthy);
     assert_eq!(
@@ -792,6 +794,7 @@ fn an_old_replica_alarms_only_where_it_could_still_be_adopted() {
         bound: Ok(()),
         held: Some(old),
         rejecting: None,
+        refused_at_start: None,
         kept_total: 1,
         rejected_total: 0,
         max_age_secs: 1800,
@@ -801,7 +804,7 @@ fn an_old_replica_alarms_only_where_it_could_still_be_adopted() {
         every_secs: 300,
         last_kept: None,
         failing: None,
-        idle,
+        idle: idle.then_some(NOTHING_UNCONFIRMED),
         kept_total: u64::from(!idle),
         failed_total: 0,
     };
@@ -832,4 +835,186 @@ fn an_old_replica_alarms_only_where_it_could_still_be_adopted() {
         }),
     };
     assert_eq!(decided.subsystem_health(now).state, HealthState::Healthy);
+}
+
+#[test]
+fn a_reload_reaches_the_listener_and_the_adoption() {
+    let d = tmpdir("reload");
+    let on = free_port();
+    let status = shared_status();
+    let shared = shared_expectations(exp());
+    let _w = spawn_listener(
+        ListenConfig {
+            on,
+            from: "127.0.0.1".parse().unwrap(),
+            key: key_file(&d),
+            dir: d.clone(),
+            exp: shared.clone(),
+        },
+        status.clone(),
+    )
+    .unwrap();
+    wait_for("the listener to bind", || {
+        status
+            .lock()
+            .unwrap()
+            .listen
+            .as_ref()
+            .unwrap()
+            .bound
+            .is_ok()
+    });
+    let cfg = PushConfig {
+        to: on,
+        key: key_file(&d),
+        every: Duration::from_secs(60),
+    };
+    // Ten minutes old: inside the default max-age.
+    let rec = record(600);
+    push_snapshot(&cfg, &snapshot(rec.clone()), Duration::from_secs(10)).unwrap();
+    let adopter = Adopter {
+        path: d.join(REPLICA_FILE_NAME),
+        exp: shared.clone(),
+        status: status.clone(),
+    };
+    assert!(adopter.adopt().is_ok());
+    // A reload lowers max-age under its age: the same push is now
+    // rejected, the adoption refuses what is kept, and the row says so.
+    let mut lower = exp();
+    lower.spec.max_age_secs = 300;
+    set_expectations(&shared, &status, lower);
+    let e = push_snapshot(&cfg, &snapshot(rec), Duration::from_secs(10)).unwrap_err();
+    assert!(e.contains("past max-age"), "{e}");
+    assert_eq!(adopter.adopt().unwrap_err().code(), "too-old");
+    let st = status.lock().unwrap();
+    assert_eq!(st.listen.as_ref().unwrap().max_age_secs, 300);
+}
+
+#[test]
+fn a_kept_replica_refused_at_start_is_reported() {
+    let d = tmpdir("refused-at-start");
+    let now = now_unix();
+    keep(
+        &d.join(REPLICA_FILE_NAME),
+        received(record(600), now),
+        &exp(),
+        now,
+    )
+    .unwrap();
+    // The next start has a max-age under the replica's age.
+    let mut lower = exp();
+    lower.spec.max_age_secs = 300;
+    let status = shared_status();
+    let _w = spawn_listener(
+        ListenConfig {
+            on: free_port(),
+            from: "127.0.0.1".parse().unwrap(),
+            key: key_file(&d),
+            dir: d.clone(),
+            exp: shared_expectations(lower),
+        },
+        status.clone(),
+    )
+    .unwrap();
+    wait_for("the listener to look at what was kept", || {
+        status
+            .lock()
+            .unwrap()
+            .listen
+            .as_ref()
+            .unwrap()
+            .refused_at_start
+            .is_some()
+    });
+    let st = status.lock().unwrap();
+    let l = st.listen.as_ref().unwrap();
+    assert!(l.held.is_none());
+    assert_eq!(l.refused_at_start.as_ref().unwrap().0, "too-old");
+    let row = st.subsystem_health(now_unix());
+    assert_eq!(row.state, HealthState::Degraded);
+    let msg = row.message.unwrap();
+    assert!(
+        msg.contains("the replica kept before this start: "),
+        "{msg}"
+    );
+}
+
+#[test]
+fn no_periodic_push_lands_after_the_gate_closes() {
+    // Nothing listens: a push would be recorded as a failure.
+    let status = shared_status();
+    let gate = PushGate::new();
+    let took = Arc::new(AtomicBool::new(false));
+    let mut w = {
+        let (gate, took) = (gate.clone(), took.clone());
+        spawn_pusher(
+            PushConfig {
+                to: free_port(),
+                key: "/nonexistent".into(),
+                every: Duration::from_millis(50),
+            },
+            status.clone(),
+            gate.clone(),
+            move || {
+                // The stop's final push begins while this snapshot is
+                // being taken.
+                gate.close();
+                took.store(true, Ordering::Release);
+                Ok(Ok(snapshot(record(0))))
+            },
+        )
+        .unwrap()
+    };
+    wait_for("the snapshot", || took.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_millis(300));
+    w.stop();
+    let st = status.lock().unwrap();
+    let p = st.push.as_ref().unwrap();
+    assert_eq!((p.kept_total, p.failed_total), (0, 0));
+}
+
+#[test]
+fn the_final_push_waits_for_a_periodic_push_under_way() {
+    let d = tmpdir("final-waits");
+    let on = free_port();
+    let status = shared_status();
+    let _w = spawn_listener(
+        ListenConfig {
+            on,
+            from: "127.0.0.1".parse().unwrap(),
+            key: key_file(&d),
+            dir: d.clone(),
+            exp: shared_expectations(exp()),
+        },
+        status.clone(),
+    )
+    .unwrap();
+    wait_for("the listener to bind", || {
+        status
+            .lock()
+            .unwrap()
+            .listen
+            .as_ref()
+            .unwrap()
+            .bound
+            .is_ok()
+    });
+    let cfg = PushConfig {
+        to: on,
+        key: key_file(&d),
+        every: Duration::from_secs(60),
+    };
+    let gate = PushGate::new();
+    // A periodic push holds the turn.
+    let turn = gate.turn();
+    let fin = {
+        let (cfg, gate) = (cfg.clone(), gate.clone());
+        std::thread::spawn(move || push_final(&cfg, &gate, &snapshot(record(0))))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(gate.is_closed());
+    assert!(!d.join(REPLICA_FILE_NAME).exists(), "it went ahead");
+    drop(turn);
+    fin.join().unwrap().unwrap();
+    assert!(d.join(REPLICA_FILE_NAME).exists());
 }

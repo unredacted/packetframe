@@ -539,6 +539,33 @@ pub fn keep(
 
 pub type SharedReplicaStatus = Arc<Mutex<ReplicaStatus>>;
 
+/// What a replica is judged against, shared by the listener and the
+/// adoption: a reload that changes `route-ledger max-age` reaches both
+/// ([`set_expectations`]).
+pub type SharedExpectations = Arc<Mutex<OwnedExpectations>>;
+
+pub fn shared_expectations(exp: OwnedExpectations) -> SharedExpectations {
+    Arc::new(Mutex::new(exp))
+}
+
+fn current(exp: &SharedExpectations) -> OwnedExpectations {
+    exp.lock().expect("replica expectations lock").clone()
+}
+
+/// A reload's expectations: every push and the adoption from now on are
+/// judged against them, and the listener's row reports the new `max-age`.
+pub fn set_expectations(
+    exp: &SharedExpectations,
+    status: &SharedReplicaStatus,
+    new: OwnedExpectations,
+) {
+    let max_age = new.spec.max_age_secs;
+    *exp.lock().expect("replica expectations lock") = new;
+    if let Some(l) = status.lock().expect("replica status lock").listen.as_mut() {
+        l.max_age_secs = max_age;
+    }
+}
+
 pub fn shared_status() -> SharedReplicaStatus {
     Arc::new(Mutex::new(ReplicaStatus::default()))
 }
@@ -557,9 +584,11 @@ pub struct PushStatus {
     pub last_kept: Option<Pushed>,
     /// The latest attempt's failure, while the latest attempt failed.
     pub failing: Option<(u64, String)>,
-    /// The latest attempt found no route-source route to push: this box
-    /// is the passive one. Not a failure.
-    pub idle: bool,
+    /// The latest attempt found nothing this box should push, and why:
+    /// no route-source routes (the passive box), or routes its route
+    /// source has not re-confirmed since its session went down. Not a
+    /// failure.
+    pub idle: Option<&'static str>,
     pub kept_total: u64,
     pub failed_total: u64,
 }
@@ -585,6 +614,9 @@ pub struct ListenStatus {
     /// The latest push's rejection, while the latest push was rejected:
     /// when, its code, why.
     pub rejecting: Option<(u64, &'static str, String)>,
+    /// The replica an earlier process kept, refused when this one
+    /// started (code, why), until a push replaces it.
+    pub refused_at_start: Option<(&'static str, String)>,
     pub kept_total: u64,
     pub rejected_total: u64,
     /// The `route-ledger max-age` a held replica is judged against.
@@ -625,12 +657,15 @@ impl ReplicaStatus {
         let serving = self
             .push
             .as_ref()
-            .is_some_and(|p| !p.idle && p.kept_total + p.failed_total > 0);
+            .is_some_and(|p| p.idle.is_none() && p.kept_total + p.failed_total > 0);
         let waiting = !serving && self.adoption.is_none();
         if let Some(p) = &self.push {
             let mut m = format!("push to {}", p.to);
             match (&p.failing, &p.last_kept) {
-                _ if p.idle => m.push_str(": nothing to push (no route-source routes here)"),
+                _ if p.idle.is_some() => m.push_str(&format!(
+                    ": nothing to push ({})",
+                    p.idle.unwrap_or_default()
+                )),
                 (Some((at, why)), last) => {
                     degraded = true;
                     m.push_str(&format!(": failing ({} ago): {why}", ago(*at)));
@@ -685,7 +720,13 @@ impl ReplicaStatus {
                             }
                         ));
                     }
-                    None => m.push_str(": no replica yet"),
+                    None => match &l.refused_at_start {
+                        Some((_, why)) => {
+                            degraded |= waiting;
+                            m.push_str(&format!(": the replica kept before this start: {why}"));
+                        }
+                        None => m.push_str(": no replica yet"),
+                    },
                 }
                 if let Some((at, _, why)) = &l.rejecting {
                     degraded |= waiting;
@@ -816,7 +857,7 @@ pub struct ListenConfig {
     pub from: IpAddr,
     pub key: PathBuf,
     pub dir: PathBuf,
-    pub exp: OwnedExpectations,
+    pub exp: SharedExpectations,
 }
 
 impl ListenConfig {
@@ -885,9 +926,10 @@ pub fn spawn_listener(cfg: ListenConfig, status: SharedReplicaStatus) -> std::io
             bound: Err("not bound yet".into()),
             held: None,
             rejecting: None,
+            refused_at_start: None,
             kept_total: 0,
             rejected_total: 0,
-            max_age_secs: cfg.exp.spec.max_age_secs,
+            max_age_secs: current(&cfg.exp).spec.max_age_secs,
         });
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -905,19 +947,29 @@ pub fn spawn_listener(cfg: ListenConfig, status: SharedReplicaStatus) -> std::io
 }
 
 fn listen_loop(cfg: ListenConfig, status: SharedReplicaStatus, stop: Arc<AtomicBool>) {
-    // What an earlier process kept, if it still passes: the status says
-    // what a failover would seed from before the next push arrives.
-    if let Ok(l) = read_and_judge(&cfg.path(), &cfg.exp.at(super::route_ledger::now_unix())) {
-        if let Some(ls) = status.lock().expect("replica status lock").listen.as_mut() {
-            ls.held = Some(HeldReplica {
-                received_at_unix: 0,
-                written_at_unix: l.meta.written_at_unix,
-                confirmed_at_unix: l.meta.confirmed_at_unix,
-                counts: l.counts,
-                attested: l.attested,
-                writer_version: l.meta.writer_version.clone(),
-                skew_secs: 0,
-            });
+    // What an earlier process kept: the status says what a failover would
+    // seed from before the next push arrives, or that it would load cold.
+    let exp = current(&cfg.exp);
+    let found = read_and_judge(&cfg.path(), &exp.at(super::route_ledger::now_unix()));
+    if let Some(ls) = status.lock().expect("replica status lock").listen.as_mut() {
+        match found {
+            Ok(l) => {
+                ls.held = Some(HeldReplica {
+                    received_at_unix: 0,
+                    written_at_unix: l.meta.written_at_unix,
+                    confirmed_at_unix: l.meta.confirmed_at_unix,
+                    counts: l.counts,
+                    attested: l.attested,
+                    writer_version: l.meta.writer_version.clone(),
+                    skew_secs: 0,
+                })
+            }
+            Err(Refusal::Missing) => {}
+            Err(r) => {
+                let why = refusal_brief(&r);
+                tracing::warn!(reason = r.code(), detail = %why, "the route-ledger replica kept before this start does not pass; until a push replaces it, a failover loads cold");
+                ls.refused_at_start = Some((r.code(), why));
+            }
         }
     }
     let set_bound = |r: Result<(), String>| {
@@ -1002,8 +1054,9 @@ fn serve(mut stream: TcpStream, cfg: &ListenConfig) -> Result<HeldReplica, Rejec
         started + TRANSFER_BUDGET,
     )
     .map_err(Rejection::Wire);
+    let exp = current(&cfg.exp);
     let outcome =
-        received.and_then(|r| keep(&cfg.path(), r, &cfg.exp, super::route_ledger::now_unix()));
+        received.and_then(|r| keep(&cfg.path(), r, &exp, super::route_ledger::now_unix()));
     let verdict = match &outcome {
         Ok(_) => Ok(()),
         Err(r) => Err(r.describe()),
@@ -1033,6 +1086,7 @@ fn record_receive(status: &SharedReplicaStatus, outcome: Result<HeldReplica, Rej
             let first = l.kept_total == 0 || l.rejecting.is_some();
             l.kept_total += 1;
             l.rejecting = None;
+            l.refused_at_start = None;
             let age = now.saturating_sub(h.confirmed_at_unix.min(h.written_at_unix));
             tracing::info!(
                 prefixes_v4 = h.counts.v4.prefixes,
@@ -1086,6 +1140,44 @@ pub struct Snapshot {
     pub took: Duration,
 }
 
+/// What a snapshot found to push.
+pub type Pushable = Result<Snapshot, &'static str>;
+
+/// Nothing to push: the mirror holds no route-source routes.
+pub const NOTHING_NO_ROUTES: &str = "no route-source routes here";
+/// Nothing to push: some route-source routes are unconfirmed since the
+/// route source's session went down (or since a seed), so this box is not
+/// the one being fed.
+pub const NOTHING_UNCONFIRMED: &str = "route source down or not yet reconciled";
+
+/// Orders the pushes: one transfer at a time, and none of the periodic
+/// pusher's after the stop's final push has begun, so an older snapshot
+/// never lands on the standby after the stop's.
+#[derive(Debug, Default)]
+pub struct PushGate {
+    closed: AtomicBool,
+    turn: Mutex<()>,
+}
+
+impl PushGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// No periodic push starts after this.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PushConfig {
     pub to: SocketAddr,
@@ -1099,17 +1191,18 @@ pub struct PushConfig {
 pub fn spawn_pusher<F>(
     cfg: PushConfig,
     status: SharedReplicaStatus,
+    gate: Arc<PushGate>,
     mut snapshot: F,
 ) -> std::io::Result<Worker>
 where
-    F: FnMut() -> Result<Option<Snapshot>, String> + Send + 'static,
+    F: FnMut() -> Result<Pushable, String> + Send + 'static,
 {
     status.lock().expect("replica status lock").push = Some(PushStatus {
         to: cfg.to,
         every_secs: cfg.every.as_secs(),
         last_kept: None,
         failing: None,
-        idle: false,
+        idle: None,
         kept_total: 0,
         failed_total: 0,
     });
@@ -1127,15 +1220,22 @@ where
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         _ => return,
                     }
-                    if stop.load(Ordering::Acquire) {
+                    if stop.load(Ordering::Acquire) || gate.is_closed() {
                         return;
                     }
                     wait = cfg.every;
-                    let outcome = snapshot().and_then(|snap| match snap {
-                        None => Ok(None),
-                        Some(snap) => push_snapshot(&cfg, &snap, cfg.every.min(TRANSFER_BUDGET))
-                            .map(|t| Some((snap, t))),
-                    });
+                    let outcome = match snapshot() {
+                        Err(e) => Err(e),
+                        Ok(Err(nothing)) => Ok(Err(nothing)),
+                        Ok(Ok(snap)) => {
+                            let _turn = gate.turn();
+                            if gate.is_closed() {
+                                return;
+                            }
+                            push_snapshot(&cfg, &snap, cfg.every.min(TRANSFER_BUDGET))
+                                .map(|t| Ok((snap, t)))
+                        }
+                    };
                     record_push(&status, outcome);
                 }
             })?
@@ -1145,6 +1245,14 @@ where
         wake: Some(wake_tx),
         handle: Some(handle),
     })
+}
+
+/// A stop's last push: closes the gate, waits for a periodic push already
+/// under way, then pushes within [`FINAL_PUSH_BUDGET`].
+pub fn push_final(cfg: &PushConfig, gate: &PushGate, snap: &Snapshot) -> Result<Duration, String> {
+    gate.close();
+    let _turn = gate.turn();
+    push_snapshot(cfg, snap, FINAL_PUSH_BUDGET)
 }
 
 /// Push one snapshot; `Ok` with the transfer's time when the standby kept
@@ -1170,10 +1278,10 @@ pub fn push_snapshot(
 }
 
 /// Record a push's outcome; events only on a change.
-/// `Ok(None)`: nothing to push.
+/// `Ok(Err(why))`: nothing to push.
 pub fn record_push(
     status: &SharedReplicaStatus,
-    outcome: Result<Option<(Snapshot, Duration)>, String>,
+    outcome: Result<Result<(Snapshot, Duration), &'static str>, String>,
 ) {
     use packetframe_common::events::{kind, Event};
     let now = super::route_ledger::now_unix();
@@ -1182,18 +1290,18 @@ pub fn record_push(
         return;
     };
     match outcome {
-        Ok(None) => {
-            if !p.idle {
-                tracing::info!(to = %p.to, "route-ledger replica: nothing to push, the mirror holds no route-source routes (the passive box)");
+        Ok(Err(why)) => {
+            if p.idle != Some(why) {
+                tracing::info!(to = %p.to, reason = why, "route-ledger replica: nothing to push from this box");
             }
-            p.idle = true;
+            p.idle = Some(why);
             p.failing = None;
         }
-        Ok(Some((snap, transfer))) => {
+        Ok(Ok((snap, transfer))) => {
             let changed = p.kept_total == 0 || p.failing.is_some();
             p.kept_total += 1;
             p.failing = None;
-            p.idle = false;
+            p.idle = None;
             let pushed = Pushed {
                 at_unix: now,
                 confirmed_at_unix: snap.confirmed_at_unix,
@@ -1230,7 +1338,7 @@ pub fn record_push(
         Err(why) => {
             let changed = p.failing.is_none();
             p.failed_total += 1;
-            p.idle = false;
+            p.idle = None;
             tracing::warn!(to = %p.to, reason = %why, "route-ledger replica push failed; the standby keeps its previous replica");
             if changed {
                 Event::warn(crate::MODULE_NAME, kind::ROUTE_LEDGER_REPLICA_PUSH)
@@ -1251,7 +1359,7 @@ pub fn record_push(
 /// decides whether the moment qualifies; used at most once per process.
 pub struct Adopter {
     pub path: PathBuf,
-    pub exp: OwnedExpectations,
+    pub exp: SharedExpectations,
     pub status: SharedReplicaStatus,
 }
 
@@ -1259,7 +1367,8 @@ impl Adopter {
     /// The replica, if it passes now; the refusal otherwise (recorded).
     pub fn adopt(&self) -> Result<RouteLedger, Refusal> {
         let now = super::route_ledger::now_unix();
-        match read_and_judge(&self.path, &self.exp.at(now)) {
+        let exp = current(&self.exp);
+        match read_and_judge(&self.path, &exp.at(now)) {
             Ok(ledger) => {
                 self.record(Adoption::Adopted {
                     at_unix: now,

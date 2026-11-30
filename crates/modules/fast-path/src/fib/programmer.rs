@@ -686,6 +686,30 @@ impl FibProgrammerHandle {
         rx.await
             .map_err(|_| ProgrammerError::Shutdown.to_string())?
     }
+
+    /// [`Self::encode_ledger`] for `route-ledger-replica push`, taken only
+    /// while this box is the one being fed: `Ok(Err(why))` when the mirror
+    /// holds no route-source routes, or when some are unconfirmed since
+    /// the route source's session went down (a box that was primary keeps
+    /// its last session's routes for the next one; pushing them would
+    /// hand the standby a table nobody feeds) or since a seed.
+    pub async fn replica_snapshot(
+        &self,
+        identity: String,
+        written_at_unix: u64,
+    ) -> Result<Result<EncodedLedger, &'static str>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ReplicaSnapshot {
+                identity,
+                written_at_unix,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ProgrammerError::Shutdown.to_string())?;
+        rx.await
+            .map_err(|_| ProgrammerError::Shutdown.to_string())?
+    }
 }
 
 /// Shared log of every [`RouteEvent`] a [`recording_handle`] observed,
@@ -912,6 +936,9 @@ fn spawn_recorder(
                 Command::EncodeLedger { reply, .. } => {
                     let _ = reply.send(Err("a recording handle holds no mirror".into()));
                 }
+                Command::ReplicaSnapshot { reply, .. } => {
+                    let _ = reply.send(Err("a recording handle holds no mirror".into()));
+                }
                 Command::AdoptReplica { reply } => {
                     if let Some(r) = reply {
                         let _ = r.send(AdoptOutcome::NotConfigured);
@@ -981,6 +1008,13 @@ enum Command {
         identity: String,
         written_at_unix: u64,
         reply: oneshot::Sender<Result<EncodedLedger, String>>,
+    },
+    /// [`Command::EncodeLedger`] only while this box is fed. See
+    /// [`FibProgrammerHandle::replica_snapshot`].
+    ReplicaSnapshot {
+        identity: String,
+        written_at_unix: u64,
+        reply: oneshot::Sender<Result<Result<EncodedLedger, &'static str>, String>>,
     },
     /// The route source has connected: seed from the standby's replica if
     /// this is the first connect to an empty mirror. See
@@ -1540,6 +1574,10 @@ pub struct EncodedLedger {
     pub confirmed_at_unix: u64,
     /// The record is attested ([`LedgerMeta::attested_for`] is not empty).
     pub attested: bool,
+    /// Some of its route-source routes are unconfirmed since the route
+    /// source's session went down or since a seed: this box is not the
+    /// one being fed, and the record is no replica for a standby.
+    pub unconfirmed: bool,
     /// Time the programmer spent building it.
     pub took: Duration,
 }
@@ -2185,10 +2223,7 @@ impl FibProgrammer {
                 // already removed that peer's key here (review
                 // finding). Anything owed a repair counts as session
                 // state until the repair lands.
-                let any = self.replay != ReplayState::Complete
-                    || !self.recompute_owed.is_empty()
-                    || self.routes_by_peer.keys().any(|p| is_session_peer(*p));
-                let _ = reply.send(any);
+                let _ = reply.send(self.has_session_routes());
             }
             Command::SessionFamilies { reply } => {
                 // Early-exit per family: O(session peers), not O(routes),
@@ -2224,6 +2259,21 @@ impl FibProgrammer {
             } => {
                 let _ = reply.send(self.encode_ledger(identity, written_at_unix));
             }
+            Command::ReplicaSnapshot {
+                identity,
+                written_at_unix,
+                reply,
+            } => {
+                use crate::fib::replica::{NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED};
+                let r = if !self.has_session_routes() {
+                    Ok(Err(NOTHING_NO_ROUTES))
+                } else if self.unseen_session > 0 {
+                    Ok(Err(NOTHING_UNCONFIRMED))
+                } else {
+                    self.encode_ledger(identity, written_at_unix).map(Ok)
+                };
+                let _ = reply.send(r);
+            }
             Command::AdoptReplica { reply } => {
                 let outcome = self.adopt_replica();
                 if let Some(r) = reply {
@@ -2231,6 +2281,14 @@ impl FibProgrammer {
                 }
             }
         }
+    }
+
+    /// Whether the mirror holds route-source state: see
+    /// [`Command::HasSessionRoutes`]'s arm.
+    fn has_session_routes(&self) -> bool {
+        self.replay != ReplayState::Complete
+            || !self.recompute_owed.is_empty()
+            || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
     }
 
     // --- Route ledger ---
@@ -2787,6 +2845,7 @@ impl FibProgrammer {
             counts,
             confirmed_at_unix,
             attested,
+            unconfirmed: self.unseen_session > 0,
             took: started.elapsed(),
         })
     }

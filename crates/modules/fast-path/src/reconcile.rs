@@ -216,6 +216,15 @@ pub fn reconcile(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResul
             .expect("ledger status lock")
             .max_age_secs = route_ledger.max_age_secs;
     }
+    // A standby judges each push and its adoption against the ledger's
+    // settings in force when it does, as a start judges its own ledger.
+    if let (Some(exp), Some(status)) = (&state.replica_exp, &state.replica_status) {
+        crate::fib::replica::set_expectations(
+            exp,
+            status,
+            crate::linux_impl::ledger_expectations(state, cfg),
+        );
+    }
     // `route-ledger-replica`: its threads and the adoption are set up at
     // start, so a change waits for the next one. Said rather than ignored.
     let replica = crate::linux_impl::replica_specs_from_cfg(cfg);
