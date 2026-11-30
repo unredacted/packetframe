@@ -211,7 +211,13 @@ pub struct FrrAuthorityChecker {
     /// 03:00, where the journal is the record. Logging it every tick
     /// instead would be 288 identical warnings a day, which is the same
     /// as not logging it.
-    announced_revocation: Option<String>,
+    ///
+    /// With whether it was announced as upstreams loading and nothing
+    /// else: the same reason can move from that to a disqualification
+    /// the seeded fresh door refuses (another objection joins it), and
+    /// keyed on the reason alone the journal kept the loading warning
+    /// (review finding, PR #455).
+    announced_revocation: Option<(String, bool)>,
     /// [`CHECK_BUDGET`], as a field so a test can shrink it.
     check_budget: Duration,
     /// When the running check's reads must be done by. Set at the start
@@ -537,8 +543,12 @@ impl FrrAuthorityChecker {
         // changing under it, is what an operator needs in the journal;
         // the steady state is what `packetframe status` is for.
         let now_reason = snap.revoked.as_ref().map(|r| r.describe().to_string());
+        let announce_loading = snap.loading_at.is_some();
         match (&now_reason, &self.announced_revocation) {
-            (Some(now), prev) if prev.as_deref() != Some(now.as_str()) => {
+            (Some(now), prev)
+                if prev.as_ref().map(|(r, l)| (r.as_str(), *l))
+                    != Some((now.as_str(), announce_loading)) =>
+            {
                 // SUBJUNCTIVE, for the reason the status row is: this
                 // checker cannot see whether anything consults it. With
                 // no vpp-offload there is no gate at all, and with
@@ -546,7 +556,7 @@ impl FrrAuthorityChecker {
                 // discards this one — so "steering refused" would send
                 // an operator hunting a refusal that never happened
                 // (review finding, PR #234).
-                if snap.loading_at.is_some() {
+                if announce_loading {
                     // Upstreams loading and nothing else: vpp-offload's
                     // seeded fresh door may still let a fresh VPP over a
                     // whole route-ledger seed steer, so "would refuse"
@@ -565,9 +575,9 @@ impl FrrAuthorityChecker {
                          AND the counts agree"
                     );
                 }
-                self.announced_revocation = Some(now.clone());
+                self.announced_revocation = Some((now.clone(), announce_loading));
             }
-            (None, Some(prev)) => {
+            (None, Some((prev, _))) => {
                 info!(
                     cleared = %prev,
                     "completeness authority: mirror eligible again"
@@ -1368,6 +1378,8 @@ mod tests {
         assert!(msg.contains("seeded door"), "{msg}");
         assert!(!msg.contains("DISQUALIFIED"), "{msg}");
         assert!(!msg.contains("would be refused"), "{msg}");
+        let reason = "upstream 192.0.2.1 is not Established".to_string();
+        assert_eq!(checker.announced_revocation, Some((reason.clone(), true)));
 
         vtysh.config_times_out.store(true, Ordering::SeqCst);
         assert!(
@@ -1382,6 +1394,9 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("would be refused"), "{msg}");
+        // The same reason, no longer loading-only: announced again, as a
+        // disqualification (review finding, PR #455).
+        assert_eq!(checker.announced_revocation, Some((reason, false)));
     }
 
     /// Without a handle the snapshot follows `record`'s rule itself: a
