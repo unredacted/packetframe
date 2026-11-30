@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.8] - UNRELEASED
+
+### Changes
+
+**vpp-offload**
+
+- A member port that is administratively down no longer fails vpp-offload's start. The NIC's driver refuses every ntuple operation on a port that is down, so the first rule-table read used to fail the whole start until the next restart. Such a port now waits: it still gets its VF and its VPP interface, while its rule table, `steer-capacity` and steering wait, and the other ports attach and steer as usual. The daemon checks member ports' admin state every second. When the port comes up it gets `steer-capacity`, and the steering is planned again with it, without a restart: a steer already wanted (`steer-at-start`, or steering in place) takes it in, and an unsteered box stays unsteered. When it goes down again, steering leaves it alone and its rules stay recorded. Reloads plan around a down port too. The `ports` row names waiting ports (`admin-down, waiting`); new events `port_waiting` and `port_in_service`. [#459](https://github.com/unredacted/packetframe/pull/459)
+
 ## [0.6.7] - 2026-11-30
 
 A point release on 0.6.6, about how long a fresh VPP takes to carry traffic and what a restart costs. A fresh VPP's route load uses about half the CPU on PacketFrame's side, can no longer be starved off its cores, and asks the completeness authority as soon as VPP holds the table. Under `v6 on` it steers IPv4 without waiting for IPv6. With the new `steer-inbound-first`, it steers `direction dst` ports before the rest of the table is in. `packetframe vpp restart` swaps VPP without stopping PacketFrame, and a daemon that crashed or was killed comes back on systemd's next restart. A 0.6.6 config and route ledger carry over unchanged.
