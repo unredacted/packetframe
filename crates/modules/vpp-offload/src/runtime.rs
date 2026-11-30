@@ -221,6 +221,13 @@ impl ResourceRelease for NoResources {
 /// kill-respawn loop #180 removed: each new VPP's port start
 /// re-disabled the entries within its backoff interval.
 ///
+/// When: once per freshly attached port as soon as its VF has settled
+/// (its promisc vote is in), then once per member after the attach pass
+/// as a backstop. The entries cover multicast on every member, and on a
+/// bridge member every frame not addressed to the PF's own MAC, so each
+/// port is deaf only for its own attach steps rather than until the last
+/// port has attached.
+///
 /// A trait rather than a direct ioctl so the service tests can record
 /// calls and non-Linux builds never pretend.
 pub trait RxModeKick {
@@ -228,6 +235,23 @@ pub trait RxModeKick {
     /// the AF. Any rx-mode event does it; the Linux implementation
     /// toggles `IFF_ALLMULTI`.
     fn kick(&mut self, port: &str) -> Result<(), String>;
+}
+
+/// One kernel rx-mode kick, its failure surfaced and not fatal: a
+/// teardown cannot fix a host-side ioctl, and escalating it is the #180
+/// defect with a new face. It IS a possible bridge blackout, so the
+/// warning names the by-hand remedy.
+fn kick_or_warn(kick: &mut dyn RxModeKick, port: &str) {
+    if let Err(e) = kick.kick(port) {
+        tracing::warn!(
+            port = %port,
+            error = %e,
+            "kernel rx-mode kick failed; the AF's channel-default MCAM entries \
+             for this LMAC may be disabled and the kernel PF deaf below the \
+             kernel (bridge members go dark). By hand: `ip link set <port> \
+             allmulti on` then `allmulti off`"
+        );
+    }
 }
 
 /// No kick installed: tests and harnesses. Deliberately SILENT — the
@@ -7129,7 +7153,19 @@ impl Effects for EffectsView {
     fn attach_devices(&mut self) -> Result<(), StepError> {
         let mut c = self.core.borrow_mut();
         let mode = c.attach_mode;
-        if let Err(e) = c.engine.attach_devices(mode) {
+        // The kernel PF's half of the attach, per port and as soon as
+        // its VF has settled: the VF's port start disabled the AF's
+        // channel-default MCAM entries for its LMAC, and only a PF-side
+        // rx-mode event re-enables them — the VPP-side promisc vote
+        // provably does not (w8, 2026-08-13; see [`RxModeKick`]). Kicked
+        // only after the whole pass, each port stayed deaf to everything
+        // but its own MAC while every later port attached: about a
+        // second per fresh VPP on a bridge member.
+        let core = &mut *c;
+        let attached = core
+            .engine
+            .attach_devices_with(mode, &mut |port| kick_or_warn(&mut *core.rx_kick, port));
+        if let Err(e) = attached {
             return Err(step_error(&mut c.engine, e));
         }
         // The attach built or adopted the hand-back path; an adopted one
@@ -7147,27 +7183,12 @@ impl Effects for EffectsView {
         let r = c.store.interfaces_attached(&indices);
         let _ = c.note_persist(r);
         c.publish_ports_snapshot();
-        // The kernel PF's half of the attach: the VF that just came up
-        // disabled the AF's channel-default MCAM entries for the whole
-        // LMAC, and only a PF-side rx-mode event re-enables them — the
-        // VPP-side promisc vote provably does not (w8, 2026-08-13; see
-        // [`RxModeKick`]). Per member port, after EVERY device attach,
-        // so a supervisor respawn re-asserts it on the same path that
-        // re-created the condition. Failure is surfaced, not fatal: a
-        // teardown cannot fix a host-side ioctl, and escalating it is
-        // the #180 defect with a new face — but it IS a possible bridge
-        // blackout, so the warning names the by-hand remedy.
+        // And again for every member once the pass is done, after EVERY
+        // device attach, adopted ones included: the backstop for anything
+        // later in the pass that reached the AF, and the same path a
+        // supervisor respawn takes to re-create the condition.
         for (port, _) in &indices {
-            if let Err(e) = c.rx_kick.kick(port) {
-                tracing::warn!(
-                    port = %port,
-                    error = %e,
-                    "kernel rx-mode kick failed; the AF's channel-default MCAM entries \
-                     for this LMAC may be disabled and the kernel PF deaf below the \
-                     kernel (bridge members go dark). By hand: `ip link set <port> \
-                     allmulti on` then `allmulti off`"
-                );
-            }
+            kick_or_warn(&mut *c.rx_kick, port);
         }
         Ok(())
     }

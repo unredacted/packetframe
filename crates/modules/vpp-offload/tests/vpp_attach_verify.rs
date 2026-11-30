@@ -17,7 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
-use packetframe_vpp_offload::attach::{attach_ports, AttachError, AttachMode, PortAttach};
+use packetframe_vpp_offload::attach::{
+    attach_ports, attach_ports_with, AttachError, AttachMode, PortAttach,
+};
 use packetframe_vpp_offload::cores::creation_order;
 use packetframe_vpp_offload::fib_sync::{to_prefix, PortIndex};
 use packetframe_vpp_offload::sink::{Capacity, RouteLedger};
@@ -953,6 +955,94 @@ fn attach_sends_every_message_a_forwarding_port_needs_in_order() {
             "sw_interface_set_unnumbered".to_string(),
         ]
     );
+}
+
+/// Each freshly attached port is reported settled right after its own
+/// promisc vote and before the next port's `dev_attach`, so the runtime
+/// restores its kernel PF there instead of after the whole pass.
+///
+/// A VF's port start disables the AF's channel-default MCAM entries for
+/// its LMAC; until the PF-side kick, its kernel PF hears only its own
+/// MAC. Held back to the end of the pass, the kick left each bridge
+/// member deaf while every later port attached (over a second on a
+/// gateway with five member ports).
+#[test]
+fn each_port_is_reported_settled_before_the_next_port_attaches() {
+    let fake = Fake::start(
+        "settled-order",
+        AttachBehaviour {
+            dev_index: 3,
+            sw_if_index: 7,
+            ..Default::default()
+        },
+        LookupBehaviour::Missing,
+    );
+    let mut t = fake.connect();
+    let ports = planned_ports(&[("eth2", 1), ("eth4", 1)]);
+    let mut log: Vec<String> = Vec::new();
+    {
+        let mut settled = |port: &str| {
+            // Every request so far has been answered, so the fake has
+            // already recorded it: the log interleaves exactly.
+            log.extend(fake.observed());
+            log.push(format!("settled {port}"));
+        };
+        attach_ports_with(
+            &mut t,
+            &ports,
+            &[],
+            AttachMode::Fresh,
+            TEST_LOOP_IDX,
+            &mut settled,
+        )
+        .expect("attach");
+    }
+    log.extend(fake.observed());
+
+    let at = |needle: &str, from: usize| -> usize {
+        from + log[from..]
+            .iter()
+            .position(|s| s == needle)
+            .unwrap_or_else(|| panic!("`{needle}` after {from} in {log:?}"))
+    };
+    let first = ports[0].port.clone();
+    let second = ports[1].port.clone();
+    let attach1 = at("dev_attach", 0);
+    let promisc1 = at("sw_interface_set_promisc", attach1);
+    let settled1 = at(&format!("settled {first}"), promisc1);
+    let attach2 = at("dev_attach", settled1);
+    let promisc2 = at("sw_interface_set_promisc", attach2);
+    let _ = at(&format!("settled {second}"), promisc2);
+    assert_eq!(
+        log.iter().filter(|s| s.starts_with("settled ")).count(),
+        2,
+        "once per port: {log:?}"
+    );
+}
+
+/// The reuse path re-asserts state the VPP already holds, which sends
+/// the AF no rx-mode change, so nothing is reported settled there; the
+/// runtime's kick after the pass still covers it.
+#[test]
+fn a_reused_port_is_not_reported_settled() {
+    let fake = Fake::start_with(
+        "settled-reuse",
+        AttachBehaviour::default(),
+        LookupBehaviour::Missing,
+        vec![(7, "octeon0/0".into(), 3)],
+    );
+    let mut t = fake.connect();
+    let mut settled = Vec::new();
+    attach_ports_with(
+        &mut t,
+        &ports(),
+        &[("eth3".to_string(), 7)],
+        AttachMode::Adopted,
+        TEST_LOOP_IDX,
+        &mut |p| settled.push(p.to_string()),
+    )
+    .expect("reuse");
+    assert!(settled.is_empty(), "{settled:?}");
 }
 
 /// The guard that matters most in this module. `sw_if_index` 0 is

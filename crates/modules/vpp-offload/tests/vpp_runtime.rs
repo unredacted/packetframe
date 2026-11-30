@@ -3860,8 +3860,9 @@ fn a_backlog_blocks_the_release_and_an_empty_sample_never_tears_down() {
     );
 }
 
-/// The kernel rx-mode kick runs once per member port after the device
-/// attach — the PF-side half of bringing a VF up on a shared LMAC.
+/// The kernel rx-mode kick runs for each member port as soon as its VF
+/// has settled, then once more after the attach pass — the PF-side half
+/// of bringing a VF up on a shared LMAC.
 ///
 /// w8 (primary, 2026-08-13) is the evidence this encodes: a single
 /// stable VPP — zero `VerifyFailed`, promisc vote acknowledged — and
@@ -3904,8 +3905,8 @@ fn the_rx_mode_kick_runs_per_member_after_the_device_attach() {
     let (_, _) = run_until(&mut d, &rt, t0, |d| d.state() == State::Ready);
     assert_eq!(
         kicks.borrow().as_slice(),
-        ["eth4"],
-        "one kick per member port, after the attach, exactly once"
+        ["eth4", "eth4"],
+        "per member port: one kick once its VF settles, one after the pass"
     );
 }
 
