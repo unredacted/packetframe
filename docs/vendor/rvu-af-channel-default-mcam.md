@@ -75,7 +75,11 @@ packetframe (the supervisor that runs VPP on the VF) issues the
 PF-side rx-mode toggle itself after every VF device attach
 (`RxModeKick` in `crates/modules/vpp-offload/src/runtime.rs`, PR
 #181), and keeps the VF's promisc vote asserted (PR #178) so future AF
-re-evaluations land enabled. Operators get the by-hand toggle in
+re-evaluations land enabled. The toggle runs for each port as soon as
+its VF's promisc vote is in, not after every port has attached: the
+disabled entries cover multicast on every member as well as the bridge
+traffic, and waiting for later ports cost about a second of both per
+fresh VPP. Operators get the by-hand toggle in
 `docs/runbooks/vpp-offload.md` ("A bridge-member port goes dark right
 after attach").
 

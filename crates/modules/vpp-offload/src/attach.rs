@@ -300,6 +300,32 @@ pub fn attach_ports(
     mode: AttachMode,
     loop_idx: u32,
 ) -> Result<Vec<AttachedPort>, AttachError> {
+    attach_ports_with(t, ports, known, mode, loop_idx, &mut |_| {})
+}
+
+/// [`attach_ports`], calling `vf_settled` with a port's name as soon as
+/// a freshly attached VF has sent the AF its last rx-mode change: after
+/// the port start and the promisc vote, before its VLAN subifs and
+/// before the next port's `dev_attach`.
+///
+/// That is the moment the kernel PF's rx-mode kick belongs (see
+/// `runtime::RxModeKick`). The VF's port start disables the AF's
+/// channel-default MCAM entries for its LMAC, which leaves the kernel PF
+/// receiving only frames addressed to its own MAC: a bridge member
+/// stops receiving, and every member stops receiving multicast. A kick
+/// held back until the whole pass is done leaves each port in that state
+/// while every later port attaches, a second or more per fresh VPP.
+///
+/// Not called on the reuse path: re-asserting state a VPP already holds
+/// sends the AF no rx-mode change.
+pub fn attach_ports_with(
+    t: &mut Transport,
+    ports: &[PortAttach],
+    known: &[(String, u32)],
+    mode: AttachMode,
+    loop_idx: u32,
+    vf_settled: &mut dyn FnMut(&str),
+) -> Result<Vec<AttachedPort>, AttachError> {
     // One dump for the whole pass: it both confirms recorded indices
     // still exist and is the only way to see link state.
     let existing = interfaces(t)?;
@@ -398,6 +424,9 @@ pub fn attach_ports(
         let vpp_name = set_mac(t, p, sw_if_index, p.pf_mac)?;
         set_accept_macs(t, p, sw_if_index, false)?;
         set_promisc_on(t, p, sw_if_index)?;
+        // The VF's last rx-mode change is in: its kernel PF can be
+        // restored now rather than after every later port.
+        vf_settled(&p.port);
         set_unnumbered(t, p, sw_if_index, loop_idx)?;
         // A freshly created parent cannot have subifs, so the dump
         // taken before this pass is still the right reuse authority:

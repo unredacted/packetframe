@@ -3918,11 +3918,15 @@ receive-and-drop diverts to the VF instead. It resumes when VPP
 releases the VF. Deaf is *frozen counter AND unreachable hosts AND*
 `enabled: no` *in the table* — the middle one is what pages.
 
-The module handles this itself: after every device attach it toggles
-`IFF_ALLMULTI` on each member's kernel netdev (the "rx-mode kick" —
-look for `kernel rx-mode re-asserted` in the attach log), which forces
-the PF driver to resend its rx-mode and the AF to re-install its
-defaults. The VPP-side `sw_interface_set_promisc` the attach also sends
+The module handles this itself: it toggles `IFF_ALLMULTI` on each
+member's kernel netdev (the "rx-mode kick" — look for `kernel rx-mode
+re-asserted` in the attach log), which forces the PF driver to resend
+its rx-mode and the AF to re-install its defaults. A freshly attached
+port is kicked as soon as its VF has settled (its promisc vote is in),
+before the next port attaches, and every member is kicked again once
+the attach is done. Kicked only at the end, each port stayed deaf
+while every later port attached: about a second per fresh VPP on a
+bridge member, and multicast on every member. The VPP-side `sw_interface_set_promisc` the attach also sends
 does NOT re-enable them — only a PF-side event does; that was measured,
 not assumed (w6: five kick cycles, ~1 s recovery each; w8: a stable
 promisc-voting VPP went dark anyway).

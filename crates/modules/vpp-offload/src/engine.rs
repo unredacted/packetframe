@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
 
-use crate::attach::{attach_ports, AttachError, AttachMode, AttachedPort, PortAttach};
+use crate::attach::{attach_ports_with, AttachError, AttachMode, AttachedPort, PortAttach};
 use crate::fib_sync::{
     build_paths, cap_paths, path_set_of, DrainStats, Drainer, FamilyPolicy, PortIndex,
     ResolvedPath, DEFAULT_WINDOW,
@@ -3539,6 +3539,18 @@ impl ConvergenceEngine {
     /// every single route — which the drainer handles correctly but
     /// which would burn a whole convergence cycle doing nothing.
     pub fn attach_devices(&mut self, mode: AttachMode) -> Result<(), EngineError> {
+        self.attach_devices_with(mode, &mut |_| {})
+    }
+
+    /// [`Self::attach_devices`], calling `vf_settled` with each freshly
+    /// attached port as soon as its VF has sent the AF its last rx-mode
+    /// change (see [`crate::attach::attach_ports_with`]): where the
+    /// runtime restores the kernel PF's receive.
+    pub fn attach_devices_with(
+        &mut self,
+        mode: AttachMode,
+        vf_settled: &mut dyn FnMut(&str),
+    ) -> Result<(), EngineError> {
         // Converging from here, not from `begin_resync`: see
         // `Phase::Attach` for the deadline this sets.
         self.phase = Some(Phase::Attach);
@@ -3613,7 +3625,7 @@ impl ConvergenceEngine {
         let result = match loop_index {
             Ok(idx) => {
                 self.loop_index = Some(idx);
-                attach_ports(t, &ports, &known, mode, idx)
+                attach_ports_with(t, &ports, &known, mode, idx, vf_settled)
             }
             Err(e) => Err(e),
         };
