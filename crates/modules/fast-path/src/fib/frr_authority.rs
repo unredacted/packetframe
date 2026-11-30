@@ -468,6 +468,7 @@ impl FrrAuthorityChecker {
             other => other,
         };
         let readable = !matches!(obs, AuthorityObservation::Unreadable);
+        let loading = matches!(obs, AuthorityObservation::Loading(_));
         if let Some(handle) = self.completeness.as_ref() {
             handle.record(obs);
         }
@@ -522,6 +523,16 @@ impl FrrAuthorityChecker {
                 Eligibility::Unknown(_) => snap.revoked.clone(),
             },
         };
+        // Whether that revocation is upstreams loading and nothing else:
+        // from the handle, the reading vpp-offload's seeded fresh door
+        // acts on, so the row cannot tell a different story from the
+        // gate. Without one, the same rule `record` applies: a readable
+        // check sets or clears it, an unreadable one leaves it.
+        snap.loading_at = match self.completeness.as_ref() {
+            Some(handle) => handle.loading_only(),
+            None if readable => loading.then_some(at),
+            None => snap.loading_at,
+        };
         // Transitions only. Entering a revocation, or the reason
         // changing under it, is what an operator needs in the journal;
         // the steady state is what `packetframe status` is for.
@@ -535,12 +546,25 @@ impl FrrAuthorityChecker {
                 // discards this one — so "steering refused" would send
                 // an operator hunting a refusal that never happened
                 // (review finding, PR #234).
-                warn!(
-                    reason = %now,
-                    "completeness authority: mirror DISQUALIFIED — a steering gate that \
-                     consults this authority would refuse until a check comes back clean AND \
-                     the counts agree"
-                );
+                if snap.loading_at.is_some() {
+                    // Upstreams loading and nothing else: vpp-offload's
+                    // seeded fresh door may still let a fresh VPP over a
+                    // whole route-ledger seed steer, so "would refuse"
+                    // is not the whole prediction.
+                    warn!(
+                        reason = %now,
+                        "completeness authority: upstreams still loading — a steering gate \
+                         that consults this authority waits for them, except a fresh VPP's \
+                         over a whole route-ledger seed (the seeded fresh door)"
+                    );
+                } else {
+                    warn!(
+                        reason = %now,
+                        "completeness authority: mirror DISQUALIFIED — a steering gate that \
+                         consults this authority would refuse until a check comes back clean \
+                         AND the counts agree"
+                    );
+                }
                 self.announced_revocation = Some(now.clone());
             }
             (None, Some(prev)) => {
@@ -1307,5 +1331,88 @@ mod tests {
         );
         assert!(!checker.seed_blocked_last);
         assert!(!early_check_due(Some(&status), checker.seed_blocked_last));
+    }
+
+    /// The `fib-integrity` row for what the checker left in `snapshot`.
+    async fn row(snapshot: &SharedSnapshot) -> String {
+        let snap = snapshot.read().await.clone();
+        crate::fib::integrity_status::IntegrityPosture::observe(&snap, Instant::now())
+            .subsystem_health()
+            .message
+            .expect("a message")
+    }
+
+    /// A check whose only objection is an upstream still loading says so
+    /// on the row, and does not predict a refusal: vpp-offload's seeded
+    /// fresh door lets a fresh VPP over a whole seed steer through it.
+    /// The snapshot carries the handle's own reading, the one the door
+    /// acts on. Any other objection in the same check (here the export
+    /// policy unread) is a disqualification again.
+    #[tokio::test]
+    async fn a_loading_only_check_reads_as_loading_on_the_row() {
+        let vtysh = Arc::new(Scripted::default());
+        vtysh.upstream_down.store(true, Ordering::SeqCst);
+        let (mut checker, handle, snapshot) = checker_with_handle(vtysh.clone());
+
+        assert!(checker.run_check().await);
+        assert!(
+            handle.loading_only().is_some(),
+            "the fixture is loading-only"
+        );
+        assert_eq!(snapshot.read().await.loading_at, handle.loading_only());
+        let msg = row(&snapshot).await;
+        assert!(
+            msg.starts_with("upstreams loading: upstream 192.0.2.1 is not Established"),
+            "{msg}"
+        );
+        assert!(msg.contains("seeded door"), "{msg}");
+        assert!(!msg.contains("DISQUALIFIED"), "{msg}");
+        assert!(!msg.contains("would be refused"), "{msg}");
+
+        vtysh.config_times_out.store(true, Ordering::SeqCst);
+        assert!(
+            checker.run_check().await,
+            "a down upstream is positive evidence"
+        );
+        assert_eq!(handle.loading_only(), None);
+        assert_eq!(snapshot.read().await.loading_at, None);
+        let msg = row(&snapshot).await;
+        assert!(
+            msg.starts_with("DISQUALIFIED: upstream 192.0.2.1 is not Established"),
+            "{msg}"
+        );
+        assert!(msg.contains("would be refused"), "{msg}");
+    }
+
+    /// Without a handle the snapshot follows `record`'s rule itself: a
+    /// readable loading check sets it, and a check that read nothing
+    /// leaves it, as it leaves the revocation.
+    #[tokio::test]
+    async fn without_a_handle_an_unreadable_tick_keeps_the_loading_reading() {
+        let (prog, _log) = recording_handle();
+        let vtysh = Arc::new(DownThenGone {
+            gone: AtomicBool::new(false),
+        });
+        let snapshot = shared_snapshot();
+        let mut checker = FrrAuthorityChecker::with_vtysh(
+            config(),
+            vtysh.clone(),
+            snapshot.clone(),
+            prog,
+            CancellationToken::new(),
+        );
+
+        checker.run_check().await;
+        let first = snapshot.read().await.loading_at;
+        assert!(
+            first.is_some(),
+            "an upstream down and nothing else is loading-only"
+        );
+        assert!(row(&snapshot).await.starts_with("upstreams loading: "));
+
+        vtysh.gone.store(true, Ordering::SeqCst);
+        checker.run_check().await;
+        assert_eq!(snapshot.read().await.loading_at, first);
+        assert!(row(&snapshot).await.starts_with("upstreams loading: "));
     }
 }

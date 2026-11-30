@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.8] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- Under `integrity-authority frr`, the `fib-integrity` row reads `upstreams loading: …; a steer waits unless a fresh VPP takes the seeded door` when upstreams still loading is the authority's only objection, instead of `DISQUALIFIED: …; a steer would be refused`. A fresh VPP over a whole route-ledger seed steers through that state, so the old row predicted a refusal that does not happen. Every other disqualification reads as before. [#455](https://github.com/unredacted/packetframe/pull/455)
+
 ## [0.6.7] - 2026-11-30
 
 A point release on 0.6.6, about how long a fresh VPP takes to carry traffic and what a restart costs. A fresh VPP's route load uses about half the CPU on PacketFrame's side, can no longer be starved off its cores, and asks the completeness authority as soon as VPP holds the table. Under `v6 on` it steers IPv4 without waiting for IPv6. With the new `steer-inbound-first`, it steers `direction dst` ports before the rest of the table is in. `packetframe vpp restart` swaps VPP without stopping PacketFrame, and a daemon that crashed or was killed comes back on systemd's next restart. A 0.6.6 config and route ledger carry over unchanged.
