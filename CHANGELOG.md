@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- A member port that is administratively down no longer fails vpp-offload's start. The NIC's driver refuses every ntuple operation on a port that is down, so the first rule-table read used to fail the whole start until the next restart. Such a port now waits: it still gets its VF and its VPP interface, while its rule table, `steer-capacity` and steering wait, and the other ports attach and steer as usual. The daemon checks member ports' admin state every second. When the port comes up it gets `steer-capacity`, and the steering is planned again with it, without a restart: a steer already wanted (`steer-at-start`, or steering in place) takes it in, and an unsteered box stays unsteered. When it goes down again, steering leaves it alone and its rules stay recorded. Reloads plan around a down port too. The `ports` row names waiting ports (`admin-down, waiting`); new events `port_waiting` and `port_in_service`. [#459](https://github.com/unredacted/packetframe/pull/459)
+- A member port that is administratively down no longer fails vpp-offload's start. The NIC's driver refuses every ntuple operation on a down port, which used to fail the whole start until the next restart. Such a port now gets its VF and VPP interface, while its rule table, `steer-capacity` and steering wait. When it comes up, steering is planned again with it, without a restart; a steer already wanted takes it in, and an unsteered box stays unsteered. When it goes down again, its rules stay recorded and steering leaves it alone. The `ports` row names waiting ports; new events `port_waiting` and `port_in_service`. [#459](https://github.com/unredacted/packetframe/pull/459)
 
 ## [0.6.7] - 2026-11-30
 
