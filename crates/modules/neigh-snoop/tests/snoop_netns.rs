@@ -1225,6 +1225,33 @@ fn without_rearm_failed_a_failed_neighbour_waits_for_the_peer() {
     rig.stop();
 }
 
+/// `rearm-failed` added by SIGHUP picks up a neighbour the kernel failed
+/// before: that failure is never reported again, so the reload looks.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn hot_enabling_rearm_failed_repairs_an_already_failed_neighbour() {
+    let rig = Rig::start_ix("", |_| {});
+    rig.inject(&ns_with_sllao(MAC_X, v6(0x77), v6(0x200)));
+    rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    rig.set_neigh("2001:db8::77", None, "failed");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(rig.neigh("2001:db8::77").unwrap().contains("FAILED"));
+    let s = format!(
+        "module neigh-snoop\n  bridge {a} ix-mode\n  prefix {a} 198.51.100.0/24\n  \
+         prefix {a} 2001:db8::/64\n  install-rate 500/1s\n  rearm-failed 3600s\n",
+        a = rig.names.veth_a
+    );
+    let c = Config::parse(&s).unwrap();
+    let cfg = SnoopConfig::from_directives(&c.modules[0].directives).unwrap();
+    rig.engine.as_ref().unwrap().reconfigure(cfg);
+    let line = rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+    rig.wait_counter("re-arm confirmed", |s| {
+        s.bridges[0].counters.rearms[RearmOutcome::Confirmed.index()] == 1
+    });
+    rig.stop();
+}
+
 /// Notifications the kernel drops on a full receive buffer are made good
 /// by a re-read. The engine's multicast buffer is shrunk to the kernel's
 /// minimum (about one message), so one `ip neigh flush` — every delete in

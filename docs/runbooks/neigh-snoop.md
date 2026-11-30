@@ -302,7 +302,12 @@ same dispatch-time decision:
   90, 210, 450 and 930 s after the first failure: about fifteen minutes
   of cover. A failure inside a gap waits for the gap to end, and is
   re-armed then if the kernel still holds the address unresolved or not
-  at all. A spent budget counts `exhausted` (once per episode).
+  at all. A re-arm write the kernel refuses or never echoes waits the
+  same way. A spent budget counts `exhausted` (once per episode).
+- **Reload.** A SIGHUP that adds `rearm-failed` or raises `N` looks at
+  every learned address the kernel already holds INCOMPLETE or FAILED,
+  since those failures are not reported again. A spent budget stays
+  spent.
 - **Episodes.** An episode ends when the peer is heard (any admitted
   frame) or the kernel confirms the entry (REACHABLE). A bring-up starts
   every address afresh, since its seed covers all of them.
@@ -311,7 +316,8 @@ same dispatch-time decision:
   PERMANENT or NOARP is never touched, and a STALE row holding another
   MAC is left too (`skipped_kernel_mac`).
 - **Live snooping wins.** A frame from the address with a new MAC
-  replaces the table entry by the usual rules. If the entry came from
+  replaces the table entry by the usual rules, and turns a re-arm still
+  queued for it into an ordinary install. If the entry came from
   the persisted file and had not been heard yet, that counts
   `seed_total{outcome="replaced"}` and is logged with both MACs
   (`learned MAC changed`, `from_persisted=true`). A later re-arm uses
