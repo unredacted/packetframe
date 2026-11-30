@@ -3542,10 +3542,10 @@ impl ConvergenceEngine {
         self.attach_devices_with(mode, &mut |_| {})
     }
 
-    /// [`Self::attach_devices`], calling `vf_settled` with each freshly
-    /// attached port as soon as its VF has sent the AF its last rx-mode
-    /// change (see [`crate::attach::attach_ports_with`]): where the
-    /// runtime restores the kernel PF's receive.
+    /// [`Self::attach_devices`], calling `vf_settled` with each port,
+    /// attached or reused, as soon as its VF has sent the AF its last
+    /// rx-mode change (see [`crate::attach::attach_ports_with`]): where
+    /// the runtime restores the kernel PF's receive.
     pub fn attach_devices_with(
         &mut self,
         mode: AttachMode,

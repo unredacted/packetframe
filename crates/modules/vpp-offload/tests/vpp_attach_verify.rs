@@ -1020,11 +1020,16 @@ fn each_port_is_reported_settled_before_the_next_port_attaches() {
     );
 }
 
-/// The reuse path re-asserts state the VPP already holds, which sends
-/// the AF no rx-mode change, so nothing is reported settled there; the
-/// runtime's kick after the pass still covers it.
+/// A reused port is reported settled too, once, right after the reuse
+/// path's promisc vote and before its unnumbered and VLAN subifs.
+///
+/// On the reference hardware the reuse path's re-assert of an adopted
+/// port's state disables the AF's channel-default MCAM entries again,
+/// just as a fresh port start does. Kicked only after the pass, and the
+/// IPv6 hand-back that follows it, a bridge member behind a reused
+/// port lost over a second of traffic on a keep-VPP restart.
 #[test]
-fn a_reused_port_is_not_reported_settled() {
+fn a_reused_port_is_reported_settled_after_its_promisc_vote() {
     let fake = Fake::start_with(
         "settled-reuse",
         AttachBehaviour::default(),
@@ -1032,17 +1037,46 @@ fn a_reused_port_is_not_reported_settled() {
         vec![(7, "octeon0/0".into(), 3)],
     );
     let mut t = fake.connect();
-    let mut settled = Vec::new();
-    attach_ports_with(
-        &mut t,
-        &ports(),
-        &[("eth3".to_string(), 7)],
-        AttachMode::Adopted,
-        TEST_LOOP_IDX,
-        &mut |p| settled.push(p.to_string()),
-    )
-    .expect("reuse");
-    assert!(settled.is_empty(), "{settled:?}");
+    let mut log: Vec<String> = Vec::new();
+    {
+        let mut settled = |port: &str| {
+            // Every request so far has been answered, so the fake has
+            // already recorded it: the log interleaves exactly.
+            log.extend(fake.observed());
+            log.push(format!("settled {port}"));
+        };
+        attach_ports_with(
+            &mut t,
+            &ports(),
+            &[("eth3".to_string(), 7)],
+            AttachMode::Adopted,
+            TEST_LOOP_IDX,
+            &mut settled,
+        )
+        .expect("reuse");
+    }
+    log.extend(fake.observed());
+
+    assert!(
+        !log.iter().any(|s| s == "dev_attach"),
+        "the reuse path, not a re-attach: {log:?}"
+    );
+    let promisc = log
+        .iter()
+        .position(|s| s == "sw_interface_set_promisc")
+        .unwrap_or_else(|| panic!("no promisc vote: {log:?}"));
+    let settled: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.starts_with("settled "))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        settled,
+        [promisc + 1],
+        "once, right after the vote: {log:?}"
+    );
+    assert_eq!(log[promisc + 1], "settled eth3");
 }
 
 /// The guard that matters most in this module. `sw_if_index` 0 is

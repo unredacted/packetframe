@@ -221,12 +221,14 @@ impl ResourceRelease for NoResources {
 /// kill-respawn loop #180 removed: each new VPP's port start
 /// re-disabled the entries within its backoff interval.
 ///
-/// When: once per freshly attached port as soon as its VF has settled
-/// (its promisc vote is in), then once per member after the attach pass
-/// as a backstop. The entries cover multicast on every member, and on a
-/// bridge member every frame not addressed to the PF's own MAC, so each
-/// port is deaf only for its own attach steps rather than until the last
-/// port has attached.
+/// When: once per port as soon as its VF has settled (its promisc vote
+/// is in), then once per member after the attach pass as a backstop.
+/// Per port on the reuse path of an adopted VPP too: on the reference
+/// hardware re-asserting an adopted port's state disables the entries
+/// again. The entries cover multicast on every member, and on a bridge
+/// member every frame not addressed to the PF's own MAC, so each port
+/// is deaf only for its own attach steps rather than until the last
+/// port has attached and the IPv6 hand-back is set up.
 ///
 /// A trait rather than a direct ioctl so the service tests can record
 /// calls and non-Linux builds never pretend.
@@ -7154,13 +7156,15 @@ impl Effects for EffectsView {
         let mut c = self.core.borrow_mut();
         let mode = c.attach_mode;
         // The kernel PF's half of the attach, per port and as soon as
-        // its VF has settled: the VF's port start disabled the AF's
+        // its VF has settled: the VF's port start (or, on an adopted
+        // VPP, the re-assert of its state) disabled the AF's
         // channel-default MCAM entries for its LMAC, and only a PF-side
         // rx-mode event re-enables them — the VPP-side promisc vote
         // provably does not (w8, 2026-08-13; see [`RxModeKick`]). Kicked
         // only after the whole pass, each port stayed deaf to everything
-        // but its own MAC while every later port attached: about a
-        // second per fresh VPP on a bridge member.
+        // but its own MAC while every later port attached, and on an
+        // adopted VPP through the IPv6 hand-back setup too: a second or
+        // more on a bridge member.
         let core = &mut *c;
         let attached = core
             .engine
