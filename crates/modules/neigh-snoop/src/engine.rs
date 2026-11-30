@@ -49,15 +49,16 @@ use crate::frame::{self, Reject};
 use crate::frr_gate::{self, GateInput, RealVtysh, Vtysh};
 use crate::netlink::{self, LinkInfo, Messages, RequestError, Requests, REQUEST_TIMEOUT};
 use crate::persist::{self, LoadOutcome};
+use crate::rearm::{RearmState, Verdict};
 use crate::resync::Resync;
 use crate::rs_coverage;
 use crate::snapshot::{
     Counters, Coverage, CoverageState, GateSnapshot, IfaceSnapshot, InstallOutcome, LearnOutcome,
-    LinkEvent, LinkState, PersistOutcome, RsCoverageSnapshot, SeedOutcome, Snapshot,
+    LinkEvent, LinkState, PersistOutcome, RearmOutcome, RsCoverageSnapshot, SeedOutcome, Snapshot,
 };
 use crate::table::{
-    admit, install_decision, Decision, FilterReject, InstallMode, KernelMirror, LearnedTable,
-    MirrorEntry, Observe, SkipReason, DEFAULT_HOLDDOWN,
+    admit, install_decision, Decision, FilterReject, InstallMode, InstallReason, KernelMirror,
+    LearnedTable, MirrorEntry, NudState, Observe, SkipReason, DEFAULT_HOLDDOWN,
 };
 
 pub type SharedSnapshot = Arc<RwLock<Snapshot>>;
@@ -179,6 +180,8 @@ impl Vtysh for FrrQueue {
 enum Origin {
     Learn,
     Seed,
+    /// `rearm-failed`: the kernel failed a learned address ([`crate::rearm`]).
+    Rearm,
     Derived(IpAddr),
 }
 
@@ -189,14 +192,18 @@ enum Origin {
 /// retained table.
 #[derive(Clone, Copy)]
 struct PendingInstall {
-    seed: bool,
+    /// The attribution of direct evidence: `Learn`, `Seed` or `Rearm`.
+    direct: Origin,
     sibling: Option<IpAddr>,
 }
 
 impl PendingInstall {
     fn new(origin: Origin) -> Self {
         Self {
-            seed: origin == Origin::Seed,
+            direct: match origin {
+                Origin::Seed | Origin::Rearm => origin,
+                Origin::Learn | Origin::Derived(_) => Origin::Learn,
+            },
             sibling: match origin {
                 Origin::Derived(ip) => Some(ip),
                 _ => None,
@@ -210,14 +217,7 @@ impl PendingInstall {
         table: &LearnedTable,
     ) -> Option<(Origin, &crate::table::LearnedEntry)> {
         if let Some(entry) = table.get(&ip) {
-            return Some((
-                if self.seed {
-                    Origin::Seed
-                } else {
-                    Origin::Learn
-                },
-                entry,
-            ));
+            return Some((self.direct, entry));
         }
         let source = self.sibling?;
         Some((Origin::Derived(source), table.get(&source)?))
@@ -346,6 +346,10 @@ struct IfaceState {
     backpressure: Arc<AtomicU64>,
     mac_mismatch_logged: u64,
     install_failures_logged: u64,
+    /// `rearm-failed` episodes by address ([`crate::rearm`]). Cleared on
+    /// bring-up, whose seed starts every address afresh.
+    rearms: HashMap<IpAddr, RearmState>,
+    rearm_logged: u64,
 }
 
 impl IfaceState {
@@ -373,6 +377,8 @@ impl IfaceState {
             backpressure: Arc::new(AtomicU64::new(0)),
             mac_mismatch_logged: 0,
             install_failures_logged: 0,
+            rearms: HashMap::new(),
+            rearm_logged: 0,
         }
     }
 
@@ -485,6 +491,10 @@ impl IfaceState {
             Origin::Derived(_) => self.derived_last_install.get(&ip).copied(),
             _ => evidence.last_install,
         };
+        // A seed from a persisted entry not heard since this start, and
+        // a re-arm, only fill a row the kernel holds unresolved or not at
+        // all: a MAC the kernel holds was learned since, and is newer.
+        let fill_only = origin == Origin::Rearm || (origin == Origin::Seed && evidence.restored);
         match install_decision(
             mirror.get(ifindex, &ip),
             evidence.mac,
@@ -492,6 +502,11 @@ impl IfaceState {
             now,
             DEFAULT_HOLDDOWN,
         ) {
+            Decision::Install(InstallReason::MacDiffers) if fill_only => {
+                self.counters
+                    .install(InstallOutcome::Skipped(SkipReason::KernelMac));
+                None
+            }
             Decision::Install(reason) => Some((origin, ifindex, evidence.mac, reason.mode())),
             Decision::Skip(reason) => {
                 self.counters.install(InstallOutcome::Skipped(reason));
@@ -587,7 +602,10 @@ impl IfaceState {
                 self.counters.filter_reject(why);
                 continue;
             }
+            let from_persisted = self.table.get(&l.ip).is_some_and(|e| e.restored);
             let outcome = self.observe(l, wall, now);
+            // Heard: a later kernel failure is a new re-arm episode.
+            self.rearms.remove(&l.ip);
             // Any admitted observation counts as hearing a peer: a peer
             // restored from disk refreshes rather than appears, and a
             // peer added by hot reload may already be in the table.
@@ -605,12 +623,16 @@ impl IfaceState {
                 }
                 Observe::MacChanged { old } => {
                     self.counters.learn(LearnOutcome::MacChanged);
+                    if from_persisted {
+                        self.counters.seed(SeedOutcome::Replaced);
+                    }
                     self.mark_dirty(now);
                     info!(
                         bridge = %self.cfg.name,
                         ip = %l.ip,
                         old = %packetframe_common::config::format_mac(old),
                         new = %packetframe_common::config::format_mac(l.mac),
+                        from_persisted,
                         "learned MAC changed"
                     );
                 }
@@ -650,7 +672,92 @@ impl IfaceState {
     fn confirmed(&mut self, origin: Origin) {
         match origin {
             Origin::Seed => self.counters.seed(SeedOutcome::Confirmed),
+            Origin::Rearm => self.counters.rearm(RearmOutcome::Confirmed),
             Origin::Learn | Origin::Derived(_) => self.counters.install(InstallOutcome::Confirmed),
+        }
+    }
+
+    /// `rearm-failed`: the kernel holds learned `ip` unresolved, or
+    /// no longer holds it after failing it. Put the learned MAC back as
+    /// STALE if [`RearmState::verdict`] allows; otherwise wait out the
+    /// gap (housekeeping retries) or leave it to the next sighting. Only
+    /// on `ix-mode` bridges, only for learned addresses, and never a
+    /// second job for an address already queued or in flight. The
+    /// install goes through the same dispatch-time decision as every
+    /// other: a MAC the kernel confirmed meanwhile is never overridden.
+    fn rearm_failed(
+        &mut self,
+        ip: IpAddr,
+        mirror: &KernelMirror,
+        max_age: Duration,
+        wall: SystemTime,
+        now: Instant,
+    ) {
+        if !self.cfg.ix_mode || !self.up {
+            return;
+        }
+        let Some(entry) = self.table.get(&ip) else {
+            return;
+        };
+        let (last_seen, mac) = (entry.last_seen, entry.mac);
+        if self.pending.slots.contains_key(&ip) || self.in_flight.contains_key(&ip) {
+            // Its own job may still land; if the kernel holds it
+            // unresolved after that, housekeeping comes back to it.
+            self.rearms.entry(ip).or_default().waiting = true;
+            return;
+        }
+        let st = *self.rearms.entry(ip).or_default();
+        match st.verdict(last_seen, wall, max_age, now) {
+            Verdict::Now => {
+                if !self.consider_install(ip, Origin::Rearm, mirror, now) {
+                    // Skipped by the install decision (counted there).
+                    if let Some(st) = self.rearms.get_mut(&ip) {
+                        st.waiting = false;
+                    }
+                    return;
+                }
+                let st = self.rearms.entry(ip).or_default();
+                st.issued(now);
+                st.declined = false;
+                let attempt = st.attempts;
+                self.rearm_logged += 1;
+                let heard_secs_ago = wall.duration_since(last_seen).unwrap_or_default().as_secs();
+                let mac = packetframe_common::config::format_mac(mac);
+                if self.rearm_logged <= LOG_BUDGET {
+                    info!(bridge = %self.cfg.name, %ip, %mac, attempt, heard_secs_ago,
+                        "kernel failed a learned neighbour; re-armed as STALE with the learned MAC");
+                } else {
+                    debug!(bridge = %self.cfg.name, %ip, %mac, attempt, heard_secs_ago,
+                        "kernel failed a learned neighbour; re-armed as STALE with the learned MAC");
+                }
+            }
+            Verdict::Later(_) => {
+                if let Some(st) = self.rearms.get_mut(&ip) {
+                    st.waiting = true;
+                }
+            }
+            v @ (Verdict::TooOld | Verdict::Exhausted) => {
+                let Some(st) = self.rearms.get_mut(&ip) else {
+                    return;
+                };
+                st.waiting = false;
+                if std::mem::replace(&mut st.declined, true) {
+                    return;
+                }
+                let heard_secs_ago = wall.duration_since(last_seen).unwrap_or_default().as_secs();
+                if v == Verdict::TooOld {
+                    self.counters.rearm(RearmOutcome::TooOld);
+                    debug!(bridge = %self.cfg.name, %ip, heard_secs_ago,
+                        "kernel failed a learned neighbour not heard within rearm-failed; left to the next sighting");
+                } else {
+                    self.counters.rearm(RearmOutcome::Exhausted);
+                    self.rearm_logged += 1;
+                    if self.rearm_logged <= LOG_BUDGET {
+                        info!(bridge = %self.cfg.name, %ip, heard_secs_ago,
+                            "re-arms for this neighbour spent; left to the next sighting");
+                    }
+                }
+            }
         }
     }
 }
@@ -1490,6 +1597,9 @@ impl Engine {
             warn!(bridge = %self.bridges[bi].cfg.name, error = %e, "kernel state refresh failed");
         }
         self.open_capture(bi);
+        // The seed below covers every learned address; re-arm budgets
+        // start afresh from it.
+        self.bridges[bi].rearms.clear();
         self.seed(bi, now);
         info!(
             bridge = %self.bridges[bi].cfg.name,
@@ -1621,6 +1731,24 @@ impl Engine {
         if old != new {
             self.bridges[bi].reconcile_binding(&self.mirror, ip, Instant::now());
         }
+        match entry.map(|e| e.state) {
+            // The kernel confirmed it: a later failure is a new episode.
+            Some(NudState::Reachable) => {
+                self.bridges[bi].rearms.remove(&ip);
+            }
+            Some(NudState::Incomplete | NudState::Failed) => {
+                if let Some(max_age) = self.hot.rearm_failed {
+                    self.bridges[bi].rearm_failed(
+                        ip,
+                        &self.mirror,
+                        max_age,
+                        SystemTime::now(),
+                        Instant::now(),
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     // --- engine messages -------------------------------------------------
@@ -1661,6 +1789,7 @@ impl Engine {
                 };
                 match b.in_flight.remove(&ip).map(|p| p.origin) {
                     Some(Origin::Seed) => b.counters.seed(SeedOutcome::Failed),
+                    Some(Origin::Rearm) => b.counters.rearm(RearmOutcome::Failed),
                     _ => b.counters.install(InstallOutcome::Failed),
                 }
                 b.install_failures_logged += 1;
@@ -1890,6 +2019,7 @@ impl Engine {
                     );
                     match job.origin {
                         Origin::Seed => b.counters.seed(SeedOutcome::Requested),
+                        Origin::Rearm => b.counters.rearm(RearmOutcome::Requested),
                         Origin::Learn | Origin::Derived(_) => {
                             b.counters.install(InstallOutcome::Requested)
                         }
@@ -1956,12 +2086,15 @@ impl Engine {
                 if let Some(p) = b.in_flight.remove(&ip) {
                     match p.origin {
                         Origin::Seed => b.counters.seed(SeedOutcome::Unconfirmed),
+                        Origin::Rearm => b.counters.rearm(RearmOutcome::Unconfirmed),
                         Origin::Learn | Origin::Derived(_) => {
                             b.counters.install(InstallOutcome::Unconfirmed)
                         }
                     }
                 }
             }
+            self.rearm_due(bi, now);
+            let b = &self.bridges[bi];
             if b.dirty_since
                 .is_some_and(|t| now.duration_since(t) >= PERSIST_DEBOUNCE)
             {
@@ -2013,6 +2146,40 @@ impl Engine {
             }
         }
         fresh
+    }
+
+    /// Re-arms that waited out their gap: due now, and the kernel still
+    /// holds the address unresolved or not at all. Episodes of addresses
+    /// that left the table are dropped; with `rearm-failed` off, all are.
+    fn rearm_due(&mut self, bi: usize, now: Instant) {
+        let b = &mut self.bridges[bi];
+        let Some(max_age) = self.hot.rearm_failed else {
+            b.rearms.clear();
+            return;
+        };
+        let table = &b.table;
+        b.rearms.retain(|ip, _| table.get(ip).is_some());
+        let Some(ifindex) = b.ifindex.filter(|_| b.up && b.cfg.ix_mode) else {
+            return;
+        };
+        let due: Vec<IpAddr> = b
+            .rearms
+            .iter()
+            .filter(|(_, st)| st.is_due(now))
+            .map(|(ip, _)| *ip)
+            .collect();
+        let wall = SystemTime::now();
+        for ip in due {
+            let unresolved = self
+                .mirror
+                .get(ifindex, &ip)
+                .is_none_or(|e| matches!(e.state, NudState::Incomplete | NudState::Failed));
+            if unresolved {
+                b.rearm_failed(ip, &self.mirror, max_age, wall, now);
+            } else if let Some(st) = b.rearms.get_mut(&ip) {
+                st.waiting = false;
+            }
+        }
     }
 
     fn request_persist(&mut self, bi: usize, now: Instant) {
@@ -2716,5 +2883,199 @@ mod pending_tests {
         observe(&mut b, 4, MAC, later + Duration::from_secs(2));
         assert!(b.pending.slots.is_empty());
         assert!(b.next_install(0, &mirror, later).is_none());
+    }
+    mod rearm {
+        use super::*;
+        use crate::rearm::{gap_after, MAX_ATTEMPTS};
+        use crate::table::{LearnedEntry, NudState};
+
+        const HOUR: Duration = Duration::from_secs(3600);
+
+        fn ix_bridge() -> IfaceState {
+            let mut b = bridge(8, &[]);
+            b.cfg.ix_mode = true;
+            b
+        }
+
+        fn row(state: NudState, mac: Option<[u8; 6]>) -> MirrorEntry {
+            MirrorEntry { state, mac }
+        }
+
+        fn restore(b: &mut IfaceState, n: u8, mac: [u8; 6], heard: SystemTime, now: Instant) {
+            b.table.insert_restored(
+                ip(n),
+                LearnedEntry {
+                    mac,
+                    first_seen: heard,
+                    last_seen: heard,
+                    last_seen_mono: now,
+                    source: Source::ArpReply,
+                    last_install: None,
+                    restored: true,
+                },
+            );
+        }
+
+        fn rearms(b: &IfaceState, o: RearmOutcome) -> u64 {
+            b.counters.rearms[o.index()]
+        }
+
+        /// Whatever the kernel learned since this start is newer than a
+        /// persisted MAC nobody has repeated: a restored seed fills only
+        /// an absent or unresolved row. Once the address is heard live,
+        /// the usual rule (replace a STALE row holding another MAC) is back.
+        #[test]
+        fn a_restored_seed_never_replaces_a_mac_the_kernel_holds() {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut b = ix_bridge();
+            let mut mirror = KernelMirror::default();
+            restore(&mut b, 1, MAC, wall, now);
+            mirror.upsert(1, ip(1), row(NudState::Stale, Some(NEW_MAC)));
+            assert!(!b.consider_install(ip(1), Origin::Seed, &mirror, now));
+            assert_eq!(
+                b.counters.installs[InstallOutcome::Skipped(SkipReason::KernelMac).index()],
+                1
+            );
+            for state in [NudState::Failed, NudState::Incomplete] {
+                mirror.upsert(1, ip(1), row(state, None));
+                assert!(b.consider_install(ip(1), Origin::Seed, &mirror, now));
+                let job = b.next_install(0, &mirror, now).unwrap();
+                assert_eq!((job.mac, job.mode), (MAC, InstallMode::NoOverride));
+            }
+            mirror.remove(1, &ip(1));
+            assert!(b.consider_install(ip(1), Origin::Seed, &mirror, now));
+            b.pending = PendingInstalls::default();
+            // Heard live with the same MAC: no longer restored.
+            mirror.upsert(1, ip(1), row(NudState::Stale, Some(NEW_MAC)));
+            observe(&mut b, 1, MAC, now);
+            assert!(b.consider_install(ip(1), Origin::Seed, &mirror, now));
+            let job = b.next_install(0, &mirror, now).unwrap();
+            assert_eq!(job.mode, InstallMode::Replace);
+        }
+
+        #[test]
+        fn a_failure_rearms_at_once_then_waits_out_the_gap() {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut b = ix_bridge();
+            let mut mirror = KernelMirror::default();
+            restore(&mut b, 1, MAC, wall - Duration::from_secs(120), now);
+            mirror.upsert(1, ip(1), row(NudState::Failed, None));
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            let job = b.next_install(0, &mirror, now).unwrap();
+            assert_eq!((job.ip, job.mac, job.origin), (ip(1), MAC, Origin::Rearm));
+            assert_eq!(job.mode, InstallMode::NoOverride);
+            b.pending.remove(&ip(1));
+            assert_eq!(b.rearms[&ip(1)].attempts, 1);
+            // Failed again inside the gap: waits, nothing queued.
+            let soon = now + Duration::from_secs(5);
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, soon);
+            assert!(b.pending.slots.is_empty());
+            assert!(b.rearms[&ip(1)].waiting);
+            assert!(!b.rearms[&ip(1)].is_due(soon));
+            let due = now + gap_after(1);
+            assert!(b.rearms[&ip(1)].is_due(due));
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, due);
+            assert_eq!(b.pending.len(), 1);
+            assert_eq!(b.rearms[&ip(1)].attempts, 2);
+        }
+
+        #[test]
+        fn budget_and_age_bound_it_and_count_once_per_episode() {
+            let mut now = Instant::now();
+            let wall = SystemTime::now();
+            let mut b = ix_bridge();
+            let mut mirror = KernelMirror::default();
+            restore(&mut b, 1, MAC, wall, now);
+            restore(&mut b, 2, NEW_MAC, wall - 2 * HOUR, now);
+            mirror.upsert(1, ip(1), row(NudState::Failed, None));
+            mirror.upsert(1, ip(2), row(NudState::Failed, None));
+            for _ in 0..MAX_ATTEMPTS {
+                b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+                b.pending = PendingInstalls::default();
+                now += gap_after(b.rearms[&ip(1)].attempts);
+            }
+            assert_eq!(b.rearms[&ip(1)].attempts, MAX_ATTEMPTS);
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            assert!(b.pending.slots.is_empty());
+            assert_eq!(rearms(&b, RearmOutcome::Exhausted), 1, "once per episode");
+            // INCOMPLETE then FAILED for an address heard too long ago.
+            b.rearm_failed(ip(2), &mirror, HOUR, wall, now);
+            b.rearm_failed(ip(2), &mirror, HOUR, wall, now);
+            assert!(b.pending.slots.is_empty());
+            assert_eq!(rearms(&b, RearmOutcome::TooOld), 1, "once per episode");
+            // A sighting starts a new episode with a fresh budget.
+            b.learn_observations(
+                &[Learned {
+                    ip: ip(1),
+                    mac: MAC,
+                    source: Source::ArpRequest,
+                }],
+                &mirror,
+                &[],
+                wall,
+                now,
+            );
+            assert!(!b.rearms.contains_key(&ip(1)));
+        }
+
+        #[test]
+        fn only_ix_mode_bridges_and_learned_addresses() {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut mirror = KernelMirror::default();
+            mirror.upsert(1, ip(1), row(NudState::Failed, None));
+            mirror.upsert(1, ip(9), row(NudState::Failed, None));
+            let mut plain = bridge(8, &[]);
+            restore(&mut plain, 1, MAC, wall, now);
+            plain.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            assert!(plain.pending.slots.is_empty());
+            assert!(plain.rearms.is_empty());
+            let mut b = ix_bridge();
+            b.rearm_failed(ip(9), &mirror, HOUR, wall, now);
+            assert!(
+                b.pending.slots.is_empty(),
+                "never learned: nothing to re-arm"
+            );
+            assert!(b.rearms.is_empty());
+        }
+
+        /// A re-arm only fills: if the kernel came to hold another MAC
+        /// in STALE before the paced job left, it is skipped.
+        #[test]
+        fn a_rearm_never_replaces_a_mac_the_kernel_holds() {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut b = ix_bridge();
+            let mut mirror = KernelMirror::default();
+            observe(&mut b, 1, MAC, now);
+            mirror.upsert(1, ip(1), row(NudState::Failed, None));
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            mirror.upsert(1, ip(1), row(NudState::Stale, Some(NEW_MAC)));
+            assert!(b.next_install(0, &mirror, now).is_none());
+            assert_eq!(
+                b.counters.installs[InstallOutcome::Skipped(SkipReason::KernelMac).index()],
+                1
+            );
+        }
+
+        /// A failure seen while the address's own job is still queued
+        /// waits for housekeeping rather than being dropped.
+        #[test]
+        fn a_failure_while_queued_waits() {
+            let now = Instant::now();
+            let wall = SystemTime::now();
+            let mut b = ix_bridge();
+            let mut mirror = KernelMirror::default();
+            restore(&mut b, 1, MAC, wall, now);
+            assert!(b.consider_install(ip(1), Origin::Seed, &mirror, now));
+            mirror.upsert(1, ip(1), row(NudState::Failed, None));
+            b.rearm_failed(ip(1), &mirror, HOUR, wall, now);
+            assert_eq!(b.pending.len(), 1, "the seed keeps its slot");
+            assert!(b.rearms[&ip(1)].is_due(now));
+            assert_eq!(b.rearms[&ip(1)].attempts, 0);
+        }
     }
 }
