@@ -7004,6 +7004,16 @@ impl Effects for EffectsView {
         // target it shapes.
         let outcome = c.steering.steer();
         c.record_steering();
+        // The whole target is what the NIC holds now, as in
+        // `restore_steer`: the inbound-first state is over. Kept, the
+        // steering row went on saying only the dst ports were steered
+        // after the full verify's steer had added the rest.
+        if matches!(
+            outcome,
+            Ok(SteerOutcome::Steered | SteerOutcome::NothingToSteer)
+        ) {
+            c.inbound = None;
+        }
         // One of the places every steer passes through — the
         // operator's reconfigure and the driver's automatic retry
         // alike — so the staged scope lands whichever asked, and
