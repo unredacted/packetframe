@@ -30,6 +30,33 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 ## [0.6.7] - UNRELEASED
 
+A point release on 0.6.6, about how long a fresh VPP takes to carry traffic and what a restart costs. A fresh VPP's route load uses about half the CPU on PacketFrame's side, can no longer be starved off its cores, and asks the completeness authority as soon as VPP holds the table. Under `v6 on` it steers IPv4 without waiting for IPv6. With the new `steer-inbound-first`, it steers `direction dst` ports before the rest of the table is in. `packetframe vpp restart` swaps VPP without stopping PacketFrame, and a daemon that crashed or was killed comes back on systemd's next restart. A 0.6.6 config and route ledger carry over unchanged.
+
+### Upgrading from 0.6.6
+
+1. Install the 0.6.7 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, with or without vpp-offload, as for 0.6.6. VPP, its steering and its routes stay up.
+
+- **`detach` keeps the fast-path route ledger, `--all` included.** A script that relied on `detach --all` for a cold load must add `--drop-ledger`. [#435](https://github.com/unredacted/packetframe/pull/435), [#437](https://github.com/unredacted/packetframe/pull/437)
+- **`detach --all` no longer removes the VFs.** They go back to `rvu_nicvf` and stay until the next reboot, and the next attach adopts them. Do not write `0` to `sriov_numvfs` by hand: removing a VF after VPP has run can panic the octeontx2 PF driver. [#446](https://github.com/unredacted/packetframe/pull/446)
+- **Under `v6 on`, IPv4 steers before IPv6.** A fresh VPP steers IPv4 once its IPv4 table verifies, and a port's `v6-divert` half follows once IPv6 verifies on its own. Expect `IPv6 half held: <reason>` in the steering row meanwhile. [#443](https://github.com/unredacted/packetframe/pull/443)
+- **A crashed or killed daemon is restarted without `detach`.** The start clears the gone daemon's pins and adopts the running VPP. A running daemon, a VPP the config cannot adopt, or a circuit-breaker trip flag still refuses the start. If you roll back to 0.6.6, run `detach --keep-vpp` before its first start, as before. [#449](https://github.com/unredacted/packetframe/pull/449)
+- **`packetframe status` takes a one-second VPP sample** when VPP is running, so it returns about a second later. [#440](https://github.com/unredacted/packetframe/pull/440)
+- **`attach-settle-time` waits only where it is needed:** between ports of one bridge, and after an attach that disturbed its link. Ports outside any bridge attach at once. [#441](https://github.com/unredacted/packetframe/pull/441)
+
+### Highlights
+
+- **A fresh VPP carries traffic sooner.**
+  - The route sender's CPU is about halved, and it moves onto VPP's main core when it is starved. [#436](https://github.com/unredacted/packetframe/pull/436), [#447](https://github.com/unredacted/packetframe/pull/447)
+  - The completeness authority is asked as soon as VPP holds the table. [#438](https://github.com/unredacted/packetframe/pull/438)
+  - Under `v6 on`, IPv4 steers without waiting for IPv6. [#443](https://github.com/unredacted/packetframe/pull/443)
+  - Optionally, `direction dst` ports steer before the rest of the table is in. [#442](https://github.com/unredacted/packetframe/pull/442)
+  - The route-ledger seed writes in batches. [#441](https://github.com/unredacted/packetframe/pull/441)
+  - Member ports' kernel side no longer goes deaf while later ports attach. [#451](https://github.com/unredacted/packetframe/pull/451)
+- **`packetframe vpp restart`** installs a new VPP without stopping PacketFrame: steering comes off, the fast path keeps forwarding, and steering returns once the fresh VPP verifies. [#439](https://github.com/unredacted/packetframe/pull/439)
+- **A crashed daemon comes back by itself** on systemd's next restart, adopting the running VPP. [#449](https://github.com/unredacted/packetframe/pull/449)
+- **`packetframe vpp`** reads VPP's statistics without clearing anything, and answers while VPP is busy loading routes. [#440](https://github.com/unredacted/packetframe/pull/440)
+
 ### Changes
 
 **fast-path**
@@ -43,7 +70,6 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - A fresh VPP's route load costs the daemon's sending thread about half the CPU it did, and a third where that thread shares VPP's main core, which shortens the load there: it writes VPP's route requests a window at a time, reads every reply already waiting at once, and sleeps briefly between reads while enough is in flight instead of waking once a route. `fresh_hold_released` adds `drain_ms` and `api_wait_ms`, the time spent sending the table and blocked on VPP's replies. [#447](https://github.com/unredacted/packetframe/pull/447)
 - A fresh VPP's hold on verify no longer waits out the completeness authority's interval once VPP has the whole table: it asks the FRR authority for a check then, again whenever the mirror has changed since, at most every 10 s, and `fresh_hold_released` counts the asks (`authority_asked`). [#438](https://github.com/unredacted/packetframe/pull/438)
 - **Behaviour change under `v6 on`:** a fresh VPP verifies and steers IPv4 once its IPv4 table is in, instead of after IPv6 too. Where a port carries `v6-divert`, the IPv6 half of steering stays out of the NIC until the IPv6 table is in and passes its own verify, then goes in by itself; IPv6 routes known to be missing (unresolvable, withheld, refused) hold it for at most 10 minutes, and failed IPv6 probes hold it until VPP restarts. The steering row reads `IPv6 half held: <reason>` meanwhile. New events: `v6_half_held`, `v6_table_ready`, `v6_table_failed` and `v6_half_steered` (`gap_ms`); `fresh_hold_released` adds `v6_owed`, and the core fence stays up until the IPv6 table is in. [#443](https://github.com/unredacted/packetframe/pull/443)
-
 - `detach --all` and a failed attach no longer remove the VFs. Removing a VF after VPP has run can panic the octeontx2 PF driver (an oops in `otx2_vf_link_event_task`), so each VF goes back to `rvu_nicvf` and stays until the next reboot, and the next attach adopts it. Do not remove them by hand. [#446](https://github.com/unredacted/packetframe/pull/446)
 - A fresh VPP no longer leaves a member port's kernel side deaf while the later ports attach. Bringing a VF up disables the NIC's default receive entries for its port, so until the rx-mode kick the kernel port receives only frames addressed to its own MAC: no multicast on any member, and nothing at all on a bridge member. The kick now runs for each port as soon as its VF has settled, before the next port attaches, and again for every member once the attach is done; before, it ran only at the end, about a second per fresh VPP. [#451](https://github.com/unredacted/packetframe/pull/451)
 
@@ -53,6 +79,35 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - `packetframe vpp restart` replaces the running VPP with a fresh process while the daemon keeps running, so a new VPP package can be installed without stopping PacketFrame: steering comes off first, the fast path, route mirror and route source stay up, the binary on disk is started and loaded from the mirror, and steering returns once it verifies. It is refused with nothing changed when the installed package's API files disagree with PacketFrame's or the NIC refuses the unsteer; each step is a `vpp_restart` event. Needs a daemon of this version. [#439](https://github.com/unredacted/packetframe/pull/439)
 - A daemon that crashed or was killed comes back on systemd's next restart: a start that finds a gone daemon's pins clears them as `packetframe detach --keep-vpp` would and attaches afresh, adopting the running VPP, where before every start refused them until someone ran `detach` by hand. A running daemon, a VPP this config cannot adopt, or a circuit-breaker trip flag still refuses the start; the `detach` event carries `trigger: start`. [#449](https://github.com/unredacted/packetframe/pull/449)
 - `packetframe detach` keeps the fast-path route ledger, `--all` included, so the start after `detach --all` (changing VPP's version, a recovery) seeds its route table instead of loading it cold. That start still refuses a ledger that is past `max-age`, from another route source or forwarding mode, damaged, or not root's own. `detach --drop-ledger` removes it for a cold load (refused with `--keep-vpp` while a VPP is on record, since that VPP keeps its routes), and the `detach` event's `route_ledger` field says what happened to it. VPP's route ledger is unchanged: `--all` still removes it. [#435](https://github.com/unredacted/packetframe/pull/435), [#437](https://github.com/unredacted/packetframe/pull/437)
+
+**Build and CI**
+
+- The vendored VPP API description (`SOURCE.json`) is re-taken from the republished VPP 26.10 build ([#444](https://github.com/unredacted/packetframe/pull/444)). The VPP restart tests run without the source tree ([#448](https://github.com/unredacted/packetframe/pull/448)). The local-prefix netns tests wait for the resolver instead of a timer, which removes a flake ([#450](https://github.com/unredacted/packetframe/pull/450)).
+
+### Known limitations
+
+- `steer-inbound-first` takes only `direction dst` ports early, and only their IPv4 rules; `src` and `both` ports and every `v6-divert` still wait for the full verify. It is off by default.
+- Bringing a VF up still leaves its port's kernel side deaf, to everything but its own MAC, from the VF's port start until its rx-mode kick: a few milliseconds, up to about 0.1 s on a slow port. This is the NIC's admin function, and the kick is the workaround.
+- VFs that `detach --all` left bound stay until the next reboot.
+- A member port with no carrier whose VF VPP holds has its default receive entries disabled for under a second, every several seconds, by the NIC's admin function. Only that port is affected.
+- `mss-clamp vlan` has now been checked with traffic through a NIC into VPP. 0.6.6's other limitations still apply.
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.7/packetframe_0.6.7_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.7/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.7_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin.
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.6...v0.6.7
 
 ## [0.6.6] - 2026-11-28
 
