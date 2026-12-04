@@ -878,6 +878,14 @@ pub struct ActiveState {
     /// What this start did with the route ledger, and the seed's
     /// progress since — shared with the control plane that applies it.
     pub ledger_status: crate::fib::route_ledger::SharedLedgerStatus,
+    /// `route-ledger-replica`'s status, when either role is configured.
+    /// Read at start, like the threads it reports on.
+    pub replica_status: Option<crate::fib::replica::SharedReplicaStatus>,
+    /// What the standby judges replicas against; a reload refreshes it.
+    pub replica_exp: Option<crate::fib::replica::SharedExpectations>,
+    /// The `route-ledger-replica` lines this start runs, so a reload that
+    /// changes them can say it takes effect at the next start.
+    pub replica_specs: Vec<packetframe_common::config::RouteLedgerReplicaSpec>,
     /// The connected routes that make a one-way fast path, as the
     /// programmer last found them against the config in force (refreshed
     /// by every SIGHUP reconcile). Reported only while the control plane
@@ -1016,6 +1024,9 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
         wan_egress: None,
         route_ledger: route_ledger_spec_from_cfg(cfg),
         ledger_status: crate::fib::route_ledger::shared_status(),
+        replica_status: None,
+        replica_exp: None,
+        replica_specs: replica_specs_from_cfg(cfg),
         one_way: std::sync::Arc::new(crate::fib::one_way::OneWayWatch::new(
             cfg.section.directives.to_vec(),
         )),
@@ -1039,6 +1050,118 @@ pub(crate) fn route_ledger_spec_from_cfg(
         .unwrap_or_default()
 }
 
+/// What a route ledger is judged against under this config: the start's
+/// own ledger, and the standby's replica as it arrives and when it is
+/// adopted.
+pub(crate) fn ledger_expectations(
+    state: &ActiveState,
+    cfg: &ModuleConfig<'_>,
+) -> crate::fib::route_ledger::OwnedExpectations {
+    // A BGP listener files every route under one peer id; a record
+    // naming any other cannot be reconciled by it.
+    let single_peer = match &state.route_source_spec {
+        Some(packetframe_common::config::RouteSourceSpec::Bgp {
+            addr,
+            port,
+            peer_as,
+            ..
+        }) => format!("{addr}:{port}")
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|listen| crate::fib::route_source_bgp::session_peer_id(listen, *peer_as)),
+        _ => None,
+    };
+    crate::fib::route_ledger::OwnedExpectations {
+        spec: state.route_ledger,
+        forwarding_mode: forwarding_mode_from_cfg(cfg),
+        identity: state
+            .route_source_spec
+            .as_ref()
+            .map(|s| s.ledger_identity()),
+        single_peer,
+        attestation_scope: state.integrity_authority.attestation_scope(),
+    }
+}
+
+/// `route-ledger-replica`, as the controller takes it. Neither role
+/// without the directive; then nothing changes.
+fn replica_wiring(
+    state: &mut ActiveState,
+    cfg: &ModuleConfig<'_>,
+) -> crate::fib::controller::ReplicaWiring {
+    use packetframe_common::config::RouteLedgerReplicaSpec;
+    let mut w = crate::fib::controller::ReplicaWiring::default();
+    for d in cfg.section.directives.iter() {
+        match d {
+            ModuleDirective::RouteLedgerReplica {
+                spec:
+                    RouteLedgerReplicaSpec::Push {
+                        to,
+                        key,
+                        every_secs,
+                    },
+                ..
+            } => {
+                w.push = Some(crate::fib::replica::PushConfig {
+                    to: *to,
+                    key: key.clone(),
+                    every: std::time::Duration::from_secs(*every_secs),
+                });
+            }
+            ModuleDirective::RouteLedgerReplica {
+                spec: RouteLedgerReplicaSpec::Listen { on, from, key, dir },
+                ..
+            } => {
+                let exp = crate::fib::replica::shared_expectations(ledger_expectations(state, cfg));
+                state.replica_exp = Some(exp.clone());
+                w.listen = Some(crate::fib::replica::ListenConfig {
+                    on: *on,
+                    from: *from,
+                    key: key.clone(),
+                    dir: dir.clone(),
+                    exp,
+                });
+            }
+            _ => {}
+        }
+    }
+    if w.push.is_some() || w.listen.is_some() {
+        let status = crate::fib::replica::shared_status();
+        state.replica_status = Some(status.clone());
+        w.status = Some(status);
+    }
+    w
+}
+
+/// The `route-ledger-replica` lines, in config order.
+pub(crate) fn replica_specs_from_cfg(
+    cfg: &ModuleConfig<'_>,
+) -> Vec<packetframe_common::config::RouteLedgerReplicaSpec> {
+    cfg.section
+        .directives
+        .iter()
+        .filter_map(|d| match d {
+            ModuleDirective::RouteLedgerReplica { spec, .. } => Some(spec.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `route-ledger-replica`'s status, for the health and metrics surfaces.
+pub fn route_ledger_replica_status(
+    state: &ActiveState,
+) -> Option<crate::fib::replica::ReplicaStatus> {
+    state.route_controller.as_ref()?;
+    Some(
+        state
+            .replica_status
+            .as_ref()?
+            .lock()
+            .expect("replica status lock")
+            .clone(),
+    )
+}
+
 /// The start's half of the route ledger: consume whatever `state-dir`
 /// holds, judge it against this config, say what happened (journal,
 /// event log, status), and hand back the seed if there is one.
@@ -1055,33 +1178,8 @@ fn take_route_ledger(
 
     let spec = state.route_ledger;
     let forwarding_mode = forwarding_mode_from_cfg(cfg);
-    let identity = state
-        .route_source_spec
-        .as_ref()
-        .map(|s| s.ledger_identity());
-    // A BGP listener files every route under one peer id; a record
-    // naming any other cannot be reconciled by it.
-    let single_peer = match &state.route_source_spec {
-        Some(packetframe_common::config::RouteSourceSpec::Bgp {
-            addr,
-            port,
-            peer_as,
-            ..
-        }) => format!("{addr}:{port}")
-            .parse::<std::net::SocketAddr>()
-            .ok()
-            .map(|listen| crate::fib::route_source_bgp::session_peer_id(listen, *peer_as)),
-        _ => None,
-    };
-    let scope = state.integrity_authority.attestation_scope();
-    let exp = Expectations {
-        spec,
-        forwarding_mode,
-        identity: identity.as_deref(),
-        single_peer,
-        attestation_scope: scope.as_deref(),
-        now_unix: crate::fib::route_ledger::now_unix(),
-    };
+    let owned = ledger_expectations(state, cfg);
+    let exp: Expectations<'_> = owned.at(crate::fib::route_ledger::now_unix());
     let outcome = consume(&state.state_dir, &exp);
     let mut status = state.ledger_status.lock().expect("ledger status lock");
     status.max_age_secs = spec.max_age_secs;
@@ -1152,6 +1250,7 @@ fn take_route_ledger(
                 unconfirmed: ledger.counts.advertisements(),
                 stream_started_at: None,
                 reconciled: None,
+                from_replica: false,
             });
             Some(ledger)
         }
@@ -2501,6 +2600,7 @@ pub fn attach(
         } else {
             discover_fdb_pin_chains(&cfg.section.directives)
         };
+        let replica = replica_wiring(state, cfg);
         let ctrl = crate::fib::controller::RouteController::start(
             &state.bpffs_root,
             crate::fib::controller::RouteFeed {
@@ -2528,6 +2628,7 @@ pub fn attach(
                     .as_ref()
                     .map(|s| s.ledger_identity()),
                 dry_run: Some(state.dry_run_gate.clone()),
+                replica,
             },
         )
         .map_err(|e| {
@@ -4643,6 +4744,9 @@ mod tests {
             wan_egress: None,
             route_ledger: packetframe_common::config::RouteLedgerSpec::default(),
             ledger_status: crate::fib::route_ledger::shared_status(),
+            replica_status: None,
+            replica_exp: None,
+            replica_specs: Vec::new(),
             one_way: Default::default(),
             dry_run_gate: crate::dry_run_gate::DryRunGate::new(
                 crate::dry_run_gate::DryRunMode::Off,

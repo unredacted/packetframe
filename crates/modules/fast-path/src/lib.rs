@@ -355,6 +355,13 @@ impl Module for FastPathModule {
         {
             l.render_metrics(out.out);
         }
+        if let Some(r) = self
+            .state
+            .as_ref()
+            .and_then(linux_impl::route_ledger_replica_status)
+        {
+            r.render_metrics(fib::route_ledger::now_unix(), out.out);
+        }
         if let Some(n) = self
             .state
             .as_ref()
@@ -435,6 +442,15 @@ impl Module for FastPathModule {
         {
             subsystems
                 .push(l.subsystem_health(fib::route_ledger::now_unix(), std::time::Instant::now()));
+        }
+        // `route-ledger-replica`, when configured: pushes, the replica a
+        // standby holds, and what the first connect did with it.
+        if let Some(r) = self
+            .state
+            .as_ref()
+            .and_then(linux_impl::route_ledger_replica_status)
+        {
+            subsystems.push(r.subsystem_health(fib::route_ledger::now_unix()));
         }
         // `dry-run`, for `on` and `until-seeded`: whether the fast path is
         // forwarding, and for `until-seeded` what the hold waits for or

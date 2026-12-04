@@ -1077,6 +1077,49 @@ pub struct Expectations<'a> {
     pub now_unix: u64,
 }
 
+/// [`Expectations`] without the clock or the borrows: what a long-lived
+/// reader of ledgers (the replica receiver, the adoption at the route
+/// source's first connect) holds, and judges each one against at the
+/// moment it reads it.
+#[derive(Debug, Clone)]
+pub struct OwnedExpectations {
+    pub spec: RouteLedgerSpec,
+    pub forwarding_mode: ForwardingMode,
+    pub identity: Option<String>,
+    pub single_peer: Option<PeerId>,
+    pub attestation_scope: Option<String>,
+}
+
+impl OwnedExpectations {
+    pub fn at(&self, now_unix: u64) -> Expectations<'_> {
+        Expectations {
+            spec: self.spec,
+            forwarding_mode: self.forwarding_mode,
+            identity: self.identity.as_deref(),
+            single_peer: self.single_peer,
+            attestation_scope: self.attestation_scope.as_deref(),
+            now_unix,
+        }
+    }
+}
+
+/// Read the record at `path` and judge it, without consuming it: the
+/// standby's replica, which stays where the receiver put it until the
+/// next push replaces it. The same provenance, size and content checks as
+/// [`consume`]; a missing file is [`Refusal::Missing`].
+pub fn read_and_judge(path: &Path, exp: &Expectations<'_>) -> Result<RouteLedger, Refusal> {
+    let bytes = match read_record(path) {
+        Ok(None) => return Err(Refusal::Missing),
+        Ok(Some(b)) => b,
+        Err(ReadFailure::Io(e)) => {
+            return Err(Refusal::Unreadable(format!("{}: {e}", path.display())))
+        }
+        Err(ReadFailure::Untrusted(why)) => return Err(Refusal::Untrusted(why)),
+        Err(ReadFailure::TooLarge { len, max }) => return Err(Refusal::TooLarge { len, max }),
+    };
+    judge(bytes, exp)
+}
+
 /// What a start did with the ledger.
 #[derive(Debug)]
 pub enum Consumed {
@@ -1203,6 +1246,14 @@ pub fn path_in(state_dir: &Path) -> PathBuf {
 pub fn write(state_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = path_in(state_dir);
     write_record_gated(&path, bytes, &|| true)
+        .map(|_| ())
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// [`write`], to any path: the standby's replica, which lives in its own
+/// directory under its own name. The same atomic, no-follow write.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_record_gated(path, bytes, &|| true)
         .map(|_| ())
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
@@ -1543,6 +1594,11 @@ pub struct SeedReport {
     /// When the first `InitiationComplete` after the seed GC'd the rest,
     /// and how many advertisements that removed.
     pub reconciled: Option<(Instant, u64)>,
+    /// The seed is a replica another box pushed
+    /// ([`crate::fib::replica`]), adopted when the route source first
+    /// connected, rather than this box's own ledger read at the start.
+    /// Everything else about it is the same.
+    pub from_replica: bool,
 }
 
 /// A GC the BGP listener is holding over routes from before this session
@@ -1657,7 +1713,8 @@ impl LedgerStatus {
     /// moved on), and a seed whose installs failed.
     ///
     /// External automation reads this message: a seeded start begins
-    /// `seeded <N> IPv4 + <M> IPv6`, an unapplied seed carries `; applying`,
+    /// `seeded <N> IPv4 + <M> IPv6` (then `(ledger` or, for an adopted
+    /// replica, `(replica`), an unapplied seed carries `; applying`,
     /// a reconciled one `GC removed <N>`, and a start with no seed begins
     /// `not used at this start`. Keep those forms.
     pub fn subsystem_health(&self, now_unix: u64, now: Instant) -> SubsystemHealth {
@@ -1680,9 +1737,10 @@ impl LedgerStatus {
             (StartReport::Seeded, None) => (HealthState::Healthy, "seeded".to_string()),
             (StartReport::Seeded, Some(s)) => {
                 let mut m = format!(
-                    "seeded {} IPv4 + {} IPv6 (ledger {} old",
+                    "seeded {} IPv4 + {} IPv6 ({} {} old",
                     s.counts.v4.prefixes,
                     s.counts.v6.prefixes,
+                    if s.from_replica { "replica" } else { "ledger" },
                     age(now_unix.saturating_sub(s.written_at_unix))
                 );
                 if s.confirmed_at_unix < s.written_at_unix {
@@ -2816,6 +2874,7 @@ mod tests {
             unconfirmed: 5,
             stream_started_at: None,
             reconciled: None,
+            from_replica: false,
         });
         assert!(st.attestation_blocker().is_some());
         assert!(st.awaiting_stream());
@@ -2850,6 +2909,7 @@ mod tests {
                 unconfirmed: 5,
                 stream_started_at: None,
                 reconciled: None,
+                from_replica: false,
             }),
             ..LedgerStatus::default()
         };
@@ -2910,6 +2970,7 @@ mod tests {
             unconfirmed: 900_000,
             stream_started_at: Some(now),
             reconciled: None,
+            from_replica: false,
         });
         let m = row(&st).message.unwrap();
         assert_eq!(
@@ -2992,6 +3053,7 @@ mod tests {
             unconfirmed: 7,
             stream_started_at: Some(since),
             reconciled: None,
+            from_replica: false,
         });
         st.gc_held = Some(held(HeldOver::Seed));
         let m = st.subsystem_health(NOW, now).message.unwrap();

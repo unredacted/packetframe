@@ -35,6 +35,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **fast-path**
 
 - Under `integrity-authority frr`, the `fib-integrity` row reads `upstreams loading: …; a steer waits unless a fresh VPP takes the seeded door` when upstreams still loading is the authority's only objection, instead of `DISQUALIFIED: …; a steer would be refused`. A fresh VPP over a whole route-ledger seed steers through that state, so the old row predicted a refusal that does not happen. Every other disqualification reads as before. [#455](https://github.com/unredacted/packetframe/pull/455)
+- New `route-ledger-replica` (default off) for an HA pair: the box with a table pushes its route ledger to the standby every `every` seconds (default 300) and at a clean stop, authenticated with HMAC-SHA256 under a shared key, and the standby keeps the newest push that passes every seed check. When its route source first connects to an empty mirror, the standby seeds from that replica as a start seeds from its own ledger, so it forwards on the table at once and an attested replica opens a fresh VPP's seeded door. A new `route-ledger-replica` status row, events `route_ledger_replica_push`, `route_ledger_replica_receive` and `route_ledger_replica_adoption`, and `route_ledger_seeded` adds `origin`. [#458](https://github.com/unredacted/packetframe/pull/458)
 
 **vpp-offload**
 
