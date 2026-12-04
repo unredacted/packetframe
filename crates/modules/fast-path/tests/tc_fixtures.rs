@@ -17,9 +17,9 @@
 mod common;
 
 use common::{
-    tc_action, xdp_action, FpCfg, Harness, Ipv4TcpBuilder, StatIdx, FP_CFG_FLAG_BLOCK_PRESENT,
-    FP_CFG_FLAG_IPV4, FP_CFG_FLAG_IPV6, FP_CFG_FLAG_MSS_CLAMP_PRESENT, FP_CFG_FLAG_PACKETFRAME_FIB,
-    FP_CFG_VERSION_V2,
+    tc_action, xdp_action, FpCfg, Harness, Ipv4TcpBuilder, Ipv6TcpBuilder, StatIdx,
+    FP_CFG_FLAG_BLOCK_PRESENT, FP_CFG_FLAG_IPV4, FP_CFG_FLAG_IPV6, FP_CFG_FLAG_MSS_CLAMP_PRESENT,
+    FP_CFG_FLAG_PACKETFRAME_FIB, FP_CFG_VERSION_V2,
 };
 
 /// Real ifindex required: tc's bpf_check_mtu resolves it against the
@@ -282,4 +282,49 @@ fn tc_fdb_pinned_nexthop_forwards() {
     assert_eq!(verdict, tc_action::TC_ACT_REDIRECT);
     assert_eq!(h.stat(StatIdx::FwdOk), fwd_before + 1);
     assert_eq!(h.stat(StatIdx::FwdOkTc), fwd_tc_before + 1);
+}
+
+/// Parity with the XDP fixtures: a link-local destination is handed to
+/// the kernel before the FIB, whose default would send it out a WAN.
+#[test]
+#[ignore = "needs CAP_BPF + BPF build; run via `sudo -E cargo test ... -- --ignored`"]
+fn tc_link_local_destinations_go_to_the_kernel() {
+    let mut h = tc_forwarding_harness();
+    h.add_fib_v4_single("0.0.0.0/0", 1);
+    h.add_allow_v6("2001:db8::/32");
+    h.add_nexthop_v6(2, LO_IFINDEX, EGRESS_MAC, NEXTHOP_MAC);
+    h.add_fib_v6_single("::/0", 2);
+
+    let v4 = |dst: [u8; 4]| {
+        Ipv4TcpBuilder {
+            src_ip: [10, 0, 0, 5],
+            dst_ip: dst,
+            ..Default::default()
+        }
+        .build()
+    };
+    let v6 = |dst: &str| {
+        Ipv6TcpBuilder {
+            dst_ip: dst.parse::<std::net::Ipv6Addr>().unwrap().octets(),
+            ..Default::default()
+        }
+        .build()
+    };
+
+    for (what, pkt) in [
+        ("169.254.1.1", v4([169, 254, 1, 1])),
+        ("fe80::1", v6("fe80::1")),
+    ] {
+        let before_ll = h.stat(StatIdx::PassLinkLocal);
+        let before_fwd = h.stat(StatIdx::FwdOk);
+        let (verdict, out) = h.run_tc(&pkt);
+        assert_eq!(verdict, tc_action::TC_ACT_OK, "{what}: kernel path");
+        assert_eq!(out, pkt, "{what}: untouched");
+        assert_eq!(h.stat(StatIdx::PassLinkLocal), before_ll + 1, "{what}");
+        assert_eq!(h.stat(StatIdx::FwdOk), before_fwd, "{what}: no forward");
+    }
+
+    // The neighbouring /16 still forwards through the default.
+    let (verdict, _) = h.run_tc(&v4([169, 255, 0, 1]));
+    assert_eq!(verdict, tc_action::TC_ACT_REDIRECT, "169.255.0.1");
 }

@@ -55,7 +55,7 @@ pub struct FpCfg {
 unsafe impl Pod for FpCfg {}
 
 pub const FP_CFG_VERSION_V2: u32 = 1;
-pub const STATS_COUNT: u32 = 55;
+pub const STATS_COUNT: u32 = 56;
 
 /// This mirror cannot drift from the library's count again.
 ///
@@ -158,6 +158,7 @@ pub enum StatIdx {
     SampleArmed = 52,
     SampleSelected = 53,
     SampleEmitFailed = 54,
+    PassLinkLocal = 55,
 }
 
 /// `ingress_ifindex` of every `BPF_PROG_TEST_RUN` XDP execution: with no

@@ -7,7 +7,9 @@
 
 use packetframe_common::module::{HealthReport, HealthState, SubsystemHealth};
 
-use crate::snapshot::{CoverageState, LinkState, Snapshot};
+use crate::snapshot::{
+    CoverageState, IfaceSnapshot, LinkState, RearmOutcome, SeedOutcome, Snapshot,
+};
 
 /// A bridge on a peering LAN always has ARP chatter; this long with
 /// nothing learnable is a capture problem, not a quiet fabric.
@@ -29,6 +31,32 @@ fn row(name: String, state: HealthState, message: String, age: Option<u64>) -> S
         message: Some(message),
         last_success_age_seconds: age,
     }
+}
+
+/// "N entries", then what the start-up seed and `rearm-failed` did,
+/// each only once it has done something.
+fn held(b: &IfaceSnapshot) -> String {
+    let c = &b.counters;
+    let mut s = format!("{} entries", b.table_entries);
+    let seed = |o: SeedOutcome| c.seeds[o.index()];
+    if seed(SeedOutcome::Requested) + seed(SeedOutcome::Expired) > 0 {
+        s.push_str(&format!(
+            "; seeded {} ({} too old, {} replaced live)",
+            seed(SeedOutcome::Confirmed),
+            seed(SeedOutcome::Expired),
+            seed(SeedOutcome::Replaced)
+        ));
+    }
+    let rearm = |o: RearmOutcome| c.rearms[o.index()];
+    if c.rearms.iter().any(|v| *v > 0) {
+        s.push_str(&format!(
+            "; re-armed {} ({} too old, {} spent)",
+            rearm(RearmOutcome::Confirmed),
+            rearm(RearmOutcome::TooOld),
+            rearm(RearmOutcome::Exhausted)
+        ));
+    }
+    s
 }
 
 pub fn health(s: &Snapshot) -> HealthReport {
@@ -61,10 +89,7 @@ pub fn health(s: &Snapshot) -> HealthReport {
                     Some(secs) if secs > HEALTH_SILENCE_SECS => row(
                         name,
                         HealthState::Degraded,
-                        format!(
-                            "no ARP/ND heard for {secs}s; {} entries held",
-                            b.table_entries
-                        ),
+                        format!("no ARP/ND heard for {secs}s; {}", held(b)),
                         Some(secs),
                     ),
                     // Broadcast ARP and multicast NS reach a non-promiscuous
@@ -75,17 +100,12 @@ pub fn health(s: &Snapshot) -> HealthReport {
                         name,
                         HealthState::Degraded,
                         format!(
-                            "promiscuous mode not confirmed; unicast ARP/ND replies may be missed ({} entries)",
-                            b.table_entries
+                            "promiscuous mode not confirmed; unicast ARP/ND replies may be missed ({})",
+                            held(b)
                         ),
                         secs,
                     ),
-                    secs => row(
-                        name,
-                        HealthState::Healthy,
-                        format!("{} entries", b.table_entries),
-                        secs,
-                    ),
+                    secs => row(name, HealthState::Healthy, held(b), secs),
                 },
             }
         };
@@ -402,6 +422,36 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("100 entries"));
+    }
+
+    /// The bridge row says what the start-up seed and the re-arm did,
+    /// each only once it has done something.
+    #[test]
+    fn bridge_row_reports_seed_and_rearm() {
+        let msg = |b: IfaceSnapshot| {
+            let r = health(&Snapshot {
+                bridges: vec![b],
+                ..Default::default()
+            });
+            state_of(&r, "snoop:br0").message.clone().unwrap()
+        };
+        assert_eq!(msg(up("br0")), "100 entries");
+        let mut b = up("br0");
+        b.counters.seeds[SeedOutcome::Requested.index()] = 90;
+        b.counters.seeds[SeedOutcome::Confirmed.index()] = 88;
+        b.counters.seeds[SeedOutcome::Expired.index()] = 3;
+        b.counters.seeds[SeedOutcome::Replaced.index()] = 2;
+        assert_eq!(
+            msg(b.clone()),
+            "100 entries; seeded 88 (3 too old, 2 replaced live)"
+        );
+        b.counters.rearms[RearmOutcome::Requested.index()] = 5;
+        b.counters.rearms[RearmOutcome::Confirmed.index()] = 4;
+        b.counters.rearms[RearmOutcome::TooOld.index()] = 1;
+        assert_eq!(
+            msg(b),
+            "100 entries; seeded 88 (3 too old, 2 replaced live); re-armed 4 (1 too old, 0 spent)"
+        );
     }
 
     #[test]

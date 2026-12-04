@@ -236,6 +236,7 @@ pub(crate) fn load_with_legacy_check(
                 last_seen_mono: now_mono.checked_sub(age).unwrap_or(now_mono),
                 source,
                 last_install: None,
+                restored: true,
             },
         ));
     }

@@ -36,9 +36,10 @@ into a VPP static neighbour.
    (`REACHABLE`, `DELAY`, `PROBE`), never touches `PERMANENT` or
    `NOARP` entries, and never installs anything but STALE.
 4. **Persists** the table as one JSON file per bridge and re-seeds the
-   kernel on start and whenever the bridge comes back. Bridges are
-   tracked **by name**, because platform daemons destroy and recreate
-   them.
+   kernel on start and whenever the bridge comes back. A persisted entry
+   not yet heard again only fills an absent or failed kernel row.
+   Bridges are tracked **by name**, because platform daemons destroy
+   and recreate them.
 5. **`ix-mode`** tells fast-path's neighbour resolver to stop issuing
    its own broadcast probes for next-hops via that bridge (packetframe-fib
    only).
@@ -72,10 +73,13 @@ module neigh-snoop
 - **Restart-only:** `bridge` (and `ix-mode`), `persist-dir`, and
   whether `frr-gate` is present plus its list names. **Hot (SIGHUP):**
   `prefix`, `deny-mac`, `peer`, `seed-max-age`, `install-rate`,
-  `table-max`, and the coverage and `frr-gate` intervals.
+  `table-max`, the coverage and `frr-gate` intervals, and
+  `rearm-failed` (off unless set: on `ix-mode` bridges, a recently heard
+  MAC the kernel failed is put back as STALE, a bounded number of times).
 - The module requires a `fast-path` section. Load refuses, among other
   things, a bridge with no prefix, a `/0` prefix, a peer outside its
-  bridge's prefixes, and `route-server` without `frr-gate`.
+  bridge's prefixes, `route-server` without `frr-gate`, and
+  `rearm-failed` with no `ix-mode` bridge.
 
 Roll out with a low `install-rate` and no `ix-mode`, and watch the
 table fill before raising the rate. Add `ix-mode`, then `frr-gate`,

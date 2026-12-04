@@ -91,10 +91,12 @@ pub fn run(op: FibOp) -> ExitCode {
                 Ok(Some(entry)) => {
                     println!("MATCH");
                     print_entry(&entry);
+                    print_link_local_note(ip);
                     ExitCode::from(EXIT_OK)
                 }
                 Ok(None) => {
                     println!("NO MATCH, {ip} has no covering prefix in FIB");
+                    print_link_local_note(ip);
                     ExitCode::from(EXIT_OK)
                 }
                 Err(e) => {
@@ -108,6 +110,24 @@ pub fn run(op: FibOp) -> ExitCode {
             print_stats(&snap);
             ExitCode::from(EXIT_OK)
         }),
+    }
+}
+
+/// The datapath hands a link-local destination to the kernel before
+/// the FIB lookup (`pass_link_local`), so a covering default printed
+/// for one is not where its packets go.
+fn print_link_local_note(ip: IpAddr) {
+    if is_link_local(ip) {
+        println!(
+            "  note: {ip} is link-local: the fast path hands it to the kernel without a FIB lookup"
+        );
+    }
+}
+
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_link_local(),
+        IpAddr::V6(a) => a.is_unicast_link_local(),
     }
 }
 
@@ -256,5 +276,23 @@ mod tests {
             mac_fmt([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
             "de:ad:be:ef:01:02"
         );
+    }
+
+    /// Same ranges as the datapath's `is_link_local_v4/v6`, which the
+    /// fixtures pin from the BPF side.
+    #[test]
+    fn link_local_note_ranges() {
+        for (ip, want) in [
+            ("169.254.0.0", true),
+            ("169.254.255.255", true),
+            ("169.253.255.255", false),
+            ("169.255.0.0", false),
+            ("fe80::1", true),
+            ("febf:ffff::1", true),
+            ("fec0::1", false),
+            ("fe7f::1", false),
+        ] {
+            assert_eq!(is_link_local(ip.parse().unwrap()), want, "{ip}");
+        }
     }
 }
