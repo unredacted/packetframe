@@ -122,6 +122,7 @@ impl InstallOutcome {
         "skipped_unknown_state",
         "skipped_holddown",
         "mac_conflict",
+        "skipped_kernel_mac",
         "queue_dropped",
     ];
     pub fn index(self) -> usize {
@@ -149,10 +150,13 @@ pub enum SeedOutcome {
     Expired,
     /// Persisted entries the file held but which did not parse.
     BadEntry,
+    /// A persisted MAC that a live sighting replaced before anything
+    /// else was heard from that address.
+    Replaced,
 }
 
 impl SeedOutcome {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     pub const LABELS: [&'static str; Self::COUNT] = [
         "requested",
         "confirmed",
@@ -160,6 +164,7 @@ impl SeedOutcome {
         "failed",
         "expired",
         "bad_entry",
+        "replaced",
     ];
     pub fn index(self) -> usize {
         match self {
@@ -169,6 +174,45 @@ impl SeedOutcome {
             Self::Failed => 3,
             Self::Expired => 4,
             Self::BadEntry => 5,
+            Self::Replaced => 6,
+        }
+    }
+}
+
+/// `rearm-failed` outcomes ([`crate::rearm`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RearmOutcome {
+    Requested,
+    /// The echo carried the learned MAC.
+    Confirmed,
+    /// No echo inside the confirmation window.
+    Unconfirmed,
+    /// The netlink write itself was refused.
+    Failed,
+    /// The kernel failed an address not heard within `rearm-failed`.
+    TooOld,
+    /// The kernel failed an address whose re-arms this episode are spent.
+    Exhausted,
+}
+
+impl RearmOutcome {
+    pub const COUNT: usize = 6;
+    pub const LABELS: [&'static str; Self::COUNT] = [
+        "requested",
+        "confirmed",
+        "unconfirmed",
+        "failed",
+        "too_old",
+        "exhausted",
+    ];
+    pub fn index(self) -> usize {
+        match self {
+            Self::Requested => 0,
+            Self::Confirmed => 1,
+            Self::Unconfirmed => 2,
+            Self::Failed => 3,
+            Self::TooOld => 4,
+            Self::Exhausted => 5,
         }
     }
 }
@@ -219,6 +263,7 @@ pub struct Counters {
     pub parse_rejects: [u64; Reject::COUNT],
     pub installs: [u64; InstallOutcome::COUNT],
     pub seeds: [u64; SeedOutcome::COUNT],
+    pub rearms: [u64; RearmOutcome::COUNT],
     pub persist: [u64; PersistOutcome::COUNT],
     pub link_events: [u64; LinkEvent::COUNT],
     pub socket_errors: u64,
@@ -248,6 +293,9 @@ impl Counters {
     }
     pub fn seed(&mut self, o: SeedOutcome) {
         self.seeds[o.index()] += 1;
+    }
+    pub fn rearm(&mut self, o: RearmOutcome) {
+        self.rearms[o.index()] += 1;
     }
     pub fn persist(&mut self, o: PersistOutcome) {
         self.persist[o.index()] += 1;
@@ -401,6 +449,7 @@ mod tests {
         check(&LearnOutcome::LABELS);
         check(&InstallOutcome::LABELS);
         check(&SeedOutcome::LABELS);
+        check(&RearmOutcome::LABELS);
         check(&PersistOutcome::LABELS);
         check(&LinkEvent::LABELS);
         check(&GateOutcome::LABELS);
@@ -418,6 +467,7 @@ mod tests {
             SkipReason::UnknownState,
             SkipReason::Holddown,
             SkipReason::MacConflict,
+            SkipReason::KernelMac,
         ]
         .into_iter()
         .enumerate()

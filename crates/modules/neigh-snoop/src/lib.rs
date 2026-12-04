@@ -20,7 +20,9 @@
 //!    limited, never overriding a MAC the kernel has confirmed;
 //! 4. persists the table per bridge and re-seeds the kernel on start
 //!    and whenever the bridge — tracked **by name**, because the
-//!    platform daemon recreates it — comes back up;
+//!    platform daemon recreates it — comes back up; with
+//!    `rearm-failed`, also re-installs a recently heard MAC the kernel
+//!    failed on an `ix-mode` bridge, a bounded number of times;
 //! 5. tells fast-path's neighbour resolver, via `ix-mode`, to stop
 //!    issuing its own broadcast probes for nexthops via those bridges;
 //! 6. optionally reconciles FRR's runtime next-hop prefix-lists (the
@@ -42,6 +44,7 @@ pub mod health;
 pub mod metrics;
 pub mod persist;
 pub mod probe_linux;
+pub mod rearm;
 pub mod resync;
 pub mod rs_coverage;
 pub mod snapshot;

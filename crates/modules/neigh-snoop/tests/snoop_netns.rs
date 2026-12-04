@@ -26,8 +26,12 @@ use std::time::{Duration, Instant};
 use packetframe_common::config::Config;
 use packetframe_neigh_snoop::cfg::SnoopConfig;
 use packetframe_neigh_snoop::engine::EngineHandle;
-use packetframe_neigh_snoop::snapshot::{InstallOutcome, ResyncOutcome, SeedOutcome, Snapshot};
-use packetframe_neigh_snoop::table::SkipReason;
+use packetframe_neigh_snoop::frame::Source;
+use packetframe_neigh_snoop::persist;
+use packetframe_neigh_snoop::snapshot::{
+    InstallOutcome, RearmOutcome, ResyncOutcome, SeedOutcome, Snapshot,
+};
+use packetframe_neigh_snoop::table::{LearnedEntry, LearnedTable, SkipReason};
 
 // --- netns plumbing ------------------------------------------------------
 
@@ -472,6 +476,35 @@ impl Rig {
         }
     }
 
+    /// An `ix-mode` bridge with `extra` directives appended. `before`
+    /// runs once the namespace exists and before the engine starts: to
+    /// write a persisted table, or to give the kernel rows of its own.
+    fn start_ix(extra: &str, before: impl FnOnce(&Names)) -> Self {
+        let names = Names::new();
+        let guard = NetnsGuard::setup(&names);
+        std::fs::create_dir_all(&names.persist).unwrap();
+        before(&names);
+        let ns_fd = enter_netns(&names.netns);
+        let s = format!(
+            "module neigh-snoop\n  bridge {a} ix-mode\n  prefix {a} 198.51.100.0/24\n  \
+             prefix {a} 2001:db8::/64\n  install-rate 500/1s\n{extra}",
+            a = names.veth_a
+        );
+        let c = Config::parse(&s).unwrap();
+        let cfg = SnoopConfig::from_directives(&c.modules[0].directives).unwrap();
+        let engine = EngineHandle::start(cfg, names.persist.clone()).expect("engine start");
+        let b_ifindex = if_nametoindex(&names.veth_b);
+        let injector = open_packet_socket(b_ifindex);
+        Self {
+            names,
+            _guard: guard,
+            _ns_fd: ns_fd,
+            engine: Some(engine),
+            injector,
+            b_ifindex,
+        }
+    }
+
     fn inject(&self, frame: &[u8]) {
         send_frame(&self.injector, self.b_ifindex, frame);
     }
@@ -879,6 +912,343 @@ fn emits_nothing() {
         ours, 0,
         "the snooped interface emitted ARP/ND during a learn cycle"
     );
+    rig.stop();
+}
+
+/// A persisted table as a previous run would have left it: each entry
+/// `(address, MAC, last heard this long ago)`.
+fn write_cache(names: &Names, entries: &[(Ipv6Addr, [u8; 6], Duration)]) {
+    let now = std::time::SystemTime::now();
+    let mut t = LearnedTable::new(64);
+    for &(ip, mac, ago) in entries {
+        t.insert_restored(
+            ip.into(),
+            LearnedEntry {
+                mac,
+                first_seen: now - ago,
+                last_seen: now - ago,
+                last_seen_mono: Instant::now(),
+                source: Source::NeighborSolicitation,
+                last_install: None,
+                restored: false,
+            },
+        );
+    }
+    let json = persist::to_json(&t, &names.veth_a, now);
+    persist::save(&persist::file_path(&names.persist, &names.veth_a), &json).unwrap();
+}
+
+/// ARP and ICMPv6 ND frames the tap holds with `src` as the Ethernet
+/// source, drained without blocking.
+fn own_arp_nd(tap: &OwnedFd, src: [u8; 6]) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut ours = 0usize;
+    loop {
+        let n = unsafe {
+            libc::recv(
+                tap.as_raw_fd(),
+                buf.as_mut_ptr() as *mut _,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n <= 0 {
+            return ours;
+        }
+        let f = &buf[..n as usize];
+        if f.len() >= 14 && f[6..12] == src {
+            let ethertype = u16::from_be_bytes([f[12], f[13]]);
+            let is_arp = ethertype == 0x0806;
+            let is_nd = ethertype == 0x86dd
+                && f.len() > 54
+                && f[20] == 58
+                && (f[54] == 135 || f[54] == 136);
+            if is_arp || is_nd {
+                ours += 1;
+            }
+        }
+    }
+}
+
+const MIN: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The start-up seed from the persisted table: an entry heard within
+/// `seed-max-age` is installed STALE at once; one heard longer ago is
+/// dropped and counted; and a MAC the kernel already holds (here
+/// REACHABLE, and STALE with another MAC: both learned since, so newer
+/// than the file) is never replaced.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn start_seed_honours_age_and_never_replaces_a_kernel_mac() {
+    let rig = Rig::start_ix("  seed-max-age 1d\n", |names| {
+        write_cache(
+            names,
+            &[
+                (v6(0x77), MAC_X, MIN),
+                (v6(0x78), MAC_Y, 3 * 24 * HOUR),
+                (v6(0x79), MAC_Z, MIN),
+                (v6(0x7a), MAC_Z, MIN),
+            ],
+        );
+        let a = names.veth_a.as_str();
+        let (x, y) = (mac_str(MAC_X), mac_str(MAC_Y));
+        ns_run(
+            &names.netns,
+            &[
+                "ip",
+                "neigh",
+                "replace",
+                "2001:db8::79",
+                "lladdr",
+                &x,
+                "dev",
+                a,
+                "nud",
+                "reachable",
+            ],
+        );
+        ns_run(
+            &names.netns,
+            &[
+                "ip",
+                "neigh",
+                "replace",
+                "2001:db8::7a",
+                "lladdr",
+                &y,
+                "dev",
+                a,
+                "nud",
+                "stale",
+            ],
+        );
+    });
+    let line = rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+    rig.wait_counter("seed confirmed, too-old entry counted", |s| {
+        let c = &s.bridges[0].counters;
+        c.seeds[SeedOutcome::Confirmed.index()] >= 1 && c.seeds[SeedOutcome::Expired.index()] == 1
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        rig.neigh("2001:db8::78").is_none(),
+        "older than seed-max-age: never installed"
+    );
+    let held = rig.neigh("2001:db8::79").unwrap();
+    assert!(
+        held.contains(&mac_str(MAC_X)),
+        "a confirmed MAC stays: {held}"
+    );
+    let held = rig.neigh("2001:db8::7a").unwrap();
+    assert!(
+        held.contains(&mac_str(MAC_Y)),
+        "a kernel STALE MAC stays: {held}"
+    );
+    let s = rig.snapshot();
+    let c = &s.bridges[0].counters;
+    assert_eq!(c.seeds[SeedOutcome::Confirmed.index()], 1, "{c:?}");
+    assert!(
+        c.installs[InstallOutcome::Skipped(SkipReason::KernelMac).index()] >= 1,
+        "{c:?}"
+    );
+    rig.stop();
+}
+
+/// `rearm-failed`, in the shape it exists for: a persisted entry is
+/// seeded, the kernel fails it (its unicast probes went unanswered while
+/// the fabric path was down), and nothing on the fabric repeats the MAC.
+/// It is put back at once, but not again inside the backoff gap; an
+/// entry heard longer ago than the limit is left alone; a live sighting
+/// with a new MAC replaces the persisted one (counted) and starts a new
+/// episode, whose re-arm carries the new MAC. Nothing is transmitted.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn rearm_failed_restores_a_failed_mac_within_its_bounds() {
+    let rig = Rig::start_ix("  rearm-failed 3600s\n", |names| {
+        write_cache(
+            names,
+            &[(v6(0x76), MAC_Z, 2 * MIN), (v6(0x78), MAC_Y, 2 * HOUR)],
+        );
+    });
+    rig.wait_neigh("2001:db8::76", |l| l.contains("STALE"));
+    rig.wait_neigh("2001:db8::78", |l| l.contains("STALE"));
+    let a_mac = mac_of(&rig.names.veth_a);
+    let tap = open_packet_socket(rig.b_ifindex);
+    let rearm = |s: &Snapshot, o: RearmOutcome| s.bridges[0].counters.rearms[o.index()];
+
+    rig.set_neigh("2001:db8::76", None, "failed");
+    let line = rig.wait_neigh("2001:db8::76", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_Z)), "{line}");
+    rig.wait_counter("re-arm confirmed", |s| {
+        rearm(s, RearmOutcome::Confirmed) == 1
+    });
+
+    // Failed again inside the 30 s gap: left FAILED for now.
+    rig.set_neigh("2001:db8::76", None, "failed");
+    std::thread::sleep(Duration::from_millis(1500));
+    let line = rig.neigh("2001:db8::76").unwrap();
+    assert!(line.contains("FAILED"), "{line}");
+    assert_eq!(rearm(&rig.snapshot(), RearmOutcome::Requested), 1);
+
+    // Heard two hours ago, the limit is one: left to the peer.
+    rig.set_neigh("2001:db8::78", None, "failed");
+    rig.wait_counter("too old counted", |s| rearm(s, RearmOutcome::TooOld) == 1);
+    std::thread::sleep(Duration::from_millis(500));
+    let line = rig.neigh("2001:db8::78").unwrap();
+    assert!(line.contains("FAILED"), "{line}");
+
+    // The peer speaks with a new MAC: the persisted one is replaced.
+    rig.inject(&ns_with_sllao(MAC_X, v6(0x76), v6(0x200)));
+    let line = rig.wait_neigh("2001:db8::76", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+    rig.wait_counter("replacement counted", |s| {
+        s.bridges[0].counters.seeds[SeedOutcome::Replaced.index()] == 1
+    });
+
+    // A new episode: re-armed at once, with the MAC heard last.
+    rig.set_neigh("2001:db8::76", None, "failed");
+    let line = rig.wait_neigh("2001:db8::76", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+    rig.wait_counter("second re-arm confirmed", |s| {
+        rearm(s, RearmOutcome::Confirmed) == 2 && rearm(s, RearmOutcome::Requested) == 2
+    });
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        own_arp_nd(&tap, a_mac),
+        0,
+        "the snooped interface emitted ARP/ND while re-arming"
+    );
+    rig.stop();
+}
+
+/// What the kernel itself sends for a STALE entry it is asked to use,
+/// which is the whole of what a seed or a re-arm sets off: traffic moves
+/// STALE to DELAY, then PROBE sends `ucast_probes` neighbour
+/// solicitations unicast to the held MAC, then, with `mcast_resolicit`
+/// at its default 0, the entry goes FAILED with nothing multicast. With
+/// `rearm-failed` the failure is re-armed STALE, and the cycle again
+/// emits only unicast. A multicast NS here would be what an IX fabric
+/// drops (and what an exchange forbids). Timers are shortened only to
+/// keep the test quick.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn a_used_stale_entry_is_probed_unicast_only() {
+    let rig = Rig::start_ix("  rearm-failed 3600s\n", |names| {
+        let a = &names.veth_a;
+        for (key, val) in [("delay_first_probe_time", "1"), ("retrans_time_ms", "300")] {
+            ns_run(
+                &names.netns,
+                &["sysctl", "-wq", &format!("net.ipv6.neigh.{a}.{key}={val}")],
+            );
+        }
+    });
+    let resolicit = ns_capture(
+        &rig.names.netns,
+        &[
+            "sysctl",
+            "-n",
+            &format!("net.ipv6.neigh.{}.mcast_resolicit", rig.names.veth_a),
+        ],
+    );
+    assert_eq!(resolicit.trim(), "0", "the default this rests on");
+    rig.inject(&ns_with_sllao(MAC_X, v6(0x77), v6(0x200)));
+    rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    let a_mac = mac_of(&rig.names.veth_a);
+    let tap = open_packet_socket(rig.b_ifindex);
+
+    // Traffic to it; nothing on veth B answers.
+    let sock = std::net::UdpSocket::bind("[::]:0").unwrap();
+    sock.send_to(b"x", "[2001:db8::77]:9").unwrap();
+    wait_for(Duration::from_secs(10), "the kernel to fail it", || {
+        let s = rig.snapshot();
+        (s.bridges[0].counters.rearms[RearmOutcome::Confirmed.index()] >= 1)
+            .then(|| "re-armed after FAILED".to_string())
+    });
+    let line = rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+
+    // Every ND frame veth A sent, by destination MAC.
+    let mut buf = [0u8; 2048];
+    let (mut unicast, mut other) = (0usize, 0usize);
+    loop {
+        let n = unsafe {
+            libc::recv(
+                tap.as_raw_fd(),
+                buf.as_mut_ptr() as *mut _,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        let f = &buf[..n as usize];
+        let nd = f.len() > 54
+            && f[6..12] == a_mac
+            && u16::from_be_bytes([f[12], f[13]]) == 0x86dd
+            && f[20] == 58
+            && (f[54] == 135 || f[54] == 136);
+        let arp = f.len() >= 14 && f[6..12] == a_mac && f[12..14] == [0x08, 0x06];
+        if nd && f[0..6] == MAC_X {
+            unicast += 1;
+        } else if nd || arp {
+            other += 1;
+        }
+    }
+    assert!(
+        unicast >= 1,
+        "the kernel confirms a STALE entry by unicast probe"
+    );
+    assert_eq!(other, 0, "no multicast NS or ARP from the cycle");
+    rig.stop();
+}
+
+/// Without `rearm-failed` (the default) a neighbour the kernel failed
+/// stays failed until the peer is heard again.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn without_rearm_failed_a_failed_neighbour_waits_for_the_peer() {
+    let rig = Rig::start_ix("", |_| {});
+    rig.inject(&ns_with_sllao(MAC_X, v6(0x77), v6(0x200)));
+    rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    rig.set_neigh("2001:db8::77", None, "failed");
+    std::thread::sleep(Duration::from_millis(1500));
+    let line = rig.neigh("2001:db8::77").unwrap();
+    assert!(line.contains("FAILED"), "{line}");
+    assert!(rig.snapshot().bridges[0]
+        .counters
+        .rearms
+        .iter()
+        .all(|v| *v == 0));
+    rig.stop();
+}
+
+/// `rearm-failed` added by SIGHUP picks up a neighbour the kernel failed
+/// before: that failure is never reported again, so the reload looks.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN + CAP_NET_RAW + CAP_SYS_ADMIN; run via sudo -E cargo test -p packetframe-neigh-snoop --tests -- --ignored"]
+fn hot_enabling_rearm_failed_repairs_an_already_failed_neighbour() {
+    let rig = Rig::start_ix("", |_| {});
+    rig.inject(&ns_with_sllao(MAC_X, v6(0x77), v6(0x200)));
+    rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    rig.set_neigh("2001:db8::77", None, "failed");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(rig.neigh("2001:db8::77").unwrap().contains("FAILED"));
+    let s = format!(
+        "module neigh-snoop\n  bridge {a} ix-mode\n  prefix {a} 198.51.100.0/24\n  \
+         prefix {a} 2001:db8::/64\n  install-rate 500/1s\n  rearm-failed 3600s\n",
+        a = rig.names.veth_a
+    );
+    let c = Config::parse(&s).unwrap();
+    let cfg = SnoopConfig::from_directives(&c.modules[0].directives).unwrap();
+    rig.engine.as_ref().unwrap().reconfigure(cfg);
+    let line = rig.wait_neigh("2001:db8::77", |l| l.contains("STALE"));
+    assert!(line.contains(&mac_str(MAC_X)), "{line}");
+    rig.wait_counter("re-arm confirmed", |s| {
+        s.bridges[0].counters.rearms[RearmOutcome::Confirmed.index()] == 1
+    });
     rig.stop();
 }
 
