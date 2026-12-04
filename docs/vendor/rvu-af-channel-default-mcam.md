@@ -79,7 +79,11 @@ re-evaluations land enabled. The toggle runs for each port as soon as
 its VF's promisc vote is in, not after every port has attached: the
 disabled entries cover multicast on every member as well as the bridge
 traffic, and waiting for later ports cost about a second of both per
-fresh VPP. Operators get the by-hand toggle in
+fresh VPP. It runs on the reuse path too, when a restarted supervisor
+adopts a running VPP: re-asserting the VF's existing state (MAC, accept
+list, promisc), unchanged values though they are, disables the PF's
+entries again, and a restore that waited for the end of the attach cost
+over a second of bridge traffic. Operators get the by-hand toggle in
 `docs/runbooks/vpp-offload.md` ("A bridge-member port goes dark right
 after attach").
 
