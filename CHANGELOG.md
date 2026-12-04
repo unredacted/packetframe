@@ -34,6 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
+- With `steer-inbound-first on`, the `steering` row reads as steered once the full verify's steer is in, instead of keeping the early steer's `inbound-first: IPv4 by destination steered on …` after every port had steered. [#453](https://github.com/unredacted/packetframe/pull/453)
 - A keep-VPP restart no longer leaves a member port's kernel side deaf while the attach finishes. Re-asserting an adopted port's state disables the NIC's default receive entries for that port just as a fresh port start does, and the rx-mode kick that restores them ran only after every port and the IPv6 hand-back were set up, over a second on a bridge member. Each reused port is now kicked as soon as its state is re-asserted, as a fresh port already was. [#454](https://github.com/unredacted/packetframe/pull/454)
 
 ## [0.6.7] - 2026-11-30

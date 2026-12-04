@@ -2878,128 +2878,155 @@ fn a_bare_drop_keeps_supervising_and_preserves_nothing() {
     );
 }
 
-/// A steering change under an inbound-first steer, while the load still
-/// runs: refused, it would leave a prefix the operator just took out of
-/// the allowlist diverted for the rest of the load. Taken instead: an
-/// identical target changes nothing; a narrowed one takes the early rules
-/// off and the gate steers the new target.
-#[test]
-fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
-    use packetframe_common::config::VppSteerDirection;
-    use packetframe_common::fib::{CompletenessReport, TableCompleteness};
-    use packetframe_vpp_offload::runtime::{SteerOutcome, Steering, SteeringAudit};
-    use packetframe_vpp_offload::steer::{inbound_targets, McamBudget, RuleSet};
-    use std::sync::{Arc, Mutex};
+type Plans = Vec<(String, u32, packetframe_vpp_offload::steer::RuleSet)>;
 
-    type Plans = Vec<(String, u32, RuleSet)>;
-
-    /// The table, plus five changes outside the allowlist that never
-    /// drain: under the allowance, so the inbound-first gate passes, and
-    /// never zero, so the fresh hold keeps the load in `Syncing`.
-    struct Churning(Vec<IpPrefix>);
-    impl RouteSource for Churning {
-        fn requeue(&self, _: packetframe_vpp_offload::engine::SourceChanges) {}
-        fn route_count(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn change_seq(&self) -> u64 {
-            1
-        }
-        fn backlog(&self) -> u64 {
+/// The table, plus five changes outside the allowlist that never drain
+/// until `released`: under the allowance, so the inbound-first gate
+/// passes, and never zero, so the fresh hold keeps the load in
+/// `Syncing`. Released, the source has nothing left to hand over and
+/// the load completes.
+struct Churning {
+    table: Vec<IpPrefix>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Churning {
+    fn released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl RouteSource for Churning {
+    fn requeue(&self, _: packetframe_vpp_offload::engine::SourceChanges) {}
+    fn route_count(&self) -> u64 {
+        self.table.len() as u64
+    }
+    fn change_seq(&self) -> u64 {
+        1
+    }
+    fn backlog(&self) -> u64 {
+        if self.released() {
+            0
+        } else {
             5
         }
-        fn drain_changes(&self, _: usize) -> packetframe_vpp_offload::engine::SourceChanges {
-            packetframe_vpp_offload::engine::SourceChanges {
-                routes: (0..5)
-                    .map(|i| (fake_vpp::v4(0, i), Some(vec![fake_vpp::nh()])))
-                    .collect(),
-                neighbours: Vec::new(),
-            }
-        }
-        fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
-            for p in &self.0 {
-                visit(*p, &[fake_vpp::nh()]);
-            }
-        }
-        fn for_each_neighbour(&self, visit: &mut dyn FnMut(IpAddr, &str, [u8; 6])) {
-            visit(fake_vpp::nh(), "eth4", MAC);
-        }
     }
-
-    struct Narrowing {
-        configured: Plans,
-        inbound_only: bool,
-        installed: Arc<Mutex<Plans>>,
-        unsteers: Arc<Mutex<usize>>,
-    }
-    impl Narrowing {
-        fn effective(&self) -> Plans {
-            if self.inbound_only {
-                inbound_targets(&self.configured)
+    fn drain_changes(&self, _: usize) -> packetframe_vpp_offload::engine::SourceChanges {
+        packetframe_vpp_offload::engine::SourceChanges {
+            routes: if self.released() {
+                Vec::new()
             } else {
-                self.configured.clone()
-            }
+                (0..5)
+                    .map(|i| (fake_vpp::v4(0, i), Some(vec![fake_vpp::nh()])))
+                    .collect()
+            },
+            neighbours: Vec::new(),
         }
     }
-    impl Steering for Narrowing {
-        fn steer(&mut self) -> Result<SteerOutcome, String> {
-            *self.installed.lock().unwrap() = self.effective();
-            Ok(SteerOutcome::Steered)
-        }
-        fn unsteer(&mut self) -> Result<(), String> {
-            *self.unsteers.lock().unwrap() += 1;
-            self.installed.lock().unwrap().clear();
-            Ok(())
-        }
-        fn missing_from_nic(&self) -> Result<SteeringAudit, String> {
-            Ok(SteeringAudit::clean())
-        }
-        fn installed(&self) -> Vec<(String, u32)> {
-            self.installed
-                .lock()
-                .unwrap()
-                .iter()
-                .flat_map(|(p, _, s)| s.locations().into_iter().map(|l| (p.clone(), l)))
-                .collect()
-        }
-        fn installed_plan(&self) -> Plans {
-            self.installed.lock().unwrap().clone()
-        }
-        fn target_plan(&self) -> Plans {
-            self.effective()
-        }
-        fn retarget(&mut self, targets: Plans) {
-            self.configured = targets;
-        }
-        fn set_inbound_only(&mut self, on: bool) -> bool {
-            self.inbound_only = on;
-            true
-        }
-        fn configured_ports(&self) -> usize {
-            self.configured.len()
+    fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
+        for p in &self.table {
+            visit(*p, &[fake_vpp::nh()]);
         }
     }
+    fn for_each_neighbour(&self, visit: &mut dyn FnMut(IpAddr, &str, [u8; 6])) {
+        visit(fake_vpp::nh(), "eth4", MAC);
+    }
+}
 
-    let dst = |allow: &[IpPrefix]| -> Plans {
-        vec![(
-            "eth4".into(),
-            0,
-            RuleSet::plan(
-                allow,
-                &[],
-                McamBudget::default(),
-                VppSteerDirection::Dst,
-                &[[0x02, 0, 0, 0, 0, 1]],
-            )
-            .expect("fits"),
-        )]
-    };
-    let (a, b) = (fake_vpp::v4(9, 1), fake_vpp::v4(9, 2));
-    let before = dst(&[a, b]);
-    let after = dst(&[a]);
+/// A steering that narrows to [`inbound_targets`] while asked to, and
+/// records what it installed.
+///
+/// [`inbound_targets`]: packetframe_vpp_offload::steer::inbound_targets
+struct Narrowing {
+    configured: Plans,
+    inbound_only: bool,
+    installed: std::sync::Arc<std::sync::Mutex<Plans>>,
+    unsteers: std::sync::Arc<std::sync::Mutex<usize>>,
+}
+impl Narrowing {
+    fn effective(&self) -> Plans {
+        if self.inbound_only {
+            packetframe_vpp_offload::steer::inbound_targets(&self.configured)
+        } else {
+            self.configured.clone()
+        }
+    }
+}
+impl packetframe_vpp_offload::runtime::Steering for Narrowing {
+    fn steer(&mut self) -> Result<packetframe_vpp_offload::runtime::SteerOutcome, String> {
+        *self.installed.lock().unwrap() = self.effective();
+        Ok(packetframe_vpp_offload::runtime::SteerOutcome::Steered)
+    }
+    fn unsteer(&mut self) -> Result<(), String> {
+        *self.unsteers.lock().unwrap() += 1;
+        self.installed.lock().unwrap().clear();
+        Ok(())
+    }
+    fn missing_from_nic(&self) -> Result<packetframe_vpp_offload::runtime::SteeringAudit, String> {
+        Ok(packetframe_vpp_offload::runtime::SteeringAudit::clean())
+    }
+    fn installed(&self) -> Vec<(String, u32)> {
+        self.installed
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(p, _, s)| s.locations().into_iter().map(|l| (p.clone(), l)))
+            .collect()
+    }
+    fn installed_plan(&self) -> Plans {
+        self.installed.lock().unwrap().clone()
+    }
+    fn target_plan(&self) -> Plans {
+        self.effective()
+    }
+    fn retarget(&mut self, targets: Plans) {
+        self.configured = targets;
+    }
+    fn set_inbound_only(&mut self, on: bool) -> bool {
+        self.inbound_only = on;
+        true
+    }
+    fn configured_ports(&self) -> usize {
+        self.configured.len()
+    }
+}
+
+/// One port's plan over `allow`, steering by `direction`.
+fn inbound_plan_for(
+    port: &str,
+    allow: &[IpPrefix],
+    direction: packetframe_common::config::VppSteerDirection,
+) -> (String, u32, packetframe_vpp_offload::steer::RuleSet) {
+    (
+        port.into(),
+        0,
+        packetframe_vpp_offload::steer::RuleSet::plan(
+            allow,
+            &[],
+            packetframe_vpp_offload::steer::McamBudget::default(),
+            direction,
+            &[[0x02, 0, 0, 0, 0, 1]],
+        )
+        .expect("fits"),
+    )
+}
+
+/// A service with `steer-inbound-first on` and a steer wanted at start,
+/// loading [`Churning`]'s table through [`Narrowing`]. Returns the fake,
+/// the service, what the NIC holds and how many unsteers ran.
+fn inbound_first_service(
+    tag: &str,
+    configured: Plans,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    Fake,
+    SupervisionService,
+    std::sync::Arc<std::sync::Mutex<Plans>>,
+    std::sync::Arc<std::sync::Mutex<usize>>,
+) {
+    use packetframe_common::fib::{CompletenessReport, TableCompleteness};
+    use std::sync::{Arc, Mutex};
 
     let fake = Fake::start_behaving(
-        "svc-inbound-retarget",
+        tag,
         fake_vpp::Behaviour {
             track_routes: true,
             ..Default::default()
@@ -3008,7 +3035,7 @@ fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
     let sock = fake.path.clone();
     let installed: Arc<Mutex<Plans>> = Arc::default();
     let unsteers: Arc<Mutex<usize>> = Arc::default();
-    let (spy, count, configured) = (installed.clone(), unsteers.clone(), before.clone());
+    let (spy, count) = (installed.clone(), unsteers.clone());
     let svc = SupervisionService::start(
         "vpp-offload",
         Box::new(move || {
@@ -3036,7 +3063,7 @@ fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
             let n = table.len() as u64;
             let runtime = Runtime::new(
                 engine,
-                Box::new(Churning(table)),
+                Box::new(Churning { table, released }),
                 Box::new(Narrowing {
                     configured,
                     inbound_only: false,
@@ -3070,15 +3097,38 @@ fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
         }),
     )
     .expect("service starts");
+    (fake, svc, installed, unsteers)
+}
 
-    let wait = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+fn wait_for(what: &str, done: &dyn Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A steering change under an inbound-first steer, while the load still
+/// runs: refused, it would leave a prefix the operator just took out of
+/// the allowlist diverted for the rest of the load. Taken instead: an
+/// identical target changes nothing; a narrowed one takes the early rules
+/// off and the gate steers the new target.
+#[test]
+fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
+    use packetframe_common::config::VppSteerDirection;
+    use packetframe_vpp_offload::steer::inbound_targets;
+
+    let dst = |allow: &[IpPrefix]| -> Plans {
+        vec![inbound_plan_for("eth4", allow, VppSteerDirection::Dst)]
     };
-    wait("the inbound-first steer", &|| {
+    let (a, b) = (fake_vpp::v4(9, 1), fake_vpp::v4(9, 2));
+    let before = dst(&[a, b]);
+    let after = dst(&[a]);
+
+    let (_fake, svc, installed, unsteers) =
+        inbound_first_service("svc-inbound-retarget", before.clone(), Default::default());
+
+    wait_for("the inbound-first steer", &|| {
         !installed.lock().unwrap().is_empty()
     });
     assert_eq!(svc.status().expect("published").state, State::Syncing);
@@ -3093,9 +3143,70 @@ fn a_steering_change_under_an_inbound_first_steer_is_taken_while_loading() {
     svc.apply_steering(after.clone(), Default::default(), true, false)
         .expect("taken while loading, not refused");
     assert_eq!(*unsteers.lock().unwrap(), 1, "the early rules came off");
-    wait("the new target steered", &|| {
+    wait_for("the new target steered", &|| {
         *installed.lock().unwrap() == inbound_targets(&after)
     });
     assert_eq!(svc.status().expect("published").state, State::Syncing);
+    svc.stop();
+}
+
+/// Once the full verify's steer adds the other ports, the `steering` row
+/// is the ordinary steered one. The inbound-first state was cleared only
+/// by `restore_steer`, so the row went on reading "inbound-first: IPv4 by
+/// destination steered on …; the other ports and IPv6 follow" with every
+/// port steered.
+#[test]
+fn the_steering_row_drops_the_inbound_first_wording_after_the_full_steer() {
+    use packetframe_common::config::VppSteerDirection;
+    use packetframe_vpp_offload::status::SUBSYS_STEERING;
+    use packetframe_vpp_offload::steer::inbound_targets;
+
+    let allow = [fake_vpp::v4(9, 1), fake_vpp::v4(9, 2)];
+    let configured: Plans = vec![
+        inbound_plan_for("eth4", &allow, VppSteerDirection::Dst),
+        inbound_plan_for("eth5", &allow, VppSteerDirection::Both),
+    ];
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_fake, svc, installed, _) =
+        inbound_first_service("svc-inbound-full", configured.clone(), released.clone());
+    let steering_row = || {
+        svc.status()
+            .expect("published")
+            .report
+            .subsystems
+            .into_iter()
+            .find(|s| s.name == SUBSYS_STEERING)
+            .expect("a steering row")
+    };
+
+    // The early steer: the dst port alone, and the row says so.
+    wait_for("the inbound-first steer", &|| {
+        !installed.lock().unwrap().is_empty()
+    });
+    assert_eq!(*installed.lock().unwrap(), inbound_targets(&configured));
+    assert_ne!(*installed.lock().unwrap(), configured, "eth5 waits");
+    wait_for("the inbound-first row", &|| {
+        steering_row()
+            .message
+            .is_some_and(|m| m.starts_with("inbound-first: IPv4 by destination steered on eth4"))
+    });
+
+    // The load completes, verifies, and the ordinary steer adds eth5.
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the full steer", &|| {
+        svc.status().expect("published").state == State::Steered
+    });
+    assert_eq!(*installed.lock().unwrap(), configured);
+    let row = steering_row();
+    let message = row.message.expect("a steered row is named");
+    assert!(
+        !message.contains("inbound-first"),
+        "the full steer is in place, yet the row still reads as the early one: {message}"
+    );
+    assert!(
+        message.starts_with("IPv4 steered"),
+        "the ordinary steered wording: {message}"
+    );
+    assert_eq!(row.state, HealthState::Healthy, "{message}");
     svc.stop();
 }

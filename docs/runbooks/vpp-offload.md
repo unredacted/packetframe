@@ -2292,7 +2292,8 @@ place; waiting for first convergence; inbound-first: …` with what holds
 it. Once steered, the `steering` row reads `inbound-first: IPv4 by
 destination steered on eth2, eth3; …` and the `fib-synced` row says how
 far into the load it steered and over how many routes; both are designed
-states, not pages.
+states, not pages. Once the full verify's steer adds the other ports,
+both rows read as on any steered box (`IPv4 steered; …`).
 
 Things to know:
 - **The liveness budget tightens.** From the early steer to the end of
