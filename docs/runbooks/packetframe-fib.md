@@ -2532,6 +2532,30 @@ that fixes it. Add the lines (no allow entry) and restart. The mechanism
 and why `kernel-fib` never showed it are in
 [Reply-only `local-prefix`](#reply-only-local-prefix-the-one-way-fast-path).
 
+### Symptom: the router's own traffic over a tunnel gets no reply
+
+What it means, on a build before `pass_link_local`: the tunnel's
+addresses are link-local (a route-based IPsec VTI, an HA interconnect),
+and the router sends through it from that address. The request leaves
+through the kernel; the reply comes back on a fast-path port, and
+the FIB, which never holds link-local because zebra does not
+redistribute it, sends it to its default route out a WAN port. Traffic
+between hosts on either side of the tunnel is unaffected, because their
+addresses are routable. `packetframe fib lookup <tunnel address>` shows
+the default's next hop.
+
+Current builds hand every link-local destination (169.254.0.0/16,
+fe80::/10) to the kernel before the lookup and count it as
+`pass_link_local`, so the kernel delivers it through the device that
+owns it. A `block-prefix` covering it still drops it.
+
+```sh
+sudo packetframe status | grep pass_link_local
+```
+
+VPP has no such rule: on a steered port, a link-local destination still
+needs a `steer-exempt` (see the vpp-offload README).
+
 ### Symptom: `fib_miss` climbs without `fib_hit` keeping pace
 
 What it means: XDP is finding no route in `FIB_V4`/`FIB_V6` for most

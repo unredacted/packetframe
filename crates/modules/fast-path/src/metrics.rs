@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 /// operators (19 hid `err_head_shift`; 33 hid the mss-clamp and
 /// tail-call diagnostics from the Prometheus export; a separate
 /// hardcoded 37 hid `pass_ndp` from `packetframe status`).
-pub const COUNTER_NAMES: [&str; 55] = [
+pub const COUNTER_NAMES: [&str; 56] = [
     "rx_total",
     "matched_v4",
     "matched_v6",
@@ -104,6 +104,8 @@ pub const COUNTER_NAMES: [&str; 55] = [
     "sample_armed",
     "sample_selected",
     "sample_emit_failed",
+    // --- link-local destinations handed to the kernel before the FIB ---
+    "pass_link_local",
 ];
 
 /// `COUNTER_NAMES.len()` as a named const. Sizes the `[u64; N]` value
@@ -322,7 +324,7 @@ mod tests {
         // Mirror of `STATS_COUNT` from `bpf/src/maps.rs`. If these
         // drift, the zip() in render_textfile silently truncates
         // this test catches that at unit-test time.
-        assert_eq!(COUNTER_NAMES.len(), 55);
+        assert_eq!(COUNTER_NAMES.len(), 56);
         assert_eq!(COUNTER_NAMES.len(), COUNTER_COUNT);
         // The newest counters, as a canary that the tail of the list
         // stayed aligned with the `StatIdx` discriminants.
@@ -341,6 +343,7 @@ mod tests {
         assert_eq!(COUNTER_NAMES[52], "sample_armed");
         assert_eq!(COUNTER_NAMES[53], "sample_selected");
         assert_eq!(COUNTER_NAMES[54], "sample_emit_failed");
+        assert_eq!(COUNTER_NAMES[55], "pass_link_local");
     }
 
     #[test]

@@ -1089,3 +1089,120 @@ fn a_foreign_frame_is_neither_bogon_dropped_nor_dry_run_counted() {
         "dry-run does not count a bridged frame"
     );
 }
+
+// ========== Link-local destinations ==========================================
+//
+// No route source delivers link-local, so in packetframe-fib mode a
+// link-local destination (a VTI's /30, an HA link) matches only a
+// covering default, which points out a WAN port. The datapath hands
+// these to the kernel before the lookup.
+
+fn link_local_harness() -> Harness {
+    let mut h = prep_packetframe_fib_harness();
+    h.add_allow_v4("10.0.0.0/8");
+    h.add_allow_v6("2001:db8::/32");
+    h.add_nexthop_v4(1, LO_IFINDEX, EGRESS_MAC, NEXTHOP_MAC);
+    h.add_fib_v4_single("0.0.0.0/0", 1);
+    h.add_nexthop_v6(2, LO_IFINDEX, EGRESS_MAC, NEXTHOP_MAC);
+    h.add_fib_v6_single("::/0", 2);
+    h
+}
+
+/// From an allowlisted source, so only the destination decides.
+fn v4_from_allowed(dst: [u8; 4]) -> Vec<u8> {
+    Ipv4TcpBuilder {
+        src_ip: [10, 0, 0, 5],
+        dst_ip: dst,
+        ..Default::default()
+    }
+    .build()
+}
+
+/// The builder's default source, 2001:db8::1, is allowlisted.
+fn v6_from_allowed(dst: &str) -> Vec<u8> {
+    Ipv6TcpBuilder {
+        dst_ip: v6_dst(dst),
+        ..Default::default()
+    }
+    .build()
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + BPF build; run via `sudo -E cargo test ... -- --ignored`"]
+fn link_local_destinations_go_to_the_kernel_not_the_default() {
+    let h = link_local_harness();
+    let cases = [
+        ("169.254.0.0", v4_from_allowed([169, 254, 0, 0])),
+        ("169.254.1.1", v4_from_allowed([169, 254, 1, 1])),
+        ("169.254.255.255", v4_from_allowed([169, 254, 255, 255])),
+        ("fe80::1", v6_from_allowed("fe80::1")),
+        ("febf:ffff::1", v6_from_allowed("febf:ffff::1")),
+    ];
+    for (what, pkt) in cases {
+        let before_ll = h.stat(StatIdx::PassLinkLocal);
+        let before_hit = h.stat(StatIdx::FibHit);
+        let before_fwd = h.stat(StatIdx::FwdOk);
+
+        let (verdict, out) = h.run(&pkt);
+
+        assert_eq!(verdict, xdp_action::XDP_PASS, "{what}: kernel path");
+        assert_eq!(out, pkt, "{what}: untouched");
+        assert_eq!(h.stat(StatIdx::PassLinkLocal), before_ll + 1, "{what}");
+        assert_eq!(h.stat(StatIdx::FibHit), before_hit, "{what}: no lookup");
+        assert_eq!(h.stat(StatIdx::FwdOk), before_fwd, "{what}: no forward");
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + BPF build; run via `sudo -E cargo test ... -- --ignored`"]
+fn addresses_beside_link_local_still_take_the_fib() {
+    let h = link_local_harness();
+    let cases = [
+        ("169.253.255.255", v4_from_allowed([169, 253, 255, 255])),
+        ("169.255.0.0", v4_from_allowed([169, 255, 0, 0])),
+        ("fe7f::1", v6_from_allowed("fe7f::1")),
+        ("fec0::1", v6_from_allowed("fec0::1")),
+    ];
+    for (what, pkt) in cases {
+        let before_ll = h.stat(StatIdx::PassLinkLocal);
+        let (verdict, out) = h.run(&pkt);
+        assert_eq!(verdict, xdp_action::XDP_REDIRECT, "{what}: via the default");
+        assert_eq!(&out[0..6], &NEXTHOP_MAC, "{what}");
+        assert_eq!(h.stat(StatIdx::PassLinkLocal), before_ll, "{what}");
+    }
+}
+
+/// An operator's `block-prefix` is explicit intent and runs first.
+#[test]
+#[ignore = "needs CAP_BPF + BPF build; run via `sudo -E cargo test ... -- --ignored`"]
+fn block_prefix_still_drops_link_local() {
+    let mut h = link_local_harness();
+    h.add_block_v4("169.254.0.0/16");
+    h.set_cfg_flags(
+        FP_CFG_FLAG_IPV4
+            | FP_CFG_FLAG_IPV6
+            | FP_CFG_FLAG_PACKETFRAME_FIB
+            | FP_CFG_FLAG_BLOCK_PRESENT,
+    );
+    let before_ll = h.stat(StatIdx::PassLinkLocal);
+    let before_drop = h.stat(StatIdx::BogonDropped);
+    let (verdict, _) = h.run(&v4_from_allowed([169, 254, 1, 1]));
+    assert_eq!(verdict, xdp_action::XDP_DROP);
+    assert_eq!(h.stat(StatIdx::BogonDropped), before_drop + 1);
+    assert_eq!(h.stat(StatIdx::PassLinkLocal), before_ll);
+}
+
+/// Dry-run counts what would have been forwarded; a link-local
+/// destination would not have been.
+#[test]
+#[ignore = "needs CAP_BPF + BPF build; run via `sudo -E cargo test ... -- --ignored`"]
+fn dry_run_does_not_count_link_local() {
+    let mut h = link_local_harness();
+    h.set_dry_run(true);
+    let before_dry = h.stat(StatIdx::FwdDryRun);
+    let before_ll = h.stat(StatIdx::PassLinkLocal);
+    let (verdict, _) = h.run(&v4_from_allowed([169, 254, 1, 1]));
+    assert_eq!(verdict, xdp_action::XDP_PASS);
+    assert_eq!(h.stat(StatIdx::PassLinkLocal), before_ll + 1);
+    assert_eq!(h.stat(StatIdx::FwdDryRun), before_dry);
+}
