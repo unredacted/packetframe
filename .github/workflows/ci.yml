@@ -401,8 +401,8 @@ jobs:
     # arm64 is what the gateways run. amd64 is not a VPP platform
     # PacketFrame supports, but it keeps "any VPP" honest where VPP differs
     # by architecture: its x86 march variants changed in 26.06, which the
-    # plugin's node registration must follow (the vpp-plugin fork registers
-    # only the variants each VPP defines).
+    # plugin's node registration must follow (vpp-plugin registers the
+    # variants of the one VPP release it supports).
     #
     # The binary-API leg reports drift as information when FDIO_VPP is a
     # different release from SOURCE.json's: the CRC handshake refuses that

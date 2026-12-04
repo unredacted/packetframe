@@ -104,7 +104,7 @@ Ubuntu, arm64 and amd64, the release pinned by `FDIO_VPP` there), so a
 VPP built by neither this repo nor vpp-unifi is checked on every PR.
 
 When the candidate fails, packetframe is fixed first, on a branch:
-the vpp-plugin fork for a header change (as v26.10 needed), or a
+the `vpp-plugin` pin for a header change (as v26.10 needed), or a
 re-vendor for wire drift. Take the candidate's bundle from the failing
 run's workflow artifact instead of a release (step 2 below, with
 `gh run download <run> -R unredacted/vpp-unifi -n <tag>` in place of

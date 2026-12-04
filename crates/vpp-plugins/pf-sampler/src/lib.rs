@@ -121,7 +121,7 @@ enum SamplerNext {
 enum SamplerCounter {
     #[error_counter(description = "packets sampled", severity = INFO)]
     Sampled,
-    #[error_counter(description = "samples dropped: ring full", severity = WARNING)]
+    #[error_counter(description = "samples dropped: ring full", severity = WARN)]
     RingFull,
 }
 
@@ -170,7 +170,7 @@ impl<'a> ArcBuffers<&'a mut BufferRef<()>> for Vlib {
 
     #[inline(always)]
     fn set_config_index(&self, b: &mut &'a mut BufferRef<()>, index: u32) {
-        b.set_current_config_index(index);
+        *b.current_config_index_mut() = index;
     }
 
     #[inline(always)]
