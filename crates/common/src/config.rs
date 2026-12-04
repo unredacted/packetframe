@@ -404,6 +404,15 @@ pub enum ModuleDirective {
     ///
     /// Default `off`. Read at attach.
     VppSteerInboundFirst(bool),
+    /// `unresolvable-ix withhold|block` — what an unresolvable IPv4 route
+    /// does when every next hop is on an exchange LAN (a v4 `prefix` of a
+    /// neigh-snoop `ix-mode` bridge) and none has been heard from yet.
+    /// `withhold` (the default): it waits out of VPP, its steered traffic
+    /// follows VPP's default route, it blocks no first steer and fails no
+    /// verify, and it joins VPP when its next hop is heard. `block`: it
+    /// blocks like any unresolvable route, as before 0.6.8. `true` is
+    /// `withhold`. Inert without an `ix-mode` bridge. Read at attach.
+    VppUnresolvableIx(bool),
     /// `v6 on|off` — whether VPP carries IPv6 routes and neighbours.
     ///
     /// Default `off`, which is VPP as it has always been: IPv4 only.
@@ -907,6 +916,14 @@ pub enum ModuleDirective {
     /// for production. Hot.
     SnoopRsCoverageInterval {
         interval: Duration,
+        line: usize,
+    },
+    /// `rearm-failed <N>s` — on `ix-mode` bridges, put a learned MAC
+    /// back as `NUD_STALE` when the kernel fails that neighbour, if it
+    /// was heard within N. Bounded per address (attempts and backoff).
+    /// Absent by default (off). Hot.
+    SnoopRearmFailed {
+        max_age: Duration,
         line: usize,
     },
     // --- flow-export module (sampled packets to flow collectors).
@@ -2183,6 +2200,9 @@ pub const NEIGH_SNOOP_DEFAULT_COVERAGE_INTERVAL: Duration = Duration::from_secs(
 pub const NEIGH_SNOOP_DEFAULT_GATE_INTERVAL: Duration = Duration::from_secs(30);
 pub const NEIGH_SNOOP_DEFAULT_GATE_REMOVE_AFTER: Duration = Duration::from_secs(180);
 pub const NEIGH_SNOOP_DEFAULT_RS_COVERAGE_INTERVAL: Duration = Duration::from_secs(300);
+/// `rearm-failed` bounds, in seconds: from one minute (a peer heard
+/// that recently is alive) to one day.
+pub const NEIGH_SNOOP_REARM_MAX_AGE_RANGE: (u64, u64) = (60, 86_400);
 /// flow-export's default `sample-rate`, and the densest rate its worker
 /// budget is qualified at: denser is accepted and reported over budget.
 pub const FLOW_DEFAULT_RATE: u32 = 1000;
@@ -3851,6 +3871,8 @@ impl Config {
     /// - `persist-dir` may not equal the global `state-dir` (the
     ///   per-bridge JSON files would share a directory with the
     ///   daemon's registry, health and pid files);
+    /// - `rearm-failed` requires an `ix-mode` bridge (it acts on no
+    ///   other);
     /// - `route-server` peers require `frr-gate` (route-server
     ///   coverage is meaningless without the gate);
     /// - last, a `module fast-path` section is required (the ix-mode
@@ -3907,6 +3929,7 @@ impl Config {
         let mut table_max = NEIGH_SNOOP_DEFAULT_TABLE_MAX;
         let mut persist_dir: Option<(&PathBuf, usize)> = None;
         let mut has_gate = false;
+        let mut rearm_line: Option<usize> = None;
 
         let mut singleton = |name: &'static str, line: usize| -> Result<(), ConfigError> {
             if let Some((_, prev)) = singletons.iter().find(|(n, _)| *n == name) {
@@ -4006,7 +4029,25 @@ impl Config {
                 ModuleDirective::SnoopRsCoverageInterval { line, .. } => {
                     singleton("rs-coverage-interval", *line)?
                 }
+                ModuleDirective::SnoopRearmFailed { line, .. } => {
+                    singleton("rearm-failed", *line)?;
+                    rearm_line = Some(*line);
+                }
                 _ => {}
+            }
+        }
+        if let Some(line) = rearm_line {
+            let any_ix = sec
+                .directives
+                .iter()
+                .any(|d| matches!(d, ModuleDirective::SnoopBridge { ix_mode: true, .. }));
+            if !any_ix {
+                return Err(refuse(
+                    line,
+                    "`rearm-failed` acts only on `ix-mode` bridges and no bridge has it; it \
+                     would never take effect"
+                        .to_string(),
+                ));
             }
         }
 
@@ -5835,6 +5876,11 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
             "off" => Ok(ModuleDirective::VppSteerInboundFirst(false)),
             _ => Err("steer-inbound-first expects on|off".to_string()),
         }),
+        "unresolvable-ix" => parse_single_arg(line, rest, "unresolvable-ix", |t| match t {
+            "withhold" => Ok(ModuleDirective::VppUnresolvableIx(true)),
+            "block" => Ok(ModuleDirective::VppUnresolvableIx(false)),
+            _ => Err("unresolvable-ix expects withhold|block".to_string()),
+        }),
         "require-table-complete" => {
             parse_single_arg(line, rest, "require-table-complete", |t| match t {
                 "on" => Ok(ModuleDirective::VppRequireTableComplete(true)),
@@ -5961,6 +6007,16 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
         "rs-coverage-interval" => parse_single_arg(line, rest, "rs-coverage-interval", |t| {
             let interval = parse_bounded_secs(line, t, "rs-coverage-interval", 5, 3600)?;
             Ok(ModuleDirective::SnoopRsCoverageInterval { interval, line })
+        }),
+        "rearm-failed" => parse_single_arg(line, rest, "rearm-failed", |t| {
+            let max_age = parse_bounded_secs(
+                line,
+                t,
+                "rearm-failed",
+                NEIGH_SNOOP_REARM_MAX_AGE_RANGE.0,
+                NEIGH_SNOOP_REARM_MAX_AGE_RANGE.1,
+            )?;
+            Ok(ModuleDirective::SnoopRearmFailed { max_age, line })
         }),
         "source-address" => parse_single_arg(line, rest, "source-address", |t| {
             let addr: IpAddr = t
@@ -8688,6 +8744,25 @@ module vpp-offload
         let e = Config::parse(&format!("{base}  steer-inbound-first yes\n")).unwrap_err();
         assert!(
             format!("{e}").contains("steer-inbound-first expects on|off"),
+            "{e}"
+        );
+        for (v, want) in [("withhold", true), ("block", false)] {
+            let cfg = Config::parse(&format!("{base}  unresolvable-ix {v}\n")).unwrap();
+            let vpp = cfg
+                .modules
+                .iter()
+                .find(|m| m.name == "vpp-offload")
+                .unwrap();
+            assert!(
+                vpp.directives
+                    .contains(&ModuleDirective::VppUnresolvableIx(want)),
+                "{:?}",
+                vpp.directives
+            );
+        }
+        let e = Config::parse(&format!("{base}  unresolvable-ix on\n")).unwrap_err();
+        assert!(
+            format!("{e}").contains("unresolvable-ix expects withhold|block"),
             "{e}"
         );
     }
@@ -12923,7 +12998,8 @@ module fast-path
          \x20 table-max 4096\n\
          \x20 coverage-interval 60s\n\
          \x20 frr-gate v4 IX-RESOLVED-NH v6 IX-RESOLVED-NH6 interval 30s remove-after 180s\n\
-         \x20 rs-coverage-interval 300s\n";
+         \x20 rs-coverage-interval 300s\n\
+         \x20 rearm-failed 3600s\n";
 
     #[test]
     fn neigh_snoop_section_parses_reference_shape() {
@@ -13002,6 +13078,12 @@ module fast-path
             }
             other => panic!("expected SnoopFrrGate, got {other:?}"),
         }
+        match &m.directives[18] {
+            ModuleDirective::SnoopRearmFailed { max_age, .. } => {
+                assert_eq!(*max_age, Duration::from_secs(3600));
+            }
+            other => panic!("expected SnoopRearmFailed, got {other:?}"),
+        }
     }
 
     /// `frr-gate` without the optional tail takes the shared defaults.
@@ -13079,6 +13161,11 @@ module fast-path
             ),
             ("frr-gate v4 A v6 B bogus 1s", "frr-gate takes:"),
             ("rs-coverage-interval 1s", "between 5s and 3600s"),
+            ("rearm-failed 59s", "between 60s and 86400s"),
+            ("rearm-failed 86401s", "between 60s and 86400s"),
+            ("rearm-failed 1h", "duration must end in"),
+            ("rearm-failed", "rearm-failed"),
+            ("rearm-failed 3600s extra", "rearm-failed"),
         ];
         for (body, want) in cases {
             let s = format!("module neigh-snoop\n  {body}\n");
@@ -13168,6 +13255,17 @@ module fast-path
             (
                 format!("{fp}module neigh-snoop\n{ok_bridge}  peer br0 192.0.2.5 route-server\n"),
                 "requires `frr-gate`",
+            ),
+            (
+                format!("{fp}module neigh-snoop\n{ok_bridge}  rearm-failed 3600s\n"),
+                "no bridge has it",
+            ),
+            (
+                format!(
+                    "{fp}module neigh-snoop\n  bridge br0 ix-mode\n  prefix br0 192.0.2.0/24\n  \
+                     rearm-failed 3600s\n  rearm-failed 600s\n"
+                ),
+                "`rearm-failed` may appear once",
             ),
             (
                 format!("module neigh-snoop\n{ok_bridge}"),

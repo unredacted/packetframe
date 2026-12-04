@@ -67,6 +67,10 @@ pub struct HotConfig {
     pub table_max: u32,
     pub coverage_interval: Duration,
     pub rs_coverage_interval: Duration,
+    /// `rearm-failed`: on `ix-mode` bridges, how recently a learned
+    /// address must have been heard for a kernel failure of it to be
+    /// re-armed with the learned MAC. `None` (the default) is off.
+    pub rearm_failed: Option<Duration>,
 }
 
 impl Default for HotConfig {
@@ -77,6 +81,7 @@ impl Default for HotConfig {
             table_max: NEIGH_SNOOP_DEFAULT_TABLE_MAX,
             coverage_interval: NEIGH_SNOOP_DEFAULT_COVERAGE_INTERVAL,
             rs_coverage_interval: NEIGH_SNOOP_DEFAULT_RS_COVERAGE_INTERVAL,
+            rearm_failed: None,
         }
     }
 }
@@ -221,6 +226,10 @@ impl SnoopConfig {
                     singleton("rs-coverage-interval")?;
                     hot.rs_coverage_interval = *interval;
                 }
+                ModuleDirective::SnoopRearmFailed { max_age, .. } => {
+                    singleton("rearm-failed")?;
+                    hot.rearm_failed = Some(*max_age);
+                }
                 // Foreign directives: the namespace is shared.
                 _ => {}
             }
@@ -249,6 +258,11 @@ impl SnoopConfig {
                 .any(|b| b.peers.iter().any(|p| p.route_server))
         {
             return Err("`peer ... route-server` requires `frr-gate`".to_string());
+        }
+        if hot.rearm_failed.is_some() && !bridges.iter().any(|b| b.ix_mode) {
+            return Err(
+                "`rearm-failed` acts only on `ix-mode` bridges and no bridge has it".into(),
+            );
         }
 
         Ok(Self {
@@ -351,7 +365,7 @@ mod tests {
                              seed-max-age 7d\n  install-rate 20/1s\n  table-max 512\n  \
                              coverage-interval 120s\n  \
                              frr-gate v4 A v6 B interval 60s remove-after 300s\n  \
-                             rs-coverage-interval 600s\n";
+                             rs-coverage-interval 600s\n  rearm-failed 3600s\n";
 
     #[test]
     fn from_directives_round_trip() {
@@ -373,6 +387,7 @@ mod tests {
         assert_eq!(c.hot.table_max, 512);
         assert_eq!(c.hot.coverage_interval, Duration::from_secs(120));
         assert_eq!(c.hot.rs_coverage_interval, Duration::from_secs(600));
+        assert_eq!(c.hot.rearm_failed, Some(Duration::from_secs(3600)));
         let g = c.gate.as_ref().unwrap();
         assert_eq!((g.v4_list.as_str(), g.v6_list.as_str()), ("A", "B"));
         assert_eq!(g.interval, Duration::from_secs(60));
@@ -391,6 +406,10 @@ mod tests {
         assert_eq!(c.hot, HotConfig::default());
         assert!(c.persist_dir.is_none());
         assert!(c.gate.is_none());
+        assert!(
+            c.hot.rearm_failed.is_none(),
+            "re-arm is off unless configured"
+        );
         assert_eq!(
             c.resolve_persist_dir(Path::new("/var/lib/packetframe/state")),
             PathBuf::from("/var/lib/packetframe/state/neigh-cache")
@@ -447,6 +466,12 @@ mod tests {
                 &format!("{ok}  peer br0 192.0.2.5 route-server\n"),
                 "requires `frr-gate`",
             ),
+            (&format!("{ok}  rearm-failed 3600s\n"), "no bridge has it"),
+            (
+                "  bridge br0 ix-mode\n  prefix br0 192.0.2.0/24\n  rearm-failed 3600s\n  \
+                 rearm-failed 600s\n",
+                "may appear once",
+            ),
         ];
         for (body, want) in cases {
             let e = SnoopConfig::from_directives(&section(body)).expect_err(body);
@@ -472,6 +497,7 @@ mod tests {
             .replace("coverage-interval 120s", "coverage-interval 30s")
             .replace("remove-after 300s", "remove-after 0s")
             .replace("rs-coverage-interval 600s", "rs-coverage-interval 900s")
+            .replace("rearm-failed 3600s", "rearm-failed 600s")
             .replace("deny-mac 02:00:00:00:00:01", "deny-mac 02:00:00:00:00:09")
             .replace(
                 "peer br1 198.51.100.20",
@@ -499,7 +525,9 @@ mod tests {
                 "`bridge br2` was added",
             ),
             (
-                REFERENCE.replace("bridge br0 ix-mode", "bridge br0"),
+                REFERENCE
+                    .replace("bridge br0 ix-mode", "bridge br0")
+                    .replace("  rearm-failed 3600s\n", ""),
                 "`ix-mode` on `bridge br0` changed",
             ),
             (

@@ -221,12 +221,14 @@ impl ResourceRelease for NoResources {
 /// kill-respawn loop #180 removed: each new VPP's port start
 /// re-disabled the entries within its backoff interval.
 ///
-/// When: once per freshly attached port as soon as its VF has settled
-/// (its promisc vote is in), then once per member after the attach pass
-/// as a backstop. The entries cover multicast on every member, and on a
-/// bridge member every frame not addressed to the PF's own MAC, so each
-/// port is deaf only for its own attach steps rather than until the last
-/// port has attached.
+/// When: once per port as soon as its VF has settled (its promisc vote
+/// is in), then once per member after the attach pass as a backstop.
+/// Per port on the reuse path of an adopted VPP too: on the reference
+/// hardware re-asserting an adopted port's state disables the entries
+/// again. The entries cover multicast on every member, and on a bridge
+/// member every frame not addressed to the PF's own MAC, so each port
+/// is deaf only for its own attach steps rather than until the last
+/// port has attached and the IPv6 hand-back is set up.
 ///
 /// A trait rather than a direct ioctl so the service tests can record
 /// calls and non-Linux builds never pretend.
@@ -812,6 +814,11 @@ struct Core {
     /// reload reaches it without this loop — see
     /// [`crate::engine::UnresolvableAccepts6`].
     unresolvable_accepts6: std::sync::Arc<crate::engine::UnresolvableAccepts6>,
+    /// The exchange LANs as the loader last published them (neigh-snoop's
+    /// `ix-mode` bridges' v4 `prefix` lines), handed to the engine at the
+    /// same points as the accept set ([`Core::sync_ix_nets`]). `None`
+    /// under `unresolvable-ix block`, or with no `ix-mode` bridge wiring.
+    ix_nets: Option<std::sync::Arc<packetframe_common::fib::SharedPrefixes>>,
     /// Set when a steering change failed PARTWAY and left rules on
     /// the NIC, so neither the old exemption set nor the new one
     /// describes what is installed.
@@ -938,6 +945,9 @@ struct Core {
     /// The named unresolvable routes as last written to the event log
     /// ([`UnresolvableLog`]).
     unresolvable_log: UnresolvableLog,
+    /// The same for the next hops routes wait on at an exchange, paced
+    /// the same way (only its first list is used).
+    ix_waiting_log: UnresolvableLog,
 }
 
 /// How often, at most, a changed set of named unresolvable routes is
@@ -2770,6 +2780,7 @@ impl Runtime {
                 drift_v6: crate::drift::V6DriftState::default(),
                 drift_accepts6: std::sync::Arc::default(),
                 unresolvable_accepts6: std::sync::Arc::default(),
+                ix_nets: None,
                 steer_missing: 0,
                 steer_gone_at: Vec::new(),
                 steer_stray: 0,
@@ -2788,6 +2799,7 @@ impl Runtime {
                 reverify: crate::verify::ReverifySchedule::default(),
                 refreshed_verify: None,
                 unresolvable_log: UnresolvableLog::default(),
+                ix_waiting_log: UnresolvableLog::default(),
             })),
         }
     }
@@ -2957,6 +2969,14 @@ impl Runtime {
     /// Attach the `unresolvable-accept6` handle the module publishes
     /// reloads into. Without one the set is empty: every unresolvable v6
     /// route degrades `fib-v6`.
+    /// Attach the exchange LANs the loader publishes on every reload
+    /// ([`Core::sync_ix_nets`]).
+    pub fn ix_nets(&self, handle: std::sync::Arc<packetframe_common::fib::SharedPrefixes>) {
+        let mut c = self.core.borrow_mut();
+        c.ix_nets = Some(handle);
+        c.sync_ix_nets();
+    }
+
     pub fn unresolvable_accepts6(
         &self,
         handle: std::sync::Arc<crate::engine::UnresolvableAccepts6>,
@@ -3501,6 +3521,7 @@ impl Runtime {
         // Before anything below reads a count or a name, so every one of
         // them in this status is judged against the same accept set.
         self.core.borrow_mut().sync_unresolvable_accepts6();
+        self.core.borrow_mut().sync_ix_nets();
         let c = self.core.borrow();
         // ONE reading, used for both the verdict and the question of
         // whether it has been seen before: asking twice could pair a
@@ -3569,6 +3590,7 @@ impl Runtime {
             shadowed_routes: c.engine.shadowed_routes(),
             kernel_delivered_routes: c.engine.kernel_delivered_routes(),
             unresolvable_named: c.engine.unresolvable_named(false),
+            ix_waiting_named: c.engine.ix_waiting_named(),
             unresolvable_named_v6: if c.engine.counts().v6.is_some() {
                 c.engine.unresolvable_named(true)
             } else {
@@ -3895,6 +3917,9 @@ pub struct RuntimeStatus {
     pub kernel_delivered_routes: u64,
     /// [`crate::engine::ConvergenceEngine::unresolvable_named`], IPv4.
     pub unresolvable_named: Vec<String>,
+    /// [`crate::engine::ConvergenceEngine::ix_waiting_named`]: the next
+    /// hops the routes waiting on exchange members wait on.
+    pub ix_waiting_named: Vec<String>,
     /// The same for IPv6, less the routes an `unresolvable-accept6`
     /// names; empty under `v6 off`.
     pub unresolvable_named_v6: Vec<String>,
@@ -5017,6 +5042,17 @@ impl Core {
 
     /// Hand the engine the `unresolvable-accept6` set the module last
     /// published ([`crate::engine::UnresolvableAccepts6`]).
+    /// Hand the engine the exchange LANs as last published: a reload that
+    /// changed an `ix-mode` bridge's prefixes reaches the classification
+    /// within a tick, and a removed range blocks again. A no-op when
+    /// nothing changed.
+    fn sync_ix_nets(&mut self) {
+        if let Some(h) = &self.ix_nets {
+            let nets = crate::engine::ix_nets_v4(&h.get());
+            self.engine.set_ix_nets(nets);
+        }
+    }
+
     fn sync_unresolvable_accepts6(&mut self) {
         let accepts = self.unresolvable_accepts6.get();
         self.engine.set_unresolvable_accepts6(accepts);
@@ -5033,6 +5069,8 @@ impl Core {
     /// `module_health` transitions speak at — an accepted route is a
     /// decision already made, not news.
     fn log_unresolvable(&mut self, now: std::time::Instant) {
+        self.sync_ix_nets();
+        self.log_ix_waiting(now);
         self.sync_unresolvable_accepts6();
         let v4 = self.engine.unresolvable_named(false);
         let (v6, v6_accepted) = if self.engine.counts().v6.is_some() {
@@ -5077,6 +5115,40 @@ impl Core {
         } else {
             event.field("ipv6_accepted", v6_accepted.join("; ")).emit();
         }
+    }
+
+    /// Write the routes waiting on exchange members to the event log when
+    /// the next hops they wait on (with their route counts) change, paced
+    /// like the unresolvable routes: the count falling is routes joining
+    /// VPP, and `detail: none` says the last one has. At `info`: waiting
+    /// is a designed state, which degrades nothing
+    /// ([`crate::engine::ConvergenceEngine::ix_waiting`]).
+    fn log_ix_waiting(&mut self, now: std::time::Instant) {
+        let named = self.engine.ix_waiting_named();
+        if !self.ix_waiting_log.due(now, &named, &[], &[]) {
+            return;
+        }
+        if named.is_empty() {
+            tracing::info!(
+                "no route waits on an IX next hop any more: each has joined VPP, resolved \
+                 another way, or left the table"
+            );
+            event_log::Event::info(crate::MODULE_NAME, event_kind::IX_WAITING_ROUTES)
+                .detail("none")
+                .emit();
+            return;
+        }
+        let routes = self.engine.counts().ix_waiting;
+        tracing::info!(
+            routes,
+            nexthops = ?named,
+            "routes wait on IX next hops not yet heard: out of VPP, their steered traffic \
+             follows the default route, and each joins VPP when its next hop is heard"
+        );
+        event_log::Event::info(crate::MODULE_NAME, event_kind::IX_WAITING_ROUTES)
+            .field("routes", routes)
+            .field("nexthops", named.join("; "))
+            .emit();
     }
 
     /// Whether the FIB itself is fit to take traffic.
@@ -7004,6 +7076,16 @@ impl Effects for EffectsView {
         // target it shapes.
         let outcome = c.steering.steer();
         c.record_steering();
+        // The whole target is what the NIC holds now, as in
+        // `restore_steer`: the inbound-first state is over. Kept, the
+        // steering row went on saying only the dst ports were steered
+        // after the full verify's steer had added the rest.
+        if matches!(
+            outcome,
+            Ok(SteerOutcome::Steered | SteerOutcome::NothingToSteer)
+        ) {
+            c.inbound = None;
+        }
         // One of the places every steer passes through — the
         // operator's reconfigure and the driver's automatic retry
         // alike — so the staged scope lands whichever asked, and
@@ -7154,13 +7236,15 @@ impl Effects for EffectsView {
         let mut c = self.core.borrow_mut();
         let mode = c.attach_mode;
         // The kernel PF's half of the attach, per port and as soon as
-        // its VF has settled: the VF's port start disabled the AF's
+        // its VF has settled: the VF's port start (or, on an adopted
+        // VPP, the re-assert of its state) disabled the AF's
         // channel-default MCAM entries for its LMAC, and only a PF-side
         // rx-mode event re-enables them — the VPP-side promisc vote
         // provably does not (w8, 2026-08-13; see [`RxModeKick`]). Kicked
         // only after the whole pass, each port stayed deaf to everything
-        // but its own MAC while every later port attached: about a
-        // second per fresh VPP on a bridge member.
+        // but its own MAC while every later port attached, and on an
+        // adopted VPP through the IPv6 hand-back setup too: a second or
+        // more on a bridge member.
         let core = &mut *c;
         let attached = core
             .engine

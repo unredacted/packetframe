@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use crate::frame::{Reject, Source};
 use crate::snapshot::{
     Counters, CoverageState, GateOutcome, InstallOutcome, LearnOutcome, LinkEvent, LinkState,
-    PersistOutcome, ResyncOutcome, SeedOutcome, Snapshot,
+    PersistOutcome, RearmOutcome, ResyncOutcome, SeedOutcome, Snapshot,
 };
 use crate::table::FilterReject;
 
@@ -72,7 +72,7 @@ struct Family {
     pick: fn(&Counters) -> &[u64],
 }
 
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 9] = [
     Family {
         name: "frames_total",
         label: "kind",
@@ -114,6 +114,13 @@ const FAMILIES: [Family; 8] = [
         help: "persisted-table seeding outcomes",
         labels: &SeedOutcome::LABELS,
         pick: |c| &c.seeds,
+    },
+    Family {
+        name: "rearm_total",
+        label: "outcome",
+        help: "rearm-failed outcomes: learned MACs put back after the kernel failed them",
+        labels: &RearmOutcome::LABELS,
+        pick: |c| &c.rearms,
     },
     Family {
         name: "persist_total",
@@ -521,6 +528,7 @@ mod tests {
                 "parse_rejects_total" => &mut c.parse_rejects,
                 "install_total" => &mut c.installs,
                 "seed_total" => &mut c.seeds,
+                "rearm_total" => &mut c.rearms,
                 "persist_total" => &mut c.persist,
                 "link_events_total" => &mut c.link_events,
                 other => panic!("unlisted family {other}"),

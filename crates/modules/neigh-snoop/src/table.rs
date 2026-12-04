@@ -21,6 +21,10 @@ pub struct LearnedEntry {
     /// When we last asked the kernel to install this pair; drives the
     /// STALE-override holddown in [`install_decision`].
     pub last_install: Option<Instant>,
+    /// Loaded from the persisted file and not heard since this start.
+    /// A sighting clears it; a MAC change while it is set is a
+    /// persisted MAC replaced by a live one (`seed_total{outcome="replaced"}`).
+    pub restored: bool,
 }
 
 /// What [`LearnedTable::observe`] found.
@@ -102,6 +106,7 @@ impl LearnedTable {
             e.last_seen = now;
             e.last_seen_mono = now_mono;
             e.source = source;
+            e.restored = false;
             return (outcome, None);
         }
         let evicted = if self.entries.len() >= self.cap {
@@ -118,6 +123,7 @@ impl LearnedTable {
                 last_seen_mono: now_mono,
                 source,
                 last_install: None,
+                restored: false,
             },
         );
         (Observe::New, evicted)
@@ -443,10 +449,15 @@ pub enum SkipReason {
     /// move the entry to FAILED if the held MAC stops answering, and
     /// FAILED is repaired.
     MacConflict,
+    /// The kernel holds another MAC in STALE and the install would only
+    /// fill an unresolved row: a seed from a persisted entry not heard
+    /// since this start (whatever the kernel learned since is newer), or
+    /// a `rearm-failed` re-arm (whose job is the unresolved row alone).
+    KernelMac,
 }
 
 impl SkipReason {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     pub const LABELS: [&'static str; Self::COUNT] = [
         "same_mac",
         "permanent",
@@ -454,6 +465,7 @@ impl SkipReason {
         "unknown_state",
         "holddown",
         "mac_conflict",
+        "kernel_mac",
     ];
 
     pub fn index(self) -> usize {
@@ -464,6 +476,7 @@ impl SkipReason {
             Self::UnknownState => 3,
             Self::Holddown => 4,
             Self::MacConflict => 5,
+            Self::KernelMac => 6,
         }
     }
 
@@ -803,11 +816,21 @@ mod tests {
             last_seen_mono: mono,
             source: Source::ArpReply,
             last_install: None,
+            restored: true,
         };
         assert_eq!(t.insert_restored(ip(1), restored.clone()), None);
         assert_eq!(t.get(&ip(1)).unwrap().mac, A);
         assert_eq!(t.insert_restored(ip(2), restored), None);
         assert_eq!(t.get(&ip(2)).unwrap().mac, B);
+        assert!(t.get(&ip(2)).unwrap().restored);
+        assert!(
+            !t.get(&ip(1)).unwrap().restored,
+            "a live entry is not restored"
+        );
+        // A sighting clears the flag, whether or not the MAC changed.
+        let (o, _) = t.observe(ip(2), A, Source::ArpRequest, now, mono);
+        assert_eq!(o, Observe::MacChanged { old: B });
+        assert!(!t.get(&ip(2)).unwrap().restored);
     }
 
     #[test]

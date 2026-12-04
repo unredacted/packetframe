@@ -528,6 +528,27 @@ Only a clean, agreeing, non-stale check restores it — "readiness came
 back" is not "the mirror is now right". A re-established session
 therefore costs exactly one interval, not a latch.
 
+The `fib-integrity` row tells the first condition apart from the rest
+when it is the check's **only** objection: every reading answered,
+nothing narrows the export, no session moved, the feed's families are
+declared and the route source has spoken to any seed. That is what a
+reboot looks like while the transits refill, and it reads:
+
+```
+fib-integrity  degraded — upstreams loading: upstream 192.0.2.1 is Established but has not sent End-of-RIB for ipv4 on this session; a steer waits unless a fresh VPP takes the seeded door; FRR 412345, mirror 1366064, drift 231.292% (warn at 1.000%)
+```
+
+A steer through vpp-offload's completeness gate waits for those
+upstreams, except the first steer of a fresh VPP that loaded a whole
+route-ledger seed: [the seeded fresh
+door](vpp-offload.md#a-fresh-vpp-and-a-seeded-mirror) lets that one
+through, so this row does not say "would be refused". The row reads
+like this for at most 900 s after the last check that said so, the
+window the door uses. Any other objection, the same reason over a
+check that also found something else, and a clean check whose counts
+then disagree all read `DISQUALIFIED: …; a steer would be refused until
+a clean check agrees`, and the door refuses all of them.
+
 `packetframe feasibility` probes both preconditions before a rollout
 window: `fast-path.integrity-authority.vtysh` (is vtysh there and
 answering) and `fast-path.integrity-authority.upstreams` (does FRR know
