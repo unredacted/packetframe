@@ -442,6 +442,10 @@ pub struct StatusSnapshot {
     /// [`crate::runtime::RuntimeStatus::awaiting_reconciliation`].
     pub awaiting_reconciliation: bool,
     pub ports: Vec<PortLink>,
+    /// See [`crate::runtime::RuntimeStatus::ports_waiting`].
+    pub ports_waiting: Vec<String>,
+    /// See [`crate::runtime::RuntimeStatus::port_replan_pending`].
+    pub port_replan_pending: Option<String>,
     /// The runtime could not persist something it observed.
     ///
     /// Part of the **snapshot**, not something a caller layers on top of
@@ -763,6 +767,8 @@ impl StatusSnapshot {
             authority,
             awaiting_reconciliation: false,
             ports,
+            ports_waiting: Vec::new(),
+            port_replan_pending: None,
             store_error,
             drain_error,
             source_backlog,
@@ -851,6 +857,8 @@ impl StatusSnapshot {
             rs.drift_v6,
         );
         snap.steer_hold = rs.steer_hold;
+        snap.ports_waiting = rs.ports_waiting;
+        snap.port_replan_pending = rs.port_replan_pending;
         snap.inbound_first = rs.inbound_first;
         snap.seeded_door_refused = rs.seeded_door_refused;
         snap.awaiting_reconciliation = rs.awaiting_reconciliation;
@@ -2694,7 +2702,48 @@ impl StatusSnapshot {
         }
     }
 
+    /// The `ports` row: VPP's view of every member ([`Self::vpp_ports_health`]),
+    /// then the ports out of the ntuple work while admin-down
+    /// ([`crate::port_wait`]). A waiting port is at least Degraded: it
+    /// forwards nothing and takes no steering until it comes up, which
+    /// is a fact about the box an operator reading the row should see,
+    /// whatever VPP says about its VF.
     fn ports_health(&self) -> SubsystemHealth {
+        let mut row = self.vpp_ports_health();
+        let mut notes = Vec::new();
+        if !self.ports_waiting.is_empty() {
+            notes.push(
+                self.ports_waiting
+                    .iter()
+                    .map(|p| format!("{p} admin-down, waiting"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if let Some(why) = self
+            .port_replan_pending
+            .as_deref()
+            .filter(|w| *w != "planning")
+        {
+            notes.push(format!(
+                "steering not yet planned with a port that came up ({why}); retried every {}s",
+                crate::port_wait::REPLAN_EVERY.as_secs()
+            ));
+        }
+        if !notes.is_empty() {
+            if row.state == HealthState::Healthy {
+                row.state = HealthState::Degraded;
+            }
+            let note = notes.join("; ");
+            row.message = Some(match row.message.take() {
+                Some(m) => format!("{m}; {note}"),
+                None => note,
+            });
+        }
+        row
+    }
+
+    fn vpp_ports_health(&self) -> SubsystemHealth {
         let dead = self.dead_ports();
         let (state, message) = if self.ports.is_empty() {
             (HealthState::Degraded, Some("no ports attached".into()))
@@ -5560,6 +5609,53 @@ mod tests {
             msg.contains("routes egress it"),
             "an in-use dark member must be distinguishable from an idle one: {msg}"
         );
+    }
+
+    /// A member port out of the ntuple work while admin-down
+    /// ([`crate::port_wait`]) is named on the `ports` row, and the row is
+    /// at least Degraded however VPP sees its VF. A plan owed to a port
+    /// that came up, and not yet taken, is named with its reason.
+    #[test]
+    fn the_ports_row_names_a_port_waiting_while_admin_down() {
+        let mut s = snap_of(
+            &ready_supervisor(),
+            &ledger_with(10, 0, 0),
+            ApiHealth::Answering {
+                silent_for: Duration::ZERO,
+            },
+            verified(1),
+            ports_up(),
+        );
+        let row = |s: &StatusSnapshot| {
+            s.report()
+                .subsystems
+                .into_iter()
+                .find(|r| r.name == SUBSYS_PORTS)
+                .expect("ports row")
+        };
+        assert_eq!(row(&s).state, HealthState::Healthy);
+
+        s.ports_waiting = vec!["eth2".into()];
+        let r = row(&s);
+        assert_eq!(r.state, HealthState::Degraded);
+        let msg = r.message.unwrap_or_default();
+        assert!(msg.contains("eth2 admin-down, waiting"), "{msg}");
+        assert!(msg.starts_with("1 up"), "VPP's view comes first: {msg}");
+
+        // Up, but its plan could not be taken yet: said, with why.
+        s.ports_waiting.clear();
+        s.port_replan_pending = Some("vpp-offload is Syncing, not converged".into());
+        let r = row(&s);
+        assert_eq!(r.state, HealthState::Degraded);
+        let msg = r.message.unwrap_or_default();
+        assert!(
+            msg.contains("not yet planned") && msg.contains("Syncing"),
+            "{msg}"
+        );
+
+        // Merely owed (the loop has not got to it): not a complaint.
+        s.port_replan_pending = Some("planning".into());
+        assert_eq!(row(&s).state, HealthState::Healthy);
     }
 
     /// The regression behind the stuck `last-tick` row (shadow,

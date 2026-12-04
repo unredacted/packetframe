@@ -316,6 +316,19 @@ impl RxModeKick for AllmultiKick {
         }
 
         let original = flags_ioctl(port, None)?;
+        // A port that is administratively down needs no kick: the driver
+        // programs its receive mode afresh when it is opened. And it must
+        // not get one: writing back flags read without `IFF_UP` would take
+        // the port down again if the platform raised it in between (an HA
+        // standby's WAN at failover, say), see `crate::port_wait`.
+        if original & libc::IFF_UP as libc::c_short == 0 {
+            tracing::info!(
+                port,
+                "kernel rx-mode kick skipped: the port is administratively down, and its \
+                 driver sets its receive mode when it comes up"
+            );
+            return Ok(());
+        }
         let allmulti = libc::IFF_ALLMULTI as libc::c_short;
         flags_ioctl(port, Some(original | allmulti))?;
         // Restore EXACTLY what was read — an operator running with
@@ -558,6 +571,16 @@ pub trait Steering {
     fn drop_held_v6(&mut self) -> Result<usize, String> {
         Ok(0)
     }
+    /// The member ports that are administratively down
+    /// ([`crate::port_wait`]), and the `steer on` ones among them.
+    ///
+    /// The driver refuses every ntuple ioctl on a port that is down, so
+    /// the steering leaves a dark port alone: nothing is installed on it,
+    /// nothing it holds is removed or audited, and a target whose only
+    /// steering ports are dark is a refusal (the want holds), not
+    /// "nothing to steer". Intent only, like [`Self::retarget`]. A
+    /// default no-op for seams that touch no NIC.
+    fn set_out_of_service(&mut self, _dark: &[String], _waiting_to_steer: &[String]) {}
     /// How many ports the CONFIG asks to steer, whether or not any rule
     /// is installed.
     ///
@@ -749,6 +772,9 @@ struct Core {
     load_progress: Option<std::time::Instant>,
     /// NIC queue IRQs kept off VPP's cores after attach ([`crate::irq_guard`]).
     irq_guard: Option<crate::irq_guard::IrqGuard>,
+    /// The member ports' admin state, and the ports out of the ntuple
+    /// work while down ([`crate::port_wait`]).
+    port_watch: Option<crate::port_wait::PortWatch>,
     /// What the kernel path has been observed doing, per steered port.
     kernel_watch: KernelWatch,
     /// When the NIC was last audited against the steering ledger, and
@@ -2764,6 +2790,7 @@ impl Runtime {
                 sender_watch: None,
                 load_progress: None,
                 irq_guard: None,
+                port_watch: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
                 last_null_sample: None,
@@ -3133,6 +3160,78 @@ impl Runtime {
     pub fn irq_tick(&self, now: std::time::Instant) {
         if let Some(g) = self.core.borrow_mut().irq_guard.as_mut() {
             g.tick(now);
+        }
+    }
+
+    /// Watch the member ports' admin state from now on
+    /// ([`crate::port_wait`]), starting from the ports attach found down.
+    pub fn port_watch(&self, w: crate::port_wait::PortWatch) {
+        let mut c = self.core.borrow_mut();
+        let (dark, steer) = (w.waiting(), w.waiting_to_steer());
+        c.steering.set_out_of_service(&dark, &steer);
+        c.port_watch = Some(w);
+    }
+
+    /// Once per supervision pass: read the member ports' admin state
+    /// (paced by the watch), and hand the steering the ports now out of
+    /// service. Returns what changed.
+    pub fn port_tick(&self, now: std::time::Instant) -> Vec<crate::port_wait::Change> {
+        let mut c = self.core.borrow_mut();
+        let Some(w) = c.port_watch.as_mut() else {
+            return Vec::new();
+        };
+        let changes = w.tick(now);
+        if !changes.is_empty() {
+            c.out_of_service_changed(&changes);
+        }
+        changes
+    }
+
+    /// Before the loop applies a steering request: read the admin state
+    /// now, unpaced, and adopt the request's config (`None` keeps the
+    /// one held), so the steering's dark set and the ports it waits to
+    /// steer are the ones the request was planned against
+    /// ([`crate::port_wait::PortWatch::set_config`]).
+    pub fn port_sync(&self, now: std::time::Instant, cfg: Option<crate::VppOffloadConfig>) {
+        let mut c = self.core.borrow_mut();
+        let Some(w) = c.port_watch.as_mut() else {
+            return;
+        };
+        if let Some(cfg) = cfg {
+            w.set_config(cfg);
+        }
+        let changes = w.check(now);
+        // Always: a new config can change which waiting ports steer
+        // without any port changing state.
+        c.out_of_service_changed(&changes);
+    }
+
+    /// Whether a plan for a port that came up is owed and due.
+    pub fn port_replan_due(&self, now: std::time::Instant) -> bool {
+        self.core
+            .borrow()
+            .port_watch
+            .as_ref()
+            .is_some_and(|w| w.replan_due(now))
+    }
+
+    /// Plan the steering without the ports still waiting. `None` when
+    /// it could not be made (the watch retries it).
+    pub fn port_plan(&self, now: std::time::Instant) -> Option<crate::SteeringInputs> {
+        self.core.borrow_mut().port_watch.as_mut()?.plan(now)
+    }
+
+    /// The loop took the plan.
+    pub fn port_replanned(&self) {
+        if let Some(w) = self.core.borrow_mut().port_watch.as_mut() {
+            w.replanned();
+        }
+    }
+
+    /// The loop could not take the plan yet: retried later.
+    pub fn port_replan_failed(&self, now: std::time::Instant, why: String) {
+        if let Some(w) = self.core.borrow_mut().port_watch.as_mut() {
+            w.replan_failed(now, why);
         }
     }
 
@@ -3539,6 +3638,15 @@ impl Runtime {
             source_backlog: c.source.backlog(),
             steer_hold: c.steer_hold(),
             steer_configured_ports: c.steering.configured_ports(),
+            ports_waiting: c
+                .port_watch
+                .as_ref()
+                .map(|w| w.waiting())
+                .unwrap_or_default(),
+            port_replan_pending: c
+                .port_watch
+                .as_ref()
+                .and_then(|w| w.replan_pending().map(str::to_string)),
             steer_v6_divert: v6_divert_summary(&c.steering.installed_plan()),
             steer_v6_only: {
                 let plan = c.steering.installed_plan();
@@ -3831,6 +3939,12 @@ pub struct RuntimeStatus {
     /// How many ports the config asks to steer. See
     /// [`Steering::configured_ports`].
     pub steer_configured_ports: usize,
+    /// Member ports out of the ntuple work while administratively down
+    /// ([`crate::port_wait`]).
+    pub ports_waiting: Vec<String>,
+    /// A port came up and the steering has not taken a plan with it in
+    /// yet: why, or "planning" while it simply has not run.
+    pub port_replan_pending: Option<String>,
     /// Where the INSTALLED steering diverts IPv6, one
     /// `"<port> vlan <ids>"` / `"<port> untagged"` per port — read from
     /// [`Steering::installed_plan`], so it names what reached the NIC,
@@ -3985,6 +4099,30 @@ impl RuntimeStatus {
 }
 
 impl Core {
+    /// Hand the steering the watch's out-of-service ports, and record
+    /// each admin-state change as an event ([`crate::port_wait`]).
+    fn out_of_service_changed(&mut self, changes: &[crate::port_wait::Change]) {
+        let Some(w) = self.port_watch.as_ref() else {
+            return;
+        };
+        let (dark, steer) = (w.waiting(), w.waiting_to_steer());
+        self.steering.set_out_of_service(&dark, &steer);
+        if changes.is_empty() {
+            return;
+        }
+        // What the audit last said was about the old set.
+        self.last_steer_audit = None;
+        for change in changes {
+            let (kind, port) = match change {
+                crate::port_wait::Change::Down(p) => (event_kind::PORT_WAITING, p),
+                crate::port_wait::Change::Up(p) => (event_kind::PORT_IN_SERVICE, p),
+            };
+            event_log::Event::info(crate::MODULE_NAME, kind)
+                .field("port", port.clone())
+                .emit();
+        }
+    }
+
     /// A freshly spawned child whose identity cannot be made durable —
     /// the store refused it, or its boot_id could not be read — must
     /// not survive unrecorded, and must not be *forgotten* either.
@@ -8759,6 +8897,74 @@ mod tests {
             "/usr/bin/vpp",
             "/tmp/startup.conf",
         )
+    }
+
+    /// A port watch whose ports are all down, for the runtime's half of
+    /// [`crate::port_wait`].
+    struct AllDown;
+
+    impl crate::port_wait::PortService for AllDown {
+        fn admin_up(&self, _port: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn ensure_capacity(&self, _cfg: &crate::VppOffloadConfig, _port: &str) {}
+        fn plan(
+            &self,
+            _cfg: &crate::VppOffloadConfig,
+            _waiting: &std::collections::BTreeSet<String>,
+        ) -> Result<crate::SteeringInputs, String> {
+            Err("not asked".into())
+        }
+    }
+
+    /// A reload that turns a waiting port `steer on` hands the steering
+    /// the new intent before its target: the steer then waits for the
+    /// port instead of reporting nothing to steer, which would retire the
+    /// want the reload just asked for. And a forced sync finds a port
+    /// down that the paced watch has not looked at yet.
+    #[test]
+    fn a_synced_config_makes_the_steering_wait_for_a_down_port_it_now_steers() {
+        use crate::ntuple::NtupleSteering;
+        crate::ntuple::sys::reset();
+        let cfg = |steer: bool| crate::VppOffloadConfig {
+            ports: vec![("eth2".to_string(), 1, steer, Vec::new(), None)],
+            ..Default::default()
+        };
+        let rt = Runtime::new(
+            engine(),
+            Box::new(EmptySource),
+            Box::new(NtupleSteering::new(vec![("eth2".into(), 0)], Vec::new())),
+            Box::new(NullStore),
+            Box::new(NoResources),
+            "/usr/bin/vpp",
+            "/tmp/startup.conf",
+        );
+        // Attach saw eth2 up, `steer off`.
+        rt.port_watch(crate::port_wait::PortWatch::new(
+            Box::new(AllDown),
+            cfg(false),
+            vec!["eth2".into()],
+            &[],
+        ));
+        let now = std::time::Instant::now();
+        // The reload's sync: eth2 is down now, and steers in the new config.
+        rt.port_sync(now, Some(cfg(true)));
+        assert_eq!(rt.status().ports_waiting, vec!["eth2".to_string()]);
+        let e = rt
+            .core
+            .borrow_mut()
+            .steering
+            .steer()
+            .expect_err("waiting for eth2, not nothing to steer");
+        assert!(e.contains("eth2"), "{e}");
+
+        // Without the new config, nothing steers: the ordinary empty
+        // target.
+        rt.port_sync(now, Some(cfg(false)));
+        assert!(matches!(
+            rt.core.borrow_mut().steering.steer(),
+            Ok(SteerOutcome::NothingToSteer)
+        ));
     }
 
     /// Steering that reports a ledger and can be made to fail, so the

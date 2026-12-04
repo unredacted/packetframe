@@ -598,6 +598,41 @@ pub fn bring_up(
     local_routes: &[crate::LocalRoute],
     ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
 ) -> Result<Attached, String> {
+    bring_up_waiting(
+        cfg,
+        paths,
+        source,
+        allowlist,
+        completeness,
+        feed_session,
+        sampler_ports,
+        budget,
+        local_routes,
+        ix_nets,
+        &[],
+        Box::new(crate::port_wait::NoPorts),
+    )
+}
+
+/// [`bring_up`] with the member ports that are administratively down
+/// (`waiting`: planned without, and left alone by the steering) and the
+/// module side the supervision loop's port watch plans them in through
+/// when they come up ([`crate::port_wait`]).
+#[allow(clippy::too_many_arguments)]
+pub fn bring_up_waiting(
+    cfg: &VppOffloadConfig,
+    paths: &AttachPaths,
+    source: Box<dyn RouteSource + Send + Sync>,
+    allowlist: &[packetframe_common::fib::IpPrefix],
+    completeness: Option<Arc<packetframe_common::fib::TableCompleteness>>,
+    feed_session: Option<Arc<packetframe_common::fib::FeedSession>>,
+    sampler_ports: Option<Arc<packetframe_common::sampler_ports::VppSamplerPorts>>,
+    budget: &McamBudget,
+    local_routes: &[crate::LocalRoute],
+    ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
+    waiting: &[String],
+    ports_service: Box<dyn crate::port_wait::PortService + Send>,
+) -> Result<Attached, String> {
     // A core fence a previous daemon left, set while its VPP loaded and
     // never let go (it died, or was killed, first): released before
     // anything else, refusals included, so a box never keeps its other
@@ -706,6 +741,7 @@ pub fn bring_up(
             )
         },
         &crate::topology::kernel_tagged_vlans,
+        waiting,
     )?;
     // Every member port, unfiltered, so removal can attribute a
     // location's occupant on a port this config leaves unsteered. That
@@ -739,7 +775,25 @@ pub fn bring_up(
         scope: crate::drift::DriftScope::from_config(cfg, allowlist),
         want_steer: wants_steer,
     };
-    let steering = NtupleSteering::new(member_ports, steer_targets);
+    // Ports administratively down at start: out of the steering's hands
+    // until the loop's watch sees them come up ([`crate::port_wait`]).
+    let waiting_to_steer: Vec<String> = cfg
+        .ports
+        .iter()
+        .filter(|p| p.2 && waiting.contains(&p.0))
+        .map(|p| p.0.clone())
+        .collect();
+    let steering = NtupleSteering::new(member_ports.clone(), steer_targets)
+        .with_out_of_service(waiting, &waiting_to_steer);
+    let port_watch_inputs = (
+        ports_service,
+        cfg.clone(),
+        member_ports
+            .iter()
+            .map(|(i, _)| i.clone())
+            .collect::<Vec<String>>(),
+        waiting.to_vec(),
+    );
 
     let workers = cfg.total_workers();
     let sizing = startup_conf::derive_sizing(cfg.expected_routes, workers, cfg.v6)?;
@@ -988,6 +1042,7 @@ pub fn bring_up(
         // `unresolvable-ix block` is no exchange LAN at all: nothing can
         // then wait aside, and every unresolvable route blocks.
         ix_nets.filter(|_| cfg.unresolvable_ix_withhold),
+        port_watch_inputs,
     ) {
         Ok(attached) => Ok(attached),
         // A supervision panic is the one failure that must NOT roll back.
@@ -1104,6 +1159,12 @@ fn finish(
     steer_at_start: bool,
     steer_inbound_first: bool,
     ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
+    port_watch_inputs: (
+        Box<dyn crate::port_wait::PortService + Send>,
+        VppOffloadConfig,
+        Vec<String>,
+        Vec<String>,
+    ),
 ) -> Result<Attached, String> {
     // --- startup.conf. Written before any process could read it, and
     // rewritten on every attach: it is a pure function of config, and
@@ -1680,6 +1741,14 @@ fn finish(
         }
         runtime.drift_accepts6(loop_accepts6);
         runtime.unresolvable_accepts6(loop_unresolvable_accepts6);
+        // Member ports' admin state, from the ones attach found down
+        // ([`crate::port_wait`]).
+        {
+            let (service, cfg, ports, waiting) = port_watch_inputs;
+            runtime.port_watch(crate::port_wait::PortWatch::new(
+                service, cfg, ports, &waiting,
+            ));
+        }
         // What a VPP this loop spawns leaves behind, under `state-dir`,
         // which outlives a reboot: `crate::process::DIAG_DIR_NAME`. None
         // when attach did not trust it, and then VPP renders without it.

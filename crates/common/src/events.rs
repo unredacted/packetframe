@@ -227,6 +227,13 @@ pub mod kind {
     /// moved off again. At most one per 5 min, with what was moved since
     /// the last: `irqs`, `ifaces`, `vpp_cores`.
     pub const NIC_IRQS_MOVED: &str = "nic_irqs_moved";
+    /// A member port went administratively down (`port`): the driver
+    /// takes no ntuple rule on it, so steering leaves it alone until it
+    /// comes back. Also when a start finds it down.
+    pub const PORT_WAITING: &str = "port_waiting";
+    /// A member port that was waiting came up (`port`): `steer-capacity`
+    /// is applied and the steering is planned again with it.
+    pub const PORT_IN_SERVICE: &str = "port_in_service";
 
     // --- fast-path ---
     /// `wan-egress` put back policy rules that had disappeared from the

@@ -5380,6 +5380,70 @@ AND usage fresh from VPP on every attempt, so the next retry after the
 fix steers. `packetframe reconfigure` asks immediately instead of
 waiting for the retry interval.
 
+### A member port that is administratively down
+
+An HA standby gateway keeps its WAN port admin-down while it is
+passive. The octeontx2 driver refuses every ntuple ioctl while a port
+is down (`EOPNOTSUPP`), so the module cannot read that port's rule
+table, resize it (`steer-capacity`), or install, read back or remove a
+rule on it. Up to 0.6.7 one such port failed the whole of
+vpp-offload's start (`counting ntuple rules of <port>: Operation not
+supported (os error 95)`), and only the fast path ran until the next
+restart.
+
+Now a port that is down at start **waits**:
+
+- **Its VF is still created and given to VPP.** The driver creates a VF
+  on a PF that is down (`sriov_numvfs` takes `1` and the VF binds to
+  `rvu_nicvf`). VPP gets the same interfaces, in the same order, on the
+  same workers, whichever ports are up at start. The VF carries
+  nothing until the PF comes up, and VPP's view of its link is what the
+  link gate reads.
+- **Its ntuple work waits.** No `steer-capacity`, no table read, no
+  steering target. The budget is planned over the other ports' tables,
+  and they attach and steer as usual.
+- **`packetframe status` names it** on the `ports` row (`eth2
+  admin-down, waiting`), which is at least Degraded while any port
+  waits. A `port_waiting` event records it.
+
+The daemon checks every member's admin flag once a second. When a
+waiting port comes up (`port_in_service`), it applies `steer-capacity`
+to that port, plans the steering again from the live config and
+allowlist (reading the port's table now), and applies the plan as a
+reload would, without a restart:
+
+- A steer that is already wanted, whether by `steer-at-start` or
+  because steering is in place, takes the port in at once. The steer
+  passes the usual gates, the link gate included.
+- A box in the staging state stays unsteered. The lever did not move.
+- A plan that VPP is not ready for yet (still converging), or that
+  cannot be made (the budget), is tried again every 30 s, and the
+  `ports` row says why it waits.
+
+When a port goes **down** again, it waits again. Steering leaves it
+alone: the other ports' rules do not move, and the rules it held stay
+recorded. The driver keeps them across a down/up, so the plan made when
+the port comes back reclaims them. If every port the config steers is
+waiting, a steer is refused rather than reported as "nothing to steer",
+so a `steer-at-start` want holds until one comes up.
+
+Three things to know:
+
+- Removing steering (the rollback, `steer off` on every port) while a
+  port that is down still holds rules takes out everything else, and
+  fails for that port's rules, naming them. They divert nothing while
+  the port is down. When it comes up, the plan made then, from the
+  `steer off` config, removes them. Until they are out, the VF is not
+  released.
+- `packetframe detach` in the same state fails and keeps the VF, as it
+  does for any rule that will not come out. Bring the port up (or wait
+  for the platform to), then detach again.
+- A reload while a port is down plans around it too, so `packetframe
+  reconfigure` does not fail because of it. The plan for a port that
+  comes up is always drawn from the config of the steering the daemon
+  holds, so a reload and a port coming up at the same time cannot undo
+  each other.
+
 ### A member port needs two things admin-up does not give it
 
 Both were found by tracing a live VPP on 2026-08-07, each hidden behind

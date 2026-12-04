@@ -204,6 +204,12 @@ pub struct SteeringRequest {
     /// traffic is diverted now, so the rules must match the new
     /// allowlist whether or not the lever moved.
     pub lever_moved: bool,
+    /// The config this request was planned from, when the caller has
+    /// one: adopted by the loop's port watch in the same step as the
+    /// target ([`crate::port_wait::PortWatch::set_config`]), so a port
+    /// coming up later is planned from the config of the target the loop
+    /// holds. `None` keeps the config held.
+    pub cfg: Option<Arc<crate::VppOffloadConfig>>,
 }
 
 /// Builds the loop's non-`Send` pieces on the loop thread, and returns
@@ -424,6 +430,11 @@ struct Shared {
     steering_request: Mutex<Option<SteeringRequest>>,
     /// What the loop made of request `seq`.
     steering_result: Mutex<Option<(u64, Result<(), String>)>>,
+    /// The inputs of the last plan the loop took on its own for a port
+    /// that came up ([`crate::port_wait`]), until the module reads them
+    /// ([`SupervisionService::take_auto_steering`]). Cleared when the
+    /// loop takes an operator's request, which supersedes it.
+    auto_steering: Mutex<Option<crate::SteeringInputs>>,
     /// Hands out request sequence numbers.
     steering_seq: AtomicU64,
     /// Odd while a loop pass is between its first possible state change
@@ -446,6 +457,7 @@ impl Shared {
             latest: Mutex::new(latest),
             steering_request: Mutex::new(None),
             steering_result: Mutex::new(None),
+            auto_steering: Mutex::new(None),
             steering_seq: AtomicU64::new(0),
             pass_seq: AtomicU64::new(pass_seq),
             restart_request: Mutex::new(None),
@@ -798,6 +810,7 @@ impl SupervisionService {
         scope: crate::drift::DriftScope,
         want_steer: bool,
         lever_moved: bool,
+        cfg: Option<Arc<crate::VppOffloadConfig>>,
     ) -> u64 {
         // Sequence first, so the request that lands in the slot is
         // always the one whose number its caller then waits for.
@@ -813,6 +826,7 @@ impl SupervisionService {
                 scope,
                 want_steer,
                 lever_moved,
+                cfg,
             });
         // A request still sitting in the slot never ran, and now never
         // will — the slot holds one, and this call just took it. Answer
@@ -862,7 +876,30 @@ impl SupervisionService {
         scope: crate::drift::DriftScope,
         want_steer: bool,
     ) {
-        self.post_steering(targets, scope, want_steer, false);
+        self.post_steering(targets, scope, want_steer, false, None);
+    }
+
+    /// [`Self::nudge_steering`], carrying the config the inputs were
+    /// planned from ([`SteeringRequest::cfg`]).
+    pub fn nudge_steering_for(
+        &self,
+        cfg: Arc<crate::VppOffloadConfig>,
+        targets: Vec<(String, u32, crate::steer::RuleSet)>,
+        scope: crate::drift::DriftScope,
+        want_steer: bool,
+    ) {
+        self.post_steering(targets, scope, want_steer, false, Some(cfg));
+    }
+
+    /// The inputs of a plan the loop took on its own for a port that came
+    /// up, since the last call: the steering the loop now holds, for the
+    /// module's record of it ([`crate::bringup::Attached::held_steering`]).
+    pub fn take_auto_steering(&self) -> Option<crate::SteeringInputs> {
+        self.shared
+            .auto_steering
+            .lock()
+            .expect("steering lock")
+            .take()
     }
 
     /// Hand the loop a new steering target and wait for its verdict.
@@ -880,7 +917,31 @@ impl SupervisionService {
         want_steer: bool,
         lever_moved: bool,
     ) -> Result<(), String> {
-        let seq = self.post_steering(targets, scope, want_steer, lever_moved);
+        self.apply_steering_with(None, targets, scope, want_steer, lever_moved)
+    }
+
+    /// [`Self::apply_steering`], carrying the config the target was
+    /// planned from ([`SteeringRequest::cfg`]).
+    pub fn apply_steering_for(
+        &self,
+        cfg: Arc<crate::VppOffloadConfig>,
+        targets: Vec<(String, u32, crate::steer::RuleSet)>,
+        scope: crate::drift::DriftScope,
+        want_steer: bool,
+        lever_moved: bool,
+    ) -> Result<(), String> {
+        self.apply_steering_with(Some(cfg), targets, scope, want_steer, lever_moved)
+    }
+
+    fn apply_steering_with(
+        &self,
+        cfg: Option<Arc<crate::VppOffloadConfig>>,
+        targets: Vec<(String, u32, crate::steer::RuleSet)>,
+        scope: crate::drift::DriftScope,
+        want_steer: bool,
+        lever_moved: bool,
+    ) -> Result<(), String> {
+        let seq = self.post_steering(targets, scope, want_steer, lever_moved, cfg);
         let deadline = Instant::now() + STEERING_BUDGET;
         loop {
             if let Some((answered, outcome)) = self
@@ -1059,6 +1120,13 @@ impl SupervisionService {
         } else {
             ResendAdvice::Skip
         }
+    }
+
+    /// Stand in for the loop taking a plan on its own for a port that
+    /// came up.
+    #[cfg(test)]
+    pub(crate) fn auto_steered_for_test(&self, inputs: crate::SteeringInputs) {
+        *self.shared.auto_steering.lock().expect("steering lock") = Some(inputs);
     }
 
     /// How many steering requests have been posted to this service —
@@ -1354,6 +1422,60 @@ fn refusal(state: State, want_steer: bool) -> Option<String> {
     })
 }
 
+/// Take the plan a port coming up is owed ([`crate::port_wait`]), from
+/// inside the loop: the same [`apply_steering`] a reload's plan goes
+/// through, never a lever move, so the staging state stays unsteered and
+/// a steer already wanted (`steer-at-start`, or one in place) takes the
+/// port in.
+///
+/// A state that would refuse the plan untouched (VPP not converged)
+/// leaves it owed, retried on the watch's pace. Once the plan is taken
+/// it is no longer owed, whatever the steer then did: a refused steer
+/// keeps its want and the automatic retry owns it. Returns the steer's
+/// refusal, for the health surface.
+fn take_port_plan(
+    driver: &mut Driver,
+    runtime: &Runtime,
+    fx: &mut dyn crate::executor::Effects,
+    shared: &Shared,
+) -> Option<String> {
+    let now = Instant::now();
+    let plan = runtime.port_plan(now)?;
+    let inbound =
+        plan.want_steer && driver.state() == State::Syncing && driver.supervisor().is_steered();
+    if !inbound {
+        if let Some(why) = refusal(driver.state(), plan.want_steer) {
+            runtime.port_replan_failed(now, why);
+            return None;
+        }
+    }
+    // Taken from here on, whatever the steer does: the module's record
+    // of what the loop holds follows it.
+    *shared.auto_steering.lock().expect("steering lock") = Some(plan.clone());
+    let req = SteeringRequest {
+        seq: 0,
+        targets: plan.targets,
+        scope: plan.scope,
+        want_steer: plan.want_steer,
+        lever_moved: false,
+        cfg: None,
+    };
+    let outcome = apply_steering(driver, runtime, fx, &req);
+    runtime.port_replanned();
+    runtime.set_steered(driver.supervisor().is_steered());
+    match outcome {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "vpp-offload: steering took the plan with the port that came up, but the steer \
+                 was refused; the want holds and the steer is retried on its own"
+            );
+            Some(e)
+        }
+    }
+}
+
 /// Apply one steering change, from inside the loop.
 ///
 /// Split out so the two halves of a steering change — the target and
@@ -1376,6 +1498,7 @@ fn apply_steering(
     // Otherwise they come off (the want stays), and the inbound-first gate
     // re-arms for the new target and steers it once its routes are in.
     if req.want_steer && driver.state() == State::Syncing && driver.supervisor().is_steered() {
+        runtime.port_sync(Instant::now(), req.cfg.as_deref().cloned());
         runtime.retarget(req.targets.clone());
         runtime.set_steer_exempts(req.scope.exempts.clone());
         runtime.stage_drift_scope(req.scope.clone());
@@ -1393,6 +1516,11 @@ fn apply_steering(
     if let Some(why) = refusal(driver.state(), req.want_steer) {
         return Err(why);
     }
+    // The admin state read now, and the request's config adopted, before
+    // the target: a reload may have planned around a port it found down
+    // before the paced check did, and its `steer` flags decide which
+    // waiting ports the steering waits for ([`crate::port_wait`]).
+    runtime.port_sync(Instant::now(), req.cfg.as_deref().cloned());
     runtime.retarget(req.targets.clone());
     // Beside the retarget, not the staged scope: the first-steer gate
     // judges the exemptions the steer about to happen installs.
@@ -1927,6 +2055,9 @@ fn run_loop(
             .expect("steering lock")
             .take();
         if let Some(req) = request {
+            // The operator's request supersedes a plan the loop took on
+            // its own; the module records this one when it answers.
+            *shared.auto_steering.lock().expect("steering lock") = None;
             let outcome = apply_steering(&mut driver, &runtime, &mut fx, &req);
             if let Err(e) = &outcome {
                 // Also onto the health surface. `apply_steering` answers
@@ -2063,6 +2194,16 @@ fn run_loop(
         runtime.set_steered(driver.supervisor().is_steered());
         runtime.fence_tick(driver.state(), Instant::now());
         runtime.irq_tick(Instant::now());
+        // Member ports' admin state: a port that went down leaves the
+        // steering's hands at once; one that came up is planned in, as a
+        // reload would be, once the loop can take a plan
+        // ([`crate::port_wait`]).
+        runtime.port_tick(Instant::now());
+        if runtime.port_replan_due(Instant::now()) {
+            if let Some(e) = take_port_plan(&mut driver, &runtime, &mut fx, shared) {
+                failures.push(format!("Reconfigure (port came up): {e}"));
+            }
+        }
         // Retained BEFORE the terminal check below, which `break`s.
         //
         // With the assignment after it, a tick whose failures coincided

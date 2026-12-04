@@ -1070,18 +1070,21 @@ pub(crate) mod sys {
         NIC.with(|n| n.borrow_mut().unreadable = locations.to_vec());
     }
 
-    /// Make `GRXCLSRLALL` fail for these interfaces — a port that is
-    /// administratively down, which is the condition the steering
-    /// budget probe has to tell apart from a port with no free slots.
-    ///
-    /// Its only caller lives behind the Linux gate (`probe_linux`), so
-    /// every other host reads it as dead — the same `cfg_attr` the
-    /// loader uses for the same reason.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Make every ntuple ioctl fail for these interfaces — a port that
+    /// is administratively down, which is the condition the steering
+    /// budget probe has to tell apart from a port with no free slots,
+    /// and the one [`crate::port_wait`] keeps out of the steering. The
+    /// driver gates the table read, every rule read, insert and delete
+    /// alike on `netif_running`, so the fake does too.
     pub(crate) fn wedge_table(ifaces: &[&str]) {
         NIC.with(|n| {
             n.borrow_mut().unreadable_tables = ifaces.iter().map(|s| s.to_string()).collect()
         });
+    }
+
+    /// Clear [`wedge_table`]: the port came back up. Rules stay.
+    pub(crate) fn reset_wedges() {
+        NIC.with(|n| n.borrow_mut().unreadable_tables.clear());
     }
 
     pub(crate) fn set_table_size(size: u32) {
@@ -1262,6 +1265,9 @@ pub(crate) mod sys {
     pub(super) fn ethtool(iface: &str, req: &mut Rxnfc) -> Result<(), std::io::Error> {
         NIC.with(|n| {
             let mut nic = n.borrow_mut();
+            if nic.unreadable_tables.iter().any(|i| i == iface) {
+                return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
             let key = (iface.to_string(), req.fs.location);
             match req.cmd {
                 ETHTOOL_SRXCLSRLINS => {
@@ -1734,6 +1740,17 @@ pub struct NtupleSteering {
     /// daemon, and re-probing on every re-assert would repeat a refused
     /// insert, its log line and its event each time.
     keep_verdicts: Vec<(String, KeepVerdict)>,
+    /// Member ports that are administratively down ([`crate::port_wait`]):
+    /// the driver refuses every ntuple ioctl on them, so the steering
+    /// leaves them alone. They are out of the effective target, their
+    /// ledger entries are neither removed as stale nor audited, and the
+    /// last installed plan keeps describing them, so the plan made when
+    /// they come back reclaims their rules.
+    dark: Vec<String>,
+    /// The `steer on` ports among `dark`: what a target with nothing
+    /// else to install is waiting for, rather than having nothing to
+    /// steer ([`crate::runtime::Steering::set_out_of_service`]).
+    waiting_to_steer: Vec<String>,
 }
 
 impl NtupleSteering {
@@ -1746,7 +1763,7 @@ impl NtupleSteering {
     pub fn new(members: Vec<(String, u32)>, targets: Vec<(String, u32, RuleSet)>) -> Self {
         Self {
             members,
-            targets: Self::effective(&targets, false, false),
+            targets: Self::effective(&targets, false, false, &[]),
             configured: targets,
             installed: Vec::new(),
             installed_as: None,
@@ -1754,7 +1771,21 @@ impl NtupleSteering {
             v6_ready: false,
             inbound_only: false,
             keep_verdicts: Vec::new(),
+            dark: Vec::new(),
+            waiting_to_steer: Vec::new(),
         }
+    }
+
+    /// The ports attach found admin-down ([`crate::port_wait`]), before
+    /// the supervision loop's watch takes over. See
+    /// [`crate::runtime::Steering::set_out_of_service`].
+    pub fn with_out_of_service(mut self, dark: &[String], waiting_to_steer: &[String]) -> Self {
+        crate::runtime::Steering::set_out_of_service(&mut self, dark, waiting_to_steer);
+        self
+    }
+
+    fn is_dark(&self, iface: &str) -> bool {
+        self.dark.iter().any(|d| d == iface)
     }
 
     /// What of `configured` may be installed: all of it once the IPv6
@@ -1765,11 +1796,21 @@ impl NtupleSteering {
     ///
     /// `inbound_only` narrows that to the inbound-first steer's ports and
     /// rules ([`crate::steer::inbound_targets`]), which carry no IPv6.
+    ///
+    /// A `dark` port is out of it whatever else holds: the driver would
+    /// refuse every rule ([`crate::port_wait`]).
     fn effective(
         configured: &[(String, u32, RuleSet)],
         v6_ready: bool,
         inbound_only: bool,
+        dark: &[String],
     ) -> Vec<(String, u32, RuleSet)> {
+        let lit: Vec<(String, u32, RuleSet)> = configured
+            .iter()
+            .filter(|(iface, _, _)| !dark.contains(iface))
+            .cloned()
+            .collect();
+        let configured = lit.as_slice();
         if inbound_only {
             return crate::steer::inbound_targets(configured);
         }
@@ -2266,19 +2307,37 @@ impl NtupleSteering {
 }
 
 impl crate::runtime::Steering for NtupleSteering {
+    /// A `steer on` port waiting while admin-down counts: the config
+    /// asks it to steer, and it is planned in when it comes up.
     fn configured_ports(&self) -> usize {
         self.configured.len()
+            + self
+                .waiting_to_steer
+                .iter()
+                .filter(|w| !self.configured.iter().any(|(i, _, _)| i == *w))
+                .count()
     }
 
     fn set_v6_ready(&mut self, ready: bool) {
         self.v6_ready = ready;
-        self.targets = Self::effective(&self.configured, ready, self.inbound_only);
+        self.targets = Self::effective(&self.configured, ready, self.inbound_only, &self.dark);
     }
 
     fn set_inbound_only(&mut self, on: bool) -> bool {
         self.inbound_only = on;
-        self.targets = Self::effective(&self.configured, self.v6_ready, on);
+        self.targets = Self::effective(&self.configured, self.v6_ready, on, &self.dark);
         true
+    }
+
+    fn set_out_of_service(&mut self, dark: &[String], waiting_to_steer: &[String]) {
+        self.dark = dark.to_vec();
+        self.waiting_to_steer = waiting_to_steer.to_vec();
+        self.targets = Self::effective(
+            &self.configured,
+            self.v6_ready,
+            self.inbound_only,
+            &self.dark,
+        );
     }
 
     /// The installed plan says which ledger locations hold IPv6 rules —
@@ -2302,10 +2361,13 @@ impl crate::runtime::Steering for NtupleSteering {
                     .map(move |r| (iface.clone(), r.location))
             })
             .collect();
+        // Not on a dark port: the driver refuses the removal there, and
+        // the rules are inert until it comes back, when the steer that
+        // follows reconciles them.
         let victims: Vec<(String, u32)> = self
             .installed
             .iter()
-            .filter(|e| v6_locs.contains(e))
+            .filter(|e| v6_locs.contains(e) && !self.is_dark(&e.0))
             .cloned()
             .collect();
         if victims.is_empty() {
@@ -2366,6 +2428,18 @@ impl crate::runtime::Steering for NtupleSteering {
                     .into(),
             );
         }
+        // Nothing installable because every port that would steer is
+        // admin-down ([`crate::port_wait`]). Not `NothingToSteer`, which
+        // retires the want: the want is the config's or the operator's,
+        // and it holds until a port comes up and the plan takes it in.
+        if self.targets.is_empty() && !self.waiting_to_steer.is_empty() {
+            return Err(format!(
+                "nothing can be steered yet: port(s) {:?} are configured `steer on` and are \
+                 administratively down, and the driver takes no ntuple rule on a port that is \
+                 down. They are planned in when they come up; nothing was changed",
+                self.waiting_to_steer
+            ));
+        }
         // A v6 diversion into an engine that carries no v6 is refused, and
         // the WHOLE steer with it, before anything touches the NIC.
         //
@@ -2396,11 +2470,16 @@ impl crate::runtime::Steering for NtupleSteering {
         // Before the inserts, not after: the two sets can overlap in
         // slot numbers, and removing afterwards would delete rules the
         // insert loop had just written.
+        //
+        // Never on a dark port: the driver refuses the removal there, so
+        // trying would refuse the whole reconcile for every other port.
+        // Its rules stay recorded and come back with the port, when the
+        // plan that takes it in reclaims or replaces them.
         let desired = self.desired();
         let stale: Vec<(String, u32)> = self
             .installed
             .iter()
-            .filter(|e| !desired.contains(e))
+            .filter(|e| !desired.contains(e) && !self.is_dark(&e.0))
             .cloned()
             .collect();
         self.installed.retain(|e| !stale.contains(e));
@@ -2477,7 +2556,20 @@ impl crate::runtime::Steering for NtupleSteering {
         // intent that never reached the NIC must not overwrite this —
         // that is what made a second refused reconfigure disown rules
         // that were really there.
-        self.installed_as = Some(self.targets.clone());
+        //
+        // A dark port is out of `targets` but its rules are still in the
+        // ledger: its entry from the last install is carried over, so the
+        // plan stays a description of everything recorded, keeps
+        // included, for the reclaim that runs when the port comes back.
+        let mut now_as = self.targets.clone();
+        if let Some(prev) = &self.installed_as {
+            for entry in prev {
+                if self.is_dark(&entry.0) && !now_as.iter().any(|t| t.0 == entry.0) {
+                    now_as.push(entry.clone());
+                }
+            }
+        }
+        self.installed_as = Some(now_as);
         // The IPv6 half held back for the hand-back path. With IPv4
         // installed beside it that is a steer — the v6 half follows once
         // the path is ready (the runtime re-steers on that change). With
@@ -2519,10 +2611,20 @@ impl crate::runtime::Steering for NtupleSteering {
     }
 
     fn unsteer(&mut self) -> Result<(), String> {
+        // A dark port's rules cannot come out: the driver refuses every
+        // ntuple ioctl while the port is down ([`crate::port_wait`]). Not
+        // attempted, and kept recorded — they are inert until the port
+        // comes back, and the plan made then (from the config that asked
+        // for this removal) removes them. Still a failure here: `Ok`
+        // releases the VF, and these rules divert into it again the
+        // moment the port is up.
+        let (parked, victims): (Vec<_>, Vec<_>) = std::mem::take(&mut self.installed)
+            .into_iter()
+            .partition(|e| self.is_dark(&e.0));
         // Same routine the rollback uses, so the two cannot disagree
         // about what happens to a rule that would not come out.
-        let victims = std::mem::take(&mut self.installed);
         let failed = self.remove_all(victims);
+        self.installed.extend(parked.iter().cloned());
         // The plan describes the LEDGER, so it goes when the ledger
         // does. `remove_all` pushes every rule it could not clear back
         // into `installed`, so an empty ledger here means nothing is
@@ -2533,15 +2635,30 @@ impl crate::runtime::Steering for NtupleSteering {
         if self.installed.is_empty() {
             self.installed_as = None;
         }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
+        let mut errors = Vec::new();
+        if !failed.is_empty() {
+            errors.push(format!(
                 "{} ntuple rule(s) could not be removed ({}); traffic is still being steered \
                  into the VF, so it must not be released",
                 failed.len(),
                 failed.join(", ")
-            ))
+            ));
+        }
+        if !parked.is_empty() {
+            let mut ports: Vec<&str> = parked.iter().map(|(i, _)| i.as_str()).collect();
+            ports.dedup();
+            errors.push(format!(
+                "{} ntuple rule(s) on administratively down port(s) {ports:?} cannot be removed \
+                 while the port is down (the driver refuses every ntuple operation there); they \
+                 divert nothing until it comes up, stay recorded, and are removed when it comes \
+                 up and the steering is planned again. The VF is not released until then",
+                parked.len()
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -2595,6 +2712,13 @@ impl crate::runtime::Steering for NtupleSteering {
         let mut keeps_observed: Vec<(String, KeepForm)> = Vec::new();
 
         for (iface, loc) in &self.installed {
+            // A dark port cannot be read ([`crate::port_wait`]), and its
+            // rules are inert until it comes back: not drift, not stray,
+            // and not a read error that would cost the other ports their
+            // verdict.
+            if self.is_dark(iface) {
+                continue;
+            }
             // `None` = the current target does not steer this port.
             let member = self
                 .targets
@@ -2898,7 +3022,7 @@ impl crate::runtime::Steering for NtupleSteering {
     }
 
     fn retarget(&mut self, targets: Vec<(String, u32, RuleSet)>) {
-        self.targets = Self::effective(&targets, self.v6_ready, self.inbound_only);
+        self.targets = Self::effective(&targets, self.v6_ready, self.inbound_only, &self.dark);
         self.configured = targets;
     }
 }
@@ -4923,6 +5047,141 @@ mod tests {
     ///
     /// The cases that differ pass the two lists explicitly, because that
     /// difference is the thing under test.
+    /// A port that is administratively down ([`crate::port_wait`]) is out
+    /// of the steering's hands: the other ports steer, its ledger entries
+    /// are neither removed as stale nor audited (the driver refuses every
+    /// ntuple ioctl on it, which would otherwise refuse the whole
+    /// reconcile), and its last installed plan is kept for the reclaim
+    /// that runs when it comes back.
+    #[test]
+    fn a_dark_port_is_left_alone_and_does_not_hold_the_others_back() {
+        use crate::runtime::Steering as _;
+        sys::reset();
+        let ports = vec![("eth2".to_string(), 0u32), ("eth3".to_string(), 0u32)];
+        let plan = plan_for(&[[192, 0, 2, 0]]);
+        let mut s = steering(ports.clone(), plan.clone());
+        assert!(matches!(s.steer(), Ok(SteerOutcome::Steered)));
+        let both = s.installed();
+        assert!(both.iter().any(|e| e.0 == "eth2") && both.iter().any(|e| e.0 == "eth3"));
+
+        // eth2 goes down: the driver now refuses everything there.
+        sys::wedge_table(&["eth2"]);
+        s.set_out_of_service(&["eth2".to_string()], &["eth2".to_string()]);
+        assert_eq!(
+            s.target_plan()
+                .iter()
+                .map(|t| t.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["eth3"]
+        );
+        // The audit reads only eth3, and finds it whole: no read error
+        // from eth2 costs eth3 its verdict.
+        let audit = s.missing_from_nic().expect("eth3 is readable");
+        assert!(
+            audit.missing.is_empty() && audit.stray.is_empty(),
+            "{audit:?}"
+        );
+        assert!(audit.unreadable.is_none(), "{audit:?}");
+
+        // A reconcile while it is down — a reload re-planning eth3 alone,
+        // say — steers eth3 and leaves eth2's rules recorded, not failed
+        // as stale removals.
+        s.retarget(vec![("eth3".to_string(), 0, plan.clone())]);
+        assert!(
+            matches!(s.steer(), Ok(SteerOutcome::Steered)),
+            "eth3 steers"
+        );
+        assert_eq!(s.installed(), both, "eth2's rules stay recorded");
+        assert!(
+            s.installed_plan().iter().any(|p| p.0 == "eth2"),
+            "eth2's installed plan is kept for the reclaim"
+        );
+
+        // Back up: taken into the target again, its rules readable, and a
+        // steer that re-asserts them.
+        sys::reset_wedges();
+        s.set_out_of_service(&[], &[]);
+        s.retarget(uniform(ports, plan));
+        assert!(matches!(s.steer(), Ok(SteerOutcome::Steered)));
+        assert_eq!(s.installed().len(), both.len());
+        let audit = s.missing_from_nic().expect("both readable");
+        assert!(
+            audit.missing.is_empty() && audit.stray.is_empty(),
+            "{audit:?}"
+        );
+    }
+
+    /// An unsteer — the rollback, or a teardown — with rules recorded on a
+    /// dark port takes out everything it can reach, does not ask the
+    /// driver about the dark port at all, keeps its rules recorded, and
+    /// says so as a failure: `Ok` would release the VF they divert into
+    /// once the port is up. Once the port is back, the same unsteer
+    /// completes.
+    #[test]
+    fn an_unsteer_with_a_dark_port_removes_the_rest_and_keeps_its_rules() {
+        use crate::runtime::Steering as _;
+        sys::reset();
+        let ports = vec![("eth2".to_string(), 0u32), ("eth3".to_string(), 0u32)];
+        let mut s = steering(ports, plan_for(&[[192, 0, 2, 0]]));
+        assert!(matches!(s.steer(), Ok(SteerOutcome::Steered)));
+        sys::wedge_table(&["eth2"]);
+        s.set_out_of_service(&["eth2".to_string()], &[]);
+
+        let e = s.unsteer().expect_err("eth2's rules are still in the NIC");
+        assert!(
+            e.contains("administratively down") && e.contains("eth2"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("could not be removed ("),
+            "no ioctl was tried: {e}"
+        );
+        assert!(s.installed().iter().all(|(i, _)| i == "eth2"));
+        assert!(!s.installed().is_empty());
+        assert!(
+            sys::rules().iter().all(|(i, _)| i == "eth2"),
+            "eth3's rules are out"
+        );
+        assert!(!s.installed_plan().is_empty(), "kept for the reclaim");
+
+        sys::reset_wedges();
+        s.set_out_of_service(&[], &[]);
+        s.unsteer().expect("back up: the rest comes out");
+        assert!(s.installed().is_empty());
+        assert!(sys::rules().is_empty());
+    }
+
+    /// Every port the config steers is down: the steer is refused, so the
+    /// want (`steer-at-start`, or one in place) holds until a port comes
+    /// up. `NothingToSteer` would retire it, and the port coming up later
+    /// would then stay unsteered.
+    #[test]
+    fn a_target_whose_steering_ports_are_all_down_refuses_rather_than_retires_the_want() {
+        use crate::runtime::Steering as _;
+        sys::reset();
+        sys::wedge_table(&["eth2"]);
+        let mut s = NtupleSteering::new(vec![("eth2".into(), 0)], Vec::new())
+            .with_out_of_service(&["eth2".to_string()], &["eth2".to_string()]);
+        assert_eq!(
+            s.configured_ports(),
+            1,
+            "the waiting port is still configured"
+        );
+        let e = s.steer().expect_err("waiting, not nothing to steer");
+        assert!(
+            e.contains("eth2") && e.contains("administratively down"),
+            "{e}"
+        );
+        assert!(s.installed().is_empty());
+
+        // A down port the config does not steer is not waited for: the
+        // ordinary empty target, nothing to steer.
+        let mut quiet = NtupleSteering::new(vec![("eth2".into(), 0)], Vec::new())
+            .with_out_of_service(&["eth2".to_string()], &[]);
+        assert_eq!(quiet.configured_ports(), 0);
+        assert!(matches!(quiet.steer(), Ok(SteerOutcome::NothingToSteer)));
+    }
+
     fn steering(ports: Vec<(String, u32)>, plan: RuleSet) -> NtupleSteering {
         NtupleSteering::new(ports.clone(), uniform(ports, plan))
     }

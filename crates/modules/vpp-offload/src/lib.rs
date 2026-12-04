@@ -73,6 +73,7 @@ pub mod load_clock;
 pub mod mss_clamp;
 pub mod nic;
 pub mod ntuple;
+pub mod port_wait;
 pub mod process;
 pub mod resources;
 pub mod restart;
@@ -935,6 +936,10 @@ pub struct SteeringTarget {
     pub targets: Vec<(String, u32, steer::RuleSet)>,
     /// Whether traffic should be diverted once the target is in place.
     pub want_steer: bool,
+    /// `steer on` ports left out of `targets` because they are
+    /// administratively down ([`port_wait`]): planned in when they come
+    /// up.
+    pub waiting: Vec<String>,
 }
 
 /// Everything one steering request hands the supervision loop, as the
@@ -970,16 +975,25 @@ pub struct SteeringInputs {
 /// go to the ports whose plan attach is about to check, not to a staging
 /// port that happens to come earlier in the file.
 ///
+/// A port in `waiting` is administratively down and is skipped: the
+/// driver refuses the table read the resize starts with. It gets its
+/// capacity when it comes up ([`port_wait`]).
+///
 /// Returns `(port, original size)` for every table that moved, for
 /// [`release_steer_capacity`] should attach then refuse.
 fn apply_steer_capacity(
     cfg: &VppOffloadConfig,
     ctl: &dyn capacity::CapacityControl,
+    waiting: &[String],
 ) -> Vec<(String, u32)> {
     let Some(want) = cfg.steer_capacity else {
         return Vec::new();
     };
-    let mut order: Vec<&PortLine> = cfg.ports.iter().filter(|p| p.1 > 0).collect();
+    let mut order: Vec<&PortLine> = cfg
+        .ports
+        .iter()
+        .filter(|p| p.1 > 0 && !waiting.contains(&p.0))
+        .collect();
     order.sort_by_key(|p| !p.2); // stable: `steer on` first, config order within each
     let mut moved = Vec::new();
     for (iface, _, _, _, _) in order {
@@ -1014,6 +1028,46 @@ fn release_steer_capacity(moved: &[(String, u32)], ctl: &dyn capacity::CapacityC
             ),
         }
     }
+}
+
+/// The MCAM budget over `ifaces`' rule tables, leaving out a port whose
+/// read the driver refused because it is administratively down
+/// ([`port_wait`]): returned beside the budget, as waiting.
+///
+/// `refused_while_down` is asked only after a read failed, so a port
+/// that went down between the caller's admin check and the ioctl waits
+/// too, rather than failing the start (or the reload). Any other
+/// failure is the error it always was.
+fn steering_budget(
+    ifaces: Vec<&str>,
+    table: impl Fn(&str) -> Result<ntuple::RuleTable, String>,
+    refused_while_down: &dyn Fn(&str) -> bool,
+) -> Result<(steer::McamBudget, Vec<String>), String> {
+    let mut tables: Vec<(&str, ntuple::RuleTable)> = Vec::new();
+    let mut waiting = Vec::new();
+    for iface in ifaces {
+        match table(iface) {
+            Ok(t) => tables.push((iface, t)),
+            Err(e) if refused_while_down(iface) => {
+                tracing::warn!(
+                    port = %iface,
+                    error = %e,
+                    "vpp-offload: rule table refused on a port that is administratively down; \
+                     it waits, and is planned in when it comes up"
+                );
+                waiting.push(iface.to_string());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let budget = steer::McamBudget::for_ifaces_with(tables.iter().map(|(i, _)| *i), |i| {
+        Ok(tables
+            .iter()
+            .find(|(n, _)| *n == i)
+            .map(|(_, t)| t.clone())
+            .expect("read above"))
+    })?;
+    Ok((budget, waiting))
 }
 
 /// How planning reads a port's rule table: with this module's own
@@ -1076,18 +1130,22 @@ fn planning_table(
 /// only when their v6 diversion is the same too. `tagged_vlans` answers
 /// which VLANs a `vlans all` trunk's kernel bridge carries tagged — see
 /// [`VppOffloadConfig::v6_steering`].
+///
+/// A port in `waiting` is administratively down ([`port_wait`]): it gets
+/// no target, as if `steer off`, until it comes up and is planned in.
 pub(crate) fn plan_targets(
     cfg: &VppOffloadConfig,
     allowlist: &[packetframe_common::fib::IpPrefix],
     budget: &steer::McamBudget,
     receive_macs: &dyn Fn(&str) -> Vec<[u8; 6]>,
     tagged_vlans: &dyn Fn(&str) -> Result<Vec<u16>, String>,
+    waiting: &[String],
 ) -> Result<Vec<(String, u32, steer::RuleSet)>, String> {
     type PlanKey = (VppSteerDirection, Vec<[u8; 6]>, steer::V6Steering);
     let mut plans: Vec<(PlanKey, steer::RuleSet)> = Vec::new();
     let mut targets = Vec::new();
     for (iface, _, steer_on, _, dir) in &cfg.ports {
-        if !steer_on {
+        if !steer_on || waiting.contains(iface) {
             continue;
         }
         let macs = receive_macs(iface);
@@ -1123,12 +1181,37 @@ pub(crate) fn plan_targets(
     Ok(targets)
 }
 
+#[cfg(test)]
 fn steering_target(
     cfg: &VppOffloadConfig,
     allowlist: &[packetframe_common::fib::IpPrefix],
     table: impl Fn(&str) -> Result<ntuple::RuleTable, String>,
     receive_macs: &dyn Fn(&str) -> Vec<[u8; 6]>,
     tagged_vlans: &dyn Fn(&str) -> Result<Vec<u16>, String>,
+) -> Result<SteeringTarget, String> {
+    steering_target_waiting(
+        cfg,
+        allowlist,
+        table,
+        receive_macs,
+        tagged_vlans,
+        &[],
+        &|_| false,
+    )
+}
+
+/// [`steering_target`], leaving out the ports that are administratively
+/// down ([`port_wait`]): the ones in `waiting`, and any whose table read
+/// is refused while `refused_while_down` says it is down now. They are
+/// returned in [`SteeringTarget::waiting`] when the config steers them.
+fn steering_target_waiting(
+    cfg: &VppOffloadConfig,
+    allowlist: &[packetframe_common::fib::IpPrefix],
+    table: impl Fn(&str) -> Result<ntuple::RuleTable, String>,
+    receive_macs: &dyn Fn(&str) -> Vec<[u8; 6]>,
+    tagged_vlans: &dyn Fn(&str) -> Result<Vec<u16>, String>,
+    waiting: &[String],
+    refused_while_down: &dyn Fn(&str) -> bool,
 ) -> Result<SteeringTarget, String> {
     // VF 0 because `acquire` creates exactly one per PF.
     let ports: Vec<(String, u32, VppSteerDirection)> = cfg
@@ -1143,13 +1226,31 @@ fn steering_target(
         return Ok(SteeringTarget {
             targets: Vec::new(),
             want_steer: false,
+            waiting: Vec::new(),
         });
     }
-    let budget = steer::McamBudget::for_ifaces_with(
-        ports.iter().map(|(iface, _, _)| iface.as_str()),
+    let (budget, late) = steering_budget(
+        ports
+            .iter()
+            .map(|(iface, _, _)| iface.as_str())
+            .filter(|i| !waiting.iter().any(|w| w == i))
+            .collect(),
         table,
+        refused_while_down,
     )?;
-    let targets = plan_targets(cfg, allowlist, &budget, receive_macs, tagged_vlans)?;
+    let skipped: Vec<String> = ports
+        .iter()
+        .map(|(iface, _, _)| iface.clone())
+        .filter(|i| waiting.contains(i) || late.contains(i))
+        .collect();
+    let targets = plan_targets(
+        cfg,
+        allowlist,
+        &budget,
+        receive_macs,
+        tagged_vlans,
+        &skipped,
+    )?;
     // `steer on` with nothing steerable is refused for the same reason
     // `bring_up` refuses it: steering would divert nothing while every
     // surface reported it on. Per PORT, now that plans differ by more
@@ -1174,6 +1275,7 @@ fn steering_target(
     Ok(SteeringTarget {
         targets,
         want_steer: true,
+        waiting: skipped,
     })
 }
 
@@ -1259,13 +1361,81 @@ fn live_reload_plan(
         );
         None
     });
-    steering_target(
+    // A port that is administratively down is planned around, not read
+    // ([`port_wait`]): the driver refuses its table, and a reload must not
+    // fail for that. The supervision loop plans it in when it comes up.
+    let sysfs = port_wait::SysfsAdmin::live();
+    let members: Vec<&str> = cfg.ports.iter().map(|p| p.0.as_str()).collect();
+    let waiting = port_wait::down_ports(&sysfs.0, &members);
+    steering_target_waiting(
         cfg,
         allowlist,
         planning_table(ledger),
         &topology::kernel_receive_macs,
         &topology::kernel_tagged_vlans,
+        &waiting,
+        &|i| port_wait::table_refused_while_down(&sysfs.0, i),
     )
+}
+
+/// What the supervision loop's port watch asks of the module
+/// ([`port_wait::PortService`]): the live allowlist, the state file, and
+/// the NIC and kernel as they are now. The config is the watch's own:
+/// the one of the target the loop holds.
+pub struct LivePorts {
+    allowlist: std::sync::Arc<SharedAllowlist>,
+    state_dir: std::path::PathBuf,
+    sysfs: port_wait::SysfsAdmin,
+}
+
+impl port_wait::PortService for LivePorts {
+    fn admin_up(&self, port: &str) -> Result<bool, String> {
+        self.sysfs.admin_up(port)
+    }
+
+    fn ensure_capacity(&self, cfg: &VppOffloadConfig, port: &str) {
+        let others: Vec<String> = cfg
+            .ports
+            .iter()
+            .map(|p| p.0.clone())
+            .filter(|p| p != port)
+            .collect();
+        // Only this port: the others were sized at attach, or will be
+        // when they come up. Nothing to hand back on failure — a port
+        // left short is logged, and the plan reads the real table.
+        let _ = apply_steer_capacity(cfg, &capacity::Live, &others);
+    }
+
+    fn plan(
+        &self,
+        cfg: &VppOffloadConfig,
+        waiting: &std::collections::BTreeSet<String>,
+    ) -> Result<SteeringInputs, String> {
+        let allowlist = self.allowlist.get();
+        let ledger = resources::ResourceState::load(&self.state_dir).unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "vpp-offload: state file unreadable; planning steering without reclaiming the \
+                 module's own recorded rules"
+            );
+            None
+        });
+        let waiting: Vec<String> = waiting.iter().cloned().collect();
+        let target = steering_target_waiting(
+            cfg,
+            &allowlist,
+            planning_table(ledger),
+            &topology::kernel_receive_macs,
+            &topology::kernel_tagged_vlans,
+            &waiting,
+            &|i| port_wait::table_refused_while_down(&self.sysfs.0, i),
+        )?;
+        Ok(SteeringInputs {
+            targets: target.targets,
+            scope: drift::DriftScope::from_config(cfg, &allowlist),
+            want_steer: target.want_steer,
+        })
+    }
 }
 
 impl VppOffloadModule {
@@ -1704,17 +1874,50 @@ impl Module for VppOffloadModule {
             .collect();
         nic::check_ports_in(&paths.sys.sysfs_net, &members)
             .map_err(|e| ModuleError::other(MODULE_NAME, e))?;
+        // A member port that is administratively down cannot be read or
+        // written through ntuple — the driver refuses every such ioctl
+        // while the netdev is not running — so it waits ([`port_wait`]):
+        // no `steer-capacity`, no table read, no steering target. It still
+        // gets its VF and its VPP interface like every other member, and
+        // the supervision loop plans it in when it comes up. One down port
+        // used to fail this whole start, for the life of the process.
+        let mut waiting = port_wait::down_ports(&paths.sys.sysfs_net, &members);
+        for port in &waiting {
+            tracing::warn!(
+                port = %port,
+                "vpp-offload: member port is administratively down at start; it gets its VF, \
+                 and its rule table, steer-capacity and steering wait until it comes up"
+            );
+            packetframe_common::events::Event::info(
+                MODULE_NAME,
+                packetframe_common::events::kind::PORT_WAITING,
+            )
+            .field("port", port.clone())
+            .field("at", "start")
+            .emit();
+        }
         // Size the rule tables BEFORE the budget is read, so the plan is
         // drawn from the table the NIC actually holds afterwards — and
         // hand the entries back if attach then refuses, since the shared
         // pool would otherwise stay drained until reboot.
-        let resized = apply_steer_capacity(&self.cfg, &capacity::Live);
-        let brought_up = steer::McamBudget::for_ifaces_with(
-            ifaces_to_query(&self.cfg, &allowlist),
+        let resized = apply_steer_capacity(&self.cfg, &capacity::Live, &waiting);
+        let sysfs_net = paths.sys.sysfs_net.clone();
+        let live_ports = LivePorts {
+            allowlist: self.allowlist.clone(),
+            state_dir: self.state_dir.clone(),
+            sysfs: port_wait::SysfsAdmin(sysfs_net.clone()),
+        };
+        let brought_up = steering_budget(
+            ifaces_to_query(&self.cfg, &allowlist)
+                .into_iter()
+                .filter(|i| !waiting.iter().any(|w| w == i))
+                .collect(),
             planning_table(recorded),
+            &|i| port_wait::table_refused_while_down(&sysfs_net, i),
         )
-        .and_then(|budget| {
-            bringup::bring_up(
+        .and_then(|(budget, late)| {
+            waiting.extend(late);
+            bringup::bring_up_waiting(
                 &self.cfg,
                 &paths,
                 source,
@@ -1725,6 +1928,8 @@ impl Module for VppOffloadModule {
                 &budget,
                 &self.local_routes,
                 self.ix_nets.clone(),
+                &waiting,
+                Box::new(live_ports),
             )
         });
         let attached = match brought_up {
@@ -1827,6 +2032,14 @@ impl Module for VppOffloadModule {
             &new.mss_clamps,
         ));
 
+        // A plan the loop took on its own for a port that came up
+        // ([`port_wait`]) replaced the steering it holds: the record of
+        // that follows it, or an unchanged reload would be compared with
+        // the target from before and sent as a change, which a converging
+        // loop refuses.
+        if let Some(auto) = attached.service.take_auto_steering() {
+            attached.held_steering = Some(auto);
+        }
         let allowlist = self.allowlist.get();
         let target = (self.plan_reload)(&new, &allowlist, &self.state_dir)
             .map_err(|e| ModuleError::other(MODULE_NAME, e))?;
@@ -1906,7 +2119,8 @@ impl Module for VppOffloadModule {
             let advice = attached.service.resend_advice(planned.want_steer);
             if advice != service::ResendAdvice::Send {
                 if advice == service::ResendAdvice::SkipAndNudge {
-                    attached.service.nudge_steering(
+                    attached.service.nudge_steering_for(
+                        std::sync::Arc::new(new.clone()),
                         planned.targets.clone(),
                         planned.scope.clone(),
                         planned.want_steer,
@@ -1922,7 +2136,8 @@ impl Module for VppOffloadModule {
                 return Ok(());
             }
         }
-        let outcome = attached.service.apply_steering(
+        let outcome = attached.service.apply_steering_for(
+            std::sync::Arc::new(new.clone()),
             planned.targets.clone(),
             planned.scope.clone(),
             planned.want_steer,
@@ -2331,11 +2546,11 @@ mod tests {
         // entries on rules that can never exist.
         let mut cfg = with_cores(&[1, 0, 1]);
         let ctl = AskedPorts::new();
-        assert!(apply_steer_capacity(&cfg, &ctl).is_empty());
+        assert!(apply_steer_capacity(&cfg, &ctl, &[]).is_empty());
         assert!(ctl.0.borrow().is_empty(), "no directive, no NIC reads");
 
         cfg.steer_capacity = Some(64);
-        let moved = apply_steer_capacity(&cfg, &ctl);
+        let moved = apply_steer_capacity(&cfg, &ctl, &[]);
         assert_eq!(
             *ctl.0.borrow(),
             vec!["eth0".to_string(), "eth2".to_string()]
@@ -2347,6 +2562,158 @@ mod tests {
         assert_eq!((ctl.size("eth0"), ctl.size("eth2")), (16, 16));
     }
 
+    /// A port that is administratively down at start is not resized:
+    /// the driver refuses the table read the resize starts with, and the
+    /// port gets its capacity when it comes up ([`port_wait`]).
+    #[test]
+    fn steer_capacity_skips_a_port_that_is_waiting() {
+        let mut cfg = with_cores(&[1, 1, 1]);
+        cfg.steer_capacity = Some(64);
+        let ctl = AskedPorts::new();
+        let moved = apply_steer_capacity(&cfg, &ctl, &["eth1".to_string()]);
+        assert_eq!(
+            *ctl.0.borrow(),
+            vec!["eth0".to_string(), "eth2".to_string()]
+        );
+        assert_eq!(moved, vec![("eth0".into(), 16), ("eth2".into(), 16)]);
+    }
+
+    /// The failure on hardware: one configured port admin-down, its
+    /// `ETHTOOL_GRXCLSRLCNT` answered `EOPNOTSUPP`, and the whole start
+    /// failed. The port waits instead, the others plan over their own
+    /// tables, and the plan leaves it out until it comes up.
+    #[test]
+    fn a_rule_table_refused_on_a_down_port_waits_instead_of_failing_the_start() {
+        use packetframe_common::fib::IpPrefix;
+        ntuple::sys::reset();
+        // eth2's table read fails the way the driver fails it while the
+        // netdev is not running.
+        ntuple::sys::wedge_table(&["eth2"]);
+        let allow = vec![IpPrefix::V4 {
+            addr: [192, 0, 2, 0],
+            prefix_len: 24,
+        }];
+        let on = cfg(&[("eth2", 1, true), ("eth3", 1, true)], 1_600_000);
+
+        // Before: the refusal is the start's failure.
+        let e = steering_target(&on, &allow, ntuple::rule_table, &test_macs, &no_vlans)
+            .expect_err("an unreadable steering port refuses when it is not down");
+        assert!(e.contains("Operation not supported"), "{e}");
+        let e = steering_budget(vec!["eth2", "eth3"], ntuple::rule_table, &|_| false)
+            .expect_err("not down: the error it always was");
+        assert!(e.contains("counting ntuple rules of eth2"), "{e}");
+
+        // The port reads admin-down when asked after the refusal: it
+        // waits, and eth3 plans alone.
+        let (budget, waiting) =
+            steering_budget(vec!["eth2", "eth3"], ntuple::rule_table, &|i| i == "eth2")
+                .expect("a down port's refusal is not the start's failure");
+        assert_eq!(waiting, vec!["eth2".to_string()]);
+        assert!(!budget.free.is_empty());
+        let t = steering_target_waiting(
+            &on,
+            &allow,
+            ntuple::rule_table,
+            &test_macs,
+            &no_vlans,
+            &[],
+            &|i| i == "eth2",
+        )
+        .expect("plans without the down port");
+        assert_eq!(
+            t.targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
+            vec!["eth3"]
+        );
+        assert!(t.want_steer, "the config still asks for steering");
+        assert_eq!(t.waiting, vec!["eth2".to_string()]);
+
+        // Found down before the read (the admin check attach makes
+        // first): never asked at all.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let t = steering_target_waiting(
+            &on,
+            &allow,
+            |i: &str| {
+                asked.borrow_mut().push(i.to_string());
+                ntuple::rule_table(i)
+            },
+            &test_macs,
+            &no_vlans,
+            &["eth2".to_string()],
+            &|_| false,
+        )
+        .expect("plans without it");
+        assert_eq!(*asked.borrow(), vec!["eth3".to_string()]);
+        assert_eq!(t.waiting, vec!["eth2".to_string()]);
+        assert_eq!(t.targets.len(), 1);
+
+        // Every steering port down: nothing planned, the want kept, and
+        // the steering is told which ports it is waiting for (its steer
+        // then refuses rather than retiring the want).
+        let t = steering_target_waiting(
+            &on,
+            &allow,
+            ntuple::rule_table,
+            &test_macs,
+            &no_vlans,
+            &["eth2".to_string(), "eth3".to_string()],
+            &|_| false,
+        )
+        .expect("nothing to read is not an error");
+        assert!(t.targets.is_empty() && t.want_steer);
+        assert_eq!(t.waiting, vec!["eth2".to_string(), "eth3".to_string()]);
+
+        // Up again: its table answers, and it is planned in on the same
+        // slots as the port that was steering all along.
+        ntuple::sys::reset();
+        let t = steering_target_waiting(
+            &on,
+            &allow,
+            ntuple::rule_table,
+            &test_macs,
+            &no_vlans,
+            &[],
+            &|_| false,
+        )
+        .expect("plans with both");
+        assert_eq!(t.targets.len(), 2);
+        assert!(t.waiting.is_empty());
+        let locs = |i: usize| {
+            t.targets[i]
+                .2
+                .rules
+                .iter()
+                .map(|r| r.location)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(locs(0), locs(1));
+    }
+
+    /// A `steer off` port that is down is not a port the steering waits
+    /// for: it was never going to be planned.
+    #[test]
+    fn a_down_port_left_steer_off_is_not_waited_for() {
+        use packetframe_common::fib::IpPrefix;
+        ntuple::sys::reset();
+        let allow = vec![IpPrefix::V4 {
+            addr: [192, 0, 2, 0],
+            prefix_len: 24,
+        }];
+        let c = cfg(&[("eth2", 1, false), ("eth3", 1, true)], 1_600_000);
+        let t = steering_target_waiting(
+            &c,
+            &allow,
+            ntuple::rule_table,
+            &test_macs,
+            &no_vlans,
+            &["eth2".to_string()],
+            &|_| false,
+        )
+        .expect("plans");
+        assert!(t.waiting.is_empty(), "{:?}", t.waiting);
+        assert_eq!(t.targets.len(), 1);
+    }
+
     #[test]
     fn steer_capacity_serves_steering_ports_before_staging_ones() {
         // A short pool must not go to a `steer off` port just because it
@@ -2355,7 +2722,7 @@ mod tests {
         cfg.ports[2].2 = true;
         cfg.steer_capacity = Some(64);
         let ctl = AskedPorts::new();
-        apply_steer_capacity(&cfg, &ctl);
+        apply_steer_capacity(&cfg, &ctl, &[]);
         assert_eq!(
             *ctl.0.borrow(),
             vec!["eth2".to_string(), "eth0".to_string(), "eth1".to_string()]
@@ -3220,6 +3587,33 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(requests(&m), 0, "the loop was not asked");
+        m.detach().expect("the stand-in loop stops");
+    }
+
+    /// The loop took a plan on its own for a port that came up
+    /// ([`port_wait`]), so what it holds is no longer what attach planned.
+    /// An unchanged reload during a convergence is compared with what the
+    /// loop holds now, and so is still applied without asking it — the
+    /// loop would refuse a steering change while converging.
+    #[test]
+    fn an_unchanged_reload_after_a_port_came_up_is_still_not_sent() {
+        let section = steered_section(vec![]);
+        let mut m = behind_a_wedged_loop(&section, published_in(State::Syncing, false));
+        let a = m.attached.as_mut().expect("attached");
+        let now_held = a.held_steering.clone().expect("held");
+        assert!(!now_held.targets.is_empty(), "the port steers");
+        // What attach planned while the port was down: no target.
+        a.held_steering = Some(SteeringInputs {
+            targets: Vec::new(),
+            ..now_held.clone()
+        });
+        a.service.auto_steered_for_test(now_held.clone());
+        reload(&mut m, &section).expect("nothing changed against what the loop holds");
+        assert_eq!(requests(&m), 0, "the loop was not asked");
+        assert_eq!(
+            m.attached.as_ref().expect("attached").held_steering,
+            Some(now_held)
+        );
         m.detach().expect("the stand-in loop stops");
     }
 
