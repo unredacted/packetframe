@@ -164,6 +164,31 @@ pub const KERNEL_REFUSALS_CAP: usize = 4_096;
 /// ([`ConvergenceEngine::unresolvable_named`]). The rest are "+K more".
 pub const NAMED_UNRESOLVABLE: usize = 5;
 
+/// The IPv4 prefixes among `nets`, as the exchange LANs the engine takes
+/// ([`ConvergenceEngine::with_ix_nets`]). The loader publishes them as
+/// [`IpPrefix`]es, the form its shared prefix handle carries.
+pub fn ix_nets_v4(nets: &[IpPrefix]) -> Vec<packetframe_common::config::Ipv4Prefix> {
+    nets.iter()
+        .filter_map(|p| match p {
+            IpPrefix::V4 { addr, prefix_len } => Some(packetframe_common::config::Ipv4Prefix {
+                addr: std::net::Ipv4Addr::from(*addr),
+                prefix_len: *prefix_len,
+            }),
+            IpPrefix::V6 { .. } => None,
+        })
+        .collect()
+}
+
+/// The unresolvable IPv4 routes waiting aside on exchange members
+/// ([`ConvergenceEngine::ix_waiting`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IxWaiting {
+    pub routes: u64,
+    /// The next hops they wait on, each with how many indexed routes name
+    /// it, most routes first.
+    pub nexthops: Vec<(IpAddr, u64)>,
+}
+
 /// The `unresolvable-accept6` set, shared between the module, which
 /// replaces it on every accepted reconfigure, and the supervision loop,
 /// which hands it to the engine each time it publishes status or writes
@@ -1436,7 +1461,21 @@ impl ConvergenceEngine {
             "capacity is set before the ledger fills"
         );
         let v4 = self.ledger.capacity().high_water();
+        let nets = self.ledger.ix_nets();
         self.ledger = RouteLedger::new(Capacity::per_family(v4, high_water_v6));
+        self.ledger.set_ix_nets(nets);
+        self
+    }
+
+    /// The exchange LANs: the v4 `prefix` ranges of neigh-snoop's
+    /// `ix-mode` bridges, which the loader hands vpp-offload. An
+    /// unresolvable IPv4 route whose every next hop sits in one, none of
+    /// them heard from yet, waits aside instead of blocking
+    /// ([`Self::ix_waiting`]). Empty — no `ix-mode` bridge, or
+    /// `unresolvable-ix block` — and every unresolvable route blocks as
+    /// before. A reload's change arrives through [`Self::set_ix_nets`].
+    pub fn with_ix_nets(mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) -> Self {
+        self.ledger.set_ix_nets(nets);
         self
     }
 
@@ -2259,23 +2298,45 @@ impl ConvergenceEngine {
         } else {
             Vec::new()
         };
+        let waiting = if v6 { 0 } else { self.ix_waiting_routes() };
         let total = if v6 {
             self.ledger.v6_counts().unresolvable
         } else {
             self.ledger.counts().unresolvable
         }
-        .saturating_sub(accepted.len() as u64);
+        .saturating_sub(accepted.len() as u64)
+        .saturating_sub(waiting);
         if total == 0 {
             return Vec::new();
         }
         // Over-asked by the accepted count, which are then skipped: of the
         // first N + k entries at most k are accepted, so the first N
         // unaccepted ones are among them.
-        let mut out: Vec<String> = self
+        let mut candidates: Vec<(IpPrefix, Vec<IpAddr>)> = self
             .ledger
             .unresolvable_detail(v6, NAMED_UNRESOLVABLE + accepted.len())
             .into_iter()
             .filter(|(prefix, _)| !accepted.contains(prefix))
+            .collect();
+        // For IPv4, the exchange routes are filed apart from that detail
+        // (so waiting ones never use up its cap); the ones that block are
+        // named from there, in the same key order.
+        if !v6 {
+            let blocking = self.ix_blocking_nexthops();
+            candidates.extend(
+                self.ledger
+                    .ix_entries()
+                    .filter(|(_, nhs)| match &blocking {
+                        None => true,
+                        Some(b) => nhs.iter().any(|nh| b.contains(nh)),
+                    })
+                    .take(NAMED_UNRESOLVABLE)
+                    .map(|(p, nhs)| (p, nhs.to_vec())),
+            );
+            candidates.sort_by_key(|(p, _)| crate::sink::PrefixKey::from(*p));
+        }
+        let mut out: Vec<String> = candidates
+            .into_iter()
             .take(NAMED_UNRESOLVABLE)
             .map(|(prefix, nhs)| self.unresolvable_name(&prefix, &nhs))
             .collect();
@@ -2462,6 +2523,151 @@ impl ConvergenceEngine {
             IpPrefix::V6 { .. } => ([0; 4], 0),
         });
         out
+    }
+
+    /// The unresolvable IPv4 routes that wait aside on exchange members
+    /// instead of blocking, and the next hops they wait on.
+    ///
+    /// A route waits when all of these hold:
+    ///
+    /// - every next hop lies in an exchange LAN ([`Self::with_ix_nets`]),
+    ///   so the ledger files it in its [`crate::sink::IxIndex`];
+    /// - none of them has been heard: no neighbour reported, a bridge
+    ///   neighbour the FDB has not placed yet, or one that resolves now
+    ///   ([`crate::sink::NexthopMap::not_yet_heard`]), and none is the
+    ///   router's own address. One next hop that IS known and still maps
+    ///   to nothing VPP owns (not a VPP port, a VLAN not declared) is a
+    ///   mapping fault, and every route naming it blocks as before;
+    /// - VPP holds an installed IPv4 default route (`fallback-default`, or
+    ///   a learned one). That is what carries the route's steered traffic
+    ///   while it waits: out of the box toward the default's next hop,
+    ///   never dropped in VPP. Without it nothing waits.
+    ///
+    /// At an exchange PacketFrame never asks for a member's address, so a
+    /// member is heard when it speaks (neigh-snoop learns its ARP or ND).
+    /// After a reboot that took up to half an hour for the last of a route
+    /// server's next hops, and every first steer waited on it. Once
+    /// steered, a member going quiet has always left its routes in this
+    /// state; waiting aside makes the first steer accept what the steered
+    /// VPP already does. A waiting route joins VPP the moment its next hop
+    /// is heard, through the same hand-back every late neighbour takes.
+    pub fn ix_waiting(&self) -> IxWaiting {
+        let Some(blocking) = self.ix_blocking_nexthops() else {
+            return IxWaiting::default();
+        };
+        // Counted over the routes that wait, never over every indexed one:
+        // a next hop shared with a route that blocks must not be reported
+        // for it.
+        let (routes, mut nexthops) = if blocking.is_empty() {
+            (
+                self.ledger.ix_routes(),
+                self.ledger.ix_nexthops().collect::<Vec<_>>(),
+            )
+        } else {
+            let mut by: std::collections::BTreeMap<IpAddr, u64> = std::collections::BTreeMap::new();
+            let mut routes = 0u64;
+            for (_, nhs) in self.ledger.ix_entries() {
+                if nhs.iter().any(|nh| blocking.contains(nh)) {
+                    continue;
+                }
+                routes += 1;
+                for nh in nhs {
+                    *by.entry(*nh).or_default() += 1;
+                }
+            }
+            (routes, by.into_iter().collect())
+        };
+        nexthops.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        IxWaiting { routes, nexthops }
+    }
+
+    /// Replace the exchange LANs ([`Self::with_ix_nets`]) under a running
+    /// engine: a reload that changed an `ix-mode` bridge's `prefix` lines.
+    /// The ledger re-files what it holds ([`RouteLedger::set_ix_nets`]),
+    /// so a removed range blocks again at once. Returns whether they
+    /// changed.
+    pub fn set_ix_nets(&mut self, nets: Vec<packetframe_common::config::Ipv4Prefix>) -> bool {
+        let before = self.ledger.ix_nets();
+        if !self.ledger.set_ix_nets(nets) {
+            return false;
+        }
+        tracing::info!(
+            before = ?before,
+            now = ?self.ledger.ix_nets(),
+            "the exchange LANs changed: unresolvable routes are filed again under them"
+        );
+        true
+    }
+
+    /// Up to [`NAMED_UNRESOLVABLE`] of the next hops waiting routes wait
+    /// on, most routes first, each `"<nexthop> (<n> route(s))"`, then
+    /// `"+K more"` next hops. Empty when nothing waits.
+    pub fn ix_waiting_named(&self) -> Vec<String> {
+        let w = self.ix_waiting();
+        let mut out: Vec<String> = w
+            .nexthops
+            .iter()
+            .take(NAMED_UNRESOLVABLE)
+            .map(|(nh, n)| format!("{nh} ({n} route{})", if *n == 1 { "" } else { "s" }))
+            .collect();
+        if w.nexthops.len() > NAMED_UNRESOLVABLE {
+            out.push(format!(
+                "+{} more next hop(s)",
+                w.nexthops.len() - NAMED_UNRESOLVABLE
+            ));
+        }
+        out
+    }
+
+    /// The indexed exchange next hops that are known and still map to
+    /// nothing VPP owns: every route naming one blocks. `None` when no
+    /// route may wait at all — none indexed, or no installed default.
+    fn ix_blocking_nexthops(&self) -> Option<Vec<IpAddr>> {
+        if self.ledger.ix_routes() == 0 {
+            return None;
+        }
+        let default = IpPrefix::V4 {
+            addr: [0; 4],
+            prefix_len: 0,
+        };
+        if self.ledger.state_of(default) != Some(crate::sink::RouteState::Installed) {
+            return None;
+        }
+        Some(
+            self.ledger
+                .ix_nexthops()
+                .map(|(nh, _)| nh)
+                .filter(|nh| !self.ix_unheard(nh))
+                .collect(),
+        )
+    }
+
+    /// How many routes wait ([`Self::ix_waiting`]), without naming them.
+    /// A pass over the distinct next hops, plus one over the indexed
+    /// routes only when a known next hop blocks some of them.
+    fn ix_waiting_routes(&self) -> u64 {
+        match self.ix_blocking_nexthops() {
+            Some(blocking) => self.ix_waiting_routes_given(&blocking),
+            None => 0,
+        }
+    }
+
+    fn ix_waiting_routes_given(&self, blocking: &[IpAddr]) -> u64 {
+        if blocking.is_empty() {
+            return self.ledger.ix_routes();
+        }
+        self.ledger
+            .ix_entries()
+            .filter(|(_, nhs)| !nhs.iter().any(|nh| blocking.contains(nh)))
+            .count() as u64
+    }
+
+    /// Whether an exchange next hop has yet to be heard
+    /// ([`crate::sink::NexthopMap::not_yet_heard`]). The router's own
+    /// address on the LAN is never waited for: a route through it is the
+    /// kernel-delivered classification's to judge.
+    fn ix_unheard(&self, nh: &IpAddr) -> bool {
+        !self.self_addrs.contains(nh) && self.nexthops.not_yet_heard(nh)
     }
 
     /// Install the kernel view placement reads ([`crate::topology`]).
@@ -3211,6 +3417,8 @@ impl ConvergenceEngine {
     /// [`SinkCounts::v6`] always means "not loaded", never "empty".
     pub fn counts(&self) -> SinkCounts {
         let mut c = self.ledger.counts();
+        c.ix_waiting = self.ix_waiting_routes();
+        c.unresolvable = c.unresolvable.saturating_sub(c.ix_waiting);
         c.unexempted_local = self.unexempted_local().len() as u64;
         c.mss_clamps_missing = self.mss_clamp_status().missing.len() as u64;
         if self.drainer.families().carries_v6() {
@@ -5231,10 +5439,16 @@ impl ConvergenceEngine {
             self.drainer.families(),
         ) {
             Ok(mut outcome) => {
-                outcome.unexempted_local = self.counts().unexempted_local;
+                let counts = self.counts();
+                outcome.unexempted_local = counts.unexempted_local;
+                // The pass read the ledger's count, which holds the routes
+                // waiting on exchange members too; those fail nothing.
+                outcome.unresolvable = counts.unresolvable;
+                outcome.ix_waiting = counts.ix_waiting;
                 // IPv4's only: IPv6's are named from the live ledger when
                 // the verdict is rendered (`verify::V6Ledger`).
                 outcome.unresolvable_named = self.unresolvable_named(false);
+                outcome.ix_waiting_named = self.ix_waiting_named();
                 self.disproved |= outcome.any_mismatch();
                 self.last_verify = Some(outcome.clone());
                 // The pass dumped the interfaces too, and that is now the
@@ -5413,7 +5627,7 @@ impl ConvergenceEngine {
             hb.vpp_gone();
         }
         self.pending = PendingMap::new();
-        self.ledger = RouteLedger::new(self.ledger_capacity());
+        self.ledger = self.fresh_ledger();
         self.phase = None;
         self.last_verify = None;
         self.disproved = false;
@@ -5431,7 +5645,7 @@ impl ConvergenceEngine {
     /// needs an empty ledger to read into (it no-ops on a populated one).
     /// Owed work in the pending map stays owed.
     pub fn discard_ledger(&mut self) {
-        self.ledger = RouteLedger::new(self.ledger_capacity());
+        self.ledger = self.fresh_ledger();
         // What the dump reads in is VPP's own FIB, which no verify of the
         // discarded ledger says anything about (`disproved`).
         self.disproved = false;
@@ -5553,6 +5767,14 @@ impl ConvergenceEngine {
         // Capacity is a policy, not observed state, so it survives the
         // process it was applied to.
         self.ledger.capacity()
+    }
+
+    /// An empty ledger under the same policies as this one: its capacity
+    /// and its exchange LANs, which are config, not observed state.
+    fn fresh_ledger(&self) -> RouteLedger {
+        let mut ledger = RouteLedger::new(self.ledger_capacity());
+        ledger.set_ix_nets(self.ledger.ix_nets());
+        ledger
     }
 
     /// The route capacity in force — the high-water policy derived from
@@ -6016,6 +6238,8 @@ mod tests {
             mismatches: vec![],
             unresolvable: 0,
             unresolvable_named: vec![],
+            ix_waiting: 0,
+            ix_waiting_named: vec![],
             withheld: 0,
             unexempted_local: 0,
             dead_interfaces: vec![],
@@ -7270,5 +7494,223 @@ mod tests {
             off.unresolvable_accepts_unmatched().is_empty(),
             "nothing to be stale against"
         );
+    }
+
+    fn ix_lan() -> Vec<packetframe_common::config::Ipv4Prefix> {
+        vec![packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(192, 0, 2, 0),
+            prefix_len: 24,
+        }]
+    }
+
+    /// Unresolvable IPv4 routes whose every next hop is an exchange member
+    /// not heard from yet wait aside while VPP holds a default route:
+    /// counted apart, out of `unresolvable`, so they block no first steer
+    /// and degrade nothing, and named by the next hops they wait on.
+    /// Everything else still blocks: no default to carry their traffic, a
+    /// transit next hop, a mix of the two, an exchange next hop that IS
+    /// known and maps to no VPP port, the router's own address, and every
+    /// one of them under `unresolvable-ix block` (no exchange LAN). A
+    /// waiting route that resolves leaves the count as it installs.
+    #[test]
+    fn routes_waiting_on_unheard_exchange_members_block_nothing_while_a_default_carries_them() {
+        let default = v4(0, 0, 0, 0, 0);
+        let waiting = [
+            v4(198, 51, 100, 0, 26),
+            v4(198, 51, 100, 64, 26),
+            v4(198, 51, 100, 128, 26),
+        ];
+        let quiet = v4(198, 51, 100, 192, 26);
+        let mut e = engine_carrying(FamilyPolicy::V4Only).with_ix_nets(ix_lan());
+        for p in waiting {
+            unresolvable_via(&mut e, p, nh(10));
+        }
+        unresolvable_via(&mut e, quiet, nh(11));
+        e.ledger_mut().adopt_installed(v4(203, 0, 113, 0, 25));
+
+        // No default route in VPP: their steered traffic would die there,
+        // so they block as any unresolvable route does.
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (4, 0), "{c:?}");
+        assert!(c.blocks_first_steer());
+        assert!(e.ix_waiting_named().is_empty());
+
+        // The default installed: they wait aside.
+        e.ledger_mut().adopt_installed(default);
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (0, 4), "{c:?}");
+        assert!(!c.blocks_first_steer(), "{c:?}");
+        assert!(!c.degraded());
+        assert!(e.unresolvable_named(false).is_empty());
+        assert_eq!(
+            e.ix_waiting_named(),
+            ["192.0.2.10 (3 routes)", "192.0.2.11 (1 route)"]
+        );
+
+        // A transit next hop blocks, and is the only route named.
+        let transit = v4(203, 0, 113, 128, 26);
+        let via_transit: IpAddr = "203.0.113.1".parse().unwrap();
+        unresolvable_via(&mut e, transit, via_transit);
+        // So does a route with one exchange path and one transit path:
+        // the transit one is unresolvable too.
+        let mixed = v4(203, 0, 113, 192, 26);
+        e.ledger_mut().classify_resolved(mixed, 0);
+        e.ledger_mut()
+            .note_unresolvable(mixed, &[nh(10), via_transit]);
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (2, 4), "{c:?}");
+        assert!(c.blocks_first_steer());
+        let named = e.unresolvable_named(false);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(
+            named[0].starts_with("203.0.113.128/26 via 203.0.113.1"),
+            "{named:?}"
+        );
+        assert!(
+            named[1].starts_with("203.0.113.192/26 via 192.0.2.10"),
+            "{named:?}"
+        );
+        e.ledger_mut().forget(transit);
+        e.ledger_mut().forget(mixed);
+
+        // An exchange next hop heard on a device that is not a VPP port:
+        // a mapping fault waiting does not clear, so its route blocks.
+        e.nexthops.set_device(nh(11), "br-other");
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (1, 3), "{c:?}");
+        let named = e.unresolvable_named(false);
+        assert!(
+            named.len() == 1 && named[0].contains("not a VPP port"),
+            "{named:?}"
+        );
+        assert_eq!(e.ix_waiting_named(), ["192.0.2.10 (3 routes)"]);
+        e.nexthops.forget_device(&nh(11));
+
+        // The router's own address on the LAN is never waited for.
+        e.self_addrs.insert(nh(11));
+        assert_eq!(e.counts().unresolvable, 1);
+        e.self_addrs.remove(&nh(11));
+
+        // One waiting route resolves: it leaves the count as it installs.
+        e.ledger_mut().classify_resolved(waiting[0], 1);
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (0, 3), "{c:?}");
+        assert_eq!(
+            e.ix_waiting_named(),
+            ["192.0.2.10 (2 routes)", "192.0.2.11 (1 route)"]
+        );
+
+        // The default lost: everything blocks again.
+        e.ledger_mut().forget(default);
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (3, 0), "{c:?}");
+
+        // `unresolvable-ix block`, which attach turns into no exchange LAN.
+        let mut off = engine_carrying(FamilyPolicy::V4Only);
+        off.ledger_mut().adopt_installed(default);
+        unresolvable_via(&mut off, waiting[0], nh(10));
+        let c = off.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (1, 0), "{c:?}");
+        assert!(c.blocks_first_steer());
+    }
+
+    /// A next hop shared between a waiting route and one that blocks is
+    /// reported for the waiting route alone: the counts come from the
+    /// routes that wait, so an ECMP route held by a known, unmapped next
+    /// hop never shows up as waiting, and nothing waits at all when it is
+    /// the only route.
+    #[test]
+    fn waiting_next_hops_are_counted_over_the_routes_that_wait() {
+        let mut e = engine_carrying(FamilyPolicy::V4Only).with_ix_nets(ix_lan());
+        e.ledger_mut().adopt_installed(v4(0, 0, 0, 0, 0));
+        let ecmp = v4(198, 51, 100, 0, 25);
+        e.ledger_mut().classify_resolved(ecmp, 0);
+        e.ledger_mut().note_unresolvable(ecmp, &[nh(10), nh(11)]);
+        // .11 heard on a device that is no VPP port: the route blocks.
+        e.nexthops.set_device(nh(11), "br-other");
+        assert_eq!(e.counts().ix_waiting, 0);
+        assert!(e.ix_waiting_named().is_empty(), "{:?}", e.ix_waiting());
+        // A second route via .10 alone waits, and only it is counted.
+        unresolvable_via(&mut e, v4(198, 51, 100, 128, 25), nh(10));
+        let w = e.ix_waiting();
+        assert_eq!(w.routes, 1);
+        assert_eq!(w.nexthops, [(nh(10), 1)]);
+        let named = e.unresolvable_named(false);
+        assert!(
+            named.len() == 1 && named[0].starts_with("198.51.100.0/25 via"),
+            "{named:?}"
+        );
+    }
+
+    /// Waiting routes never fill the capped pool the unresolvable names
+    /// come from: past the cap's worth of them, a transit route and an
+    /// exchange route held by a mapping fault are both still named.
+    #[test]
+    fn thousands_of_waiting_routes_leave_a_blocking_route_named() {
+        let mut e = engine_carrying(FamilyPolicy::V4Only).with_ix_nets(ix_lan());
+        e.ledger_mut().adopt_installed(v4(0, 0, 0, 0, 0));
+        let n = crate::sink::UNRESOLVABLE_DETAIL_CAP as u32 + 100;
+        for i in 0..n {
+            let a = (10u32 << 24) | (i << 8);
+            let [w, x, y, z] = a.to_be_bytes();
+            unresolvable_via(&mut e, v4(w, x, y, z, 24), nh(10));
+        }
+        let transit: IpAddr = "203.0.113.1".parse().unwrap();
+        unresolvable_via(&mut e, v4(203, 0, 113, 128, 26), transit);
+        unresolvable_via(&mut e, v4(198, 51, 100, 0, 24), nh(11));
+        e.nexthops.set_device(nh(11), "br-other");
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (2, u64::from(n)), "{c:?}");
+        let named = e.unresolvable_named(false);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(
+            named[0].starts_with("198.51.100.0/24 via 192.0.2.11"),
+            "{named:?}"
+        );
+        assert!(
+            named[1].starts_with("203.0.113.128/26 via 203.0.113.1"),
+            "{named:?}"
+        );
+    }
+
+    /// A reload that changes the exchange LANs re-files what the ledger
+    /// holds: a removed range blocks again at once, and a range added back
+    /// lets the same routes wait again.
+    #[test]
+    fn replacing_the_exchange_lans_re_files_the_unresolvable_routes() {
+        let mut e = engine_carrying(FamilyPolicy::V4Only).with_ix_nets(ix_lan());
+        e.ledger_mut().adopt_installed(v4(0, 0, 0, 0, 0));
+        unresolvable_via(&mut e, v4(198, 51, 100, 0, 24), nh(10));
+        unresolvable_via(&mut e, v4(203, 0, 113, 0, 24), nh(11));
+        assert_eq!(e.counts().ix_waiting, 2);
+        assert!(!e.set_ix_nets(ix_lan()), "unchanged");
+
+        assert!(e.set_ix_nets(Vec::new()));
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (2, 0), "{c:?}");
+        assert!(c.blocks_first_steer());
+        assert_eq!(e.unresolvable_named(false).len(), 2);
+
+        assert!(e.set_ix_nets(ix_lan()));
+        let c = e.counts();
+        assert_eq!((c.unresolvable, c.ix_waiting), (0, 2), "{c:?}");
+        assert!(e.unresolvable_named(false).is_empty());
+    }
+
+    /// A ledger rebuilt for a new VPP keeps its exchange LANs: they are
+    /// config, like its capacity.
+    #[test]
+    fn a_fresh_ledger_keeps_the_exchange_lans() {
+        let mut e = engine_carrying(FamilyPolicy::V4Only)
+            .with_ix_nets(ix_lan())
+            .with_v6_capacity(1_000);
+        e.on_process_gone();
+        e.ledger_mut().adopt_installed(v4(0, 0, 0, 0, 0));
+        unresolvable_via(&mut e, v4(198, 51, 100, 0, 24), nh(10));
+        assert_eq!(e.counts().ix_waiting, 1);
+        e.discard_ledger();
+        e.ledger_mut().adopt_installed(v4(0, 0, 0, 0, 0));
+        unresolvable_via(&mut e, v4(198, 51, 100, 0, 24), nh(10));
+        assert_eq!(e.counts().ix_waiting, 1);
     }
 }

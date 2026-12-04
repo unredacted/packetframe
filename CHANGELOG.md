@@ -40,6 +40,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 - With `steer-inbound-first on`, the `steering` row reads as steered once the full verify's steer is in, instead of keeping the early steer's `inbound-first: IPv4 by destination steered on …` after every port had steered. [#453](https://github.com/unredacted/packetframe/pull/453)
 - A keep-VPP restart no longer leaves a member port's kernel side deaf while the attach finishes. Re-asserting an adopted port's state disables the NIC's default receive entries for that port just as a fresh port start does, and the rx-mode kick that restores them ran only after every port and the IPv6 hand-back were set up, over a second on a bridge member. Each reused port is now kicked as soon as its state is re-asserted, as a fresh port already was. [#454](https://github.com/unredacted/packetframe/pull/454)
+- An unresolvable IPv4 route whose every next hop is an exchange member not heard from yet (inside a v4 `prefix` of a neigh-snoop `ix-mode` bridge) no longer fails verify or holds a first steer while VPP holds a default route: it waits out of VPP, its steered traffic follows the default route, and it joins VPP when the member is heard. `packetframe status` and `packetframe_vpp_routes{state="ix_waiting"}` count these routes; `unresolvable-ix block` restores the hold. [#456](https://github.com/unredacted/packetframe/pull/456)
 
 ## [0.6.7] - 2026-11-30
 
