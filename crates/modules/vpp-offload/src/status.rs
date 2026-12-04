@@ -501,6 +501,10 @@ pub struct StatusSnapshot {
     /// `observe_parts` argument; the service sets it on the snapshot, as
     /// it does `neighbour_counters`, before anything renders from it.
     pub unresolvable_named: Vec<String>,
+    /// The next hops the IPv4 routes waiting on exchange members wait
+    /// on ([`crate::engine::ConvergenceEngine::ix_waiting_named`]); their
+    /// count is `counts.ix_waiting`. Set like `unresolvable_named`.
+    pub ix_waiting_named: Vec<String>,
     /// The same for IPv6, under `v6 on` — less the routes an
     /// `unresolvable-accept6` names, which are the next field.
     pub unresolvable_named_v6: Vec<String>,
@@ -767,6 +771,7 @@ impl StatusSnapshot {
             shadowed_routes,
             kernel_delivered_routes,
             unresolvable_named: Vec::new(),
+            ix_waiting_named: Vec::new(),
             unresolvable_named_v6: Vec::new(),
             unresolvable_accepted_v6: Vec::new(),
             unresolvable_accepts_unmatched_v6: Vec::new(),
@@ -853,6 +858,7 @@ impl StatusSnapshot {
         snap.kernel_path = rs.kernel_path;
         snap.drift_scan_ms = rs.drift_scan_ms;
         snap.unresolvable_named = rs.unresolvable_named;
+        snap.ix_waiting_named = rs.ix_waiting_named;
         snap.unresolvable_named_v6 = rs.unresolvable_named_v6;
         snap.unresolvable_accepted_v6 = rs.unresolvable_accepted_v6;
         snap.unresolvable_accepts_unmatched_v6 = rs.unresolvable_accepts_unmatched_v6;
@@ -1233,10 +1239,26 @@ impl StatusSnapshot {
     /// mirror prefix is left to the kernel, so a count that moved out of
     /// `unresolvable` is seen to have gone somewhere.
     fn kernel_delivered_note(&self) -> String {
-        if self.kernel_delivered_routes == 0 {
+        let mut s = if self.kernel_delivered_routes == 0 {
+            String::new()
+        } else {
+            format!("; {} kernel-delivered", self.kernel_delivered_routes)
+        };
+        s.push_str(&self.ix_waiting_note());
+        s
+    }
+
+    /// The routes waiting on exchange members, on every form of the
+    /// `fib-synced` row: a designed state that degrades nothing, said
+    /// because those routes are out of VPP all the same.
+    fn ix_waiting_note(&self) -> String {
+        if self.counts.ix_waiting == 0 {
             return String::new();
         }
-        format!("; {} kernel-delivered", self.kernel_delivered_routes)
+        format!(
+            "; {}",
+            crate::verify::ix_waiting_clause(self.counts.ix_waiting, &self.ix_waiting_named)
+        )
     }
 
     /// The `kernel-path` row: present while any port has rules in the
@@ -2031,8 +2053,11 @@ impl StatusSnapshot {
                         HealthState::Degraded,
                         Some(format!(
                             "{} routes; last verify covered {sampled} probes on {table} routes; \
-                             re-runs once VPP catches up ({} at source, {} queued)",
-                            c.installed, self.source_backlog, self.pending_ops,
+                             re-runs once VPP catches up ({} at source, {} queued){}",
+                            c.installed,
+                            self.source_backlog,
+                            self.pending_ops,
+                            self.ix_waiting_note(),
                         )),
                     )
                 } else {
@@ -2044,13 +2069,14 @@ impl StatusSnapshot {
                     (
                         HealthState::Healthy,
                         Some(format!(
-                            "{} routes, {sampled}/{sampled} probes matched{}",
+                            "{} routes, {sampled}/{sampled} probes matched{}{}",
                             c.installed,
                             if *table == c.installed {
                                 String::new()
                             } else {
                                 format!(" on {table}")
-                            }
+                            },
+                            self.ix_waiting_note(),
                         )),
                     )
                 }
@@ -2996,6 +3022,7 @@ pub fn render_metrics(snap: &StatusSnapshot, module: &str) -> String {
         ("installing", c.installing),
         ("withheld", c.withheld),
         ("unresolvable", c.unresolvable),
+        ("ix_waiting", c.ix_waiting),
     ] {
         let _ = writeln!(
             out,
@@ -3029,6 +3056,7 @@ pub fn render_metrics(snap: &StatusSnapshot, module: &str) -> String {
         ] {
             // The non-gating family's extra states (see `FamilyCounts`)
             // exist only for it; IPv4's refusals are requeued, not parked.
+            let ix_waiting = [("ix_waiting", c.ix_waiting)];
             let extra: &[(&str, u64)] = if family == "ipv6" {
                 &[
                     // Beside `unresolvable`, which counts only what no
@@ -3041,7 +3069,9 @@ pub fn render_metrics(snap: &StatusSnapshot, module: &str) -> String {
                     ("dark_egress", f.dark_egress),
                 ]
             } else {
-                &[]
+                // Beside `unresolvable`, which no longer counts them, so
+                // IPv4's states still sum to its ledger.
+                &ix_waiting
             };
             for &(label, value) in [
                 ("installed", f.installed),
@@ -7790,6 +7820,74 @@ mod tests {
         assert!(
             snap.steered_but_broken(),
             "an empty preserved table is still steered into nothing"
+        );
+    }
+
+    /// Routes waiting on exchange members leave the `fib-synced` row
+    /// Healthy and are said on it with the next hops they wait on; the
+    /// gauge counts them on their own state, apart from `unresolvable`.
+    #[test]
+    fn routes_waiting_on_exchange_members_are_said_on_a_healthy_row_and_counted_apart() {
+        let mut s = snap_of(
+            &ready_supervisor(),
+            &ledger_with(5_000, 0, 0),
+            ApiHealth::Answering {
+                silent_for: Duration::ZERO,
+            },
+            FibSync::Verified {
+                age: Duration::from_secs(30),
+                sampled: 64,
+                table: 5_000,
+            },
+            ports_up(),
+        );
+        s.counts.ix_waiting = 12;
+        s.ix_waiting_named = vec![
+            "192.0.2.10 (9 routes)".to_string(),
+            "192.0.2.11 (3 routes)".to_string(),
+        ];
+        let fib = s
+            .report()
+            .subsystems
+            .into_iter()
+            .find(|x| x.name == SUBSYS_FIB)
+            .expect("fib row");
+        assert_eq!(fib.state, HealthState::Healthy, "{fib:?}");
+        let msg = fib.message.unwrap_or_default();
+        assert!(
+            msg.ends_with(
+                "; 12 waiting on IX next hops not yet heard (192.0.2.10 (9 routes); \
+                 192.0.2.11 (3 routes)); out of VPP, their steered traffic follows the default \
+                 route"
+            ),
+            "{msg}"
+        );
+        let metrics = render_metrics(&s, "vpp-offload");
+        assert!(
+            metrics
+                .contains("packetframe_vpp_routes{module=\"vpp-offload\",state=\"ix_waiting\"} 12"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains(
+                "packetframe_vpp_routes{module=\"vpp-offload\",state=\"unresolvable\"} 0"
+            ),
+            "{metrics}"
+        );
+        // Under `v6 on`, the per-family gauge carries it for IPv4 too, so
+        // IPv4's states still sum to its ledger.
+        s.counts.v6 = Some(crate::sink::FamilyCounts::default());
+        let metrics = render_metrics(&s, "vpp-offload");
+        assert!(
+            metrics.contains(
+                "packetframe_vpp_family_routes{module=\"vpp-offload\",family=\"ipv4\",\
+                 state=\"ix_waiting\"} 12"
+            ),
+            "{metrics}"
+        );
+        assert!(
+            !metrics.contains("family=\"ipv6\",state=\"ix_waiting\""),
+            "{metrics}"
         );
     }
 

@@ -304,9 +304,10 @@ pub fn attach_ports(
 }
 
 /// [`attach_ports`], calling `vf_settled` with a port's name as soon as
-/// a freshly attached VF has sent the AF its last rx-mode change: after
-/// the port start and the promisc vote, before its VLAN subifs and
-/// before the next port's `dev_attach`.
+/// its VF has sent the AF its last rx-mode change: after the promisc
+/// vote, before its VLAN subifs and before the next port. On both the
+/// fresh path (after the port start) and the reuse path (after the
+/// re-asserted state).
 ///
 /// That is the moment the kernel PF's rx-mode kick belongs (see
 /// `runtime::RxModeKick`). The VF's port start disables the AF's
@@ -316,8 +317,10 @@ pub fn attach_ports(
 /// held back until the whole pass is done leaves each port in that state
 /// while every later port attaches, a second or more per fresh VPP.
 ///
-/// Not called on the reuse path: re-asserting state a VPP already holds
-/// sends the AF no rx-mode change.
+/// The reuse path needs it as much: on the reference hardware the
+/// re-assert of an adopted port's state disables the same entries again,
+/// and a kick held back until the pass (and the IPv6 hand-back after it)
+/// is done left a bridge member deaf for over a second.
 pub fn attach_ports_with(
     t: &mut Transport,
     ports: &[PortAttach],
@@ -368,6 +371,10 @@ pub fn attach_ports_with(
                 let vpp_name = set_mac(t, p, idx, p.pf_mac)?;
                 set_accept_macs(t, p, idx, true)?;
                 set_promisc_on(t, p, idx)?;
+                // The re-assert reached the AF too and disabled the
+                // kernel PF's defaults again: restore them before the
+                // next port, as on the fresh path.
+                vf_settled(&p.port);
                 set_unnumbered(t, p, idx, loop_idx)?;
                 let subifs = ensure_vlan_subifs(t, p, idx, loop_idx, &existing)?;
                 out.push(AttachedPort {

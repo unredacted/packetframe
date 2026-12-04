@@ -137,6 +137,37 @@ pub fn neigh_snoop_ix_ifaces_from_config(config: &Config) -> Vec<String> {
     out
 }
 
+/// The IPv4 `prefix` ranges of the bridges a `neigh-snoop` section flags
+/// `ix-mode`, once each, in config order: the exchange LANs vpp-offload
+/// lets a route wait aside on while its next hop is not heard from yet
+/// (`ConvergenceEngine::ix_waiting`). Empty when there are none.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "vpp-offload")),
+    allow(dead_code)
+)]
+pub fn neigh_snoop_ix_nets_from_config(config: &Config) -> Vec<packetframe_common::fib::IpPrefix> {
+    let ix = neigh_snoop_ix_ifaces_from_config(config);
+    let mut out = Vec::new();
+    for m in config.modules.iter().filter(|m| m.name == "neigh-snoop") {
+        for d in &m.directives {
+            let ModuleDirective::SnoopPrefix { iface, cidr, .. } = d else {
+                continue;
+            };
+            let std::net::IpAddr::V4(addr) = cidr.network() else {
+                continue;
+            };
+            let p = packetframe_common::fib::IpPrefix::V4 {
+                addr: addr.octets(),
+                prefix_len: cidr.prefix_len(),
+            };
+            if ix.contains(iface) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// Interfaces named by `interface` lines in a `guard` section, if
 /// any. Empty when the module isn't configured — the guard probes
 /// then stay out of the report entirely.
@@ -1094,6 +1125,37 @@ fn print_row(cap: &Capability, name_w: usize) {
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    /// vpp-offload's exchange LANs are the IPv4 `prefix` lines of the
+    /// `ix-mode` bridges, as networks, once each: not a plain bridge's,
+    /// and no IPv6 range.
+    #[test]
+    fn the_exchange_lans_are_the_ix_mode_bridges_v4_prefixes() {
+        let config = Config::parse(
+            "module fast-path\n\
+             \x20 attach eth0 generic\n\
+             module neigh-snoop\n\
+             \x20 bridge br0 ix-mode\n\
+             \x20 bridge br1\n\
+             \x20 bridge br2 ix-mode\n\
+             \x20 prefix br0 192.0.2.0/24\n\
+             \x20 prefix br0 2001:db8:1::/64\n\
+             \x20 prefix br1 198.51.100.0/24\n\
+             \x20 prefix br2 203.0.113.7/25\n\
+             \x20 prefix br2 192.0.2.0/24\n",
+        )
+        .expect("parse");
+        let nets: Vec<String> = neigh_snoop_ix_nets_from_config(&config)
+            .iter()
+            .map(|p| match p {
+                packetframe_common::fib::IpPrefix::V4 { addr, prefix_len } => {
+                    format!("{}/{prefix_len}", std::net::Ipv4Addr::from(*addr))
+                }
+                packetframe_common::fib::IpPrefix::V6 { .. } => unreachable!("v4 only"),
+            })
+            .collect();
+        assert_eq!(nets, ["192.0.2.0/24", "203.0.113.0/25"]);
+    }
 
     /// What a reload publishes to vpp-offload from fast-path's section is
     /// the allowlist and nothing else — so a `dry-run`, `fib-cache` or

@@ -404,6 +404,15 @@ pub enum ModuleDirective {
     ///
     /// Default `off`. Read at attach.
     VppSteerInboundFirst(bool),
+    /// `unresolvable-ix withhold|block` — what an unresolvable IPv4 route
+    /// does when every next hop is on an exchange LAN (a v4 `prefix` of a
+    /// neigh-snoop `ix-mode` bridge) and none has been heard from yet.
+    /// `withhold` (the default): it waits out of VPP, its steered traffic
+    /// follows VPP's default route, it blocks no first steer and fails no
+    /// verify, and it joins VPP when its next hop is heard. `block`: it
+    /// blocks like any unresolvable route, as before 0.6.8. `true` is
+    /// `withhold`. Inert without an `ix-mode` bridge. Read at attach.
+    VppUnresolvableIx(bool),
     /// `v6 on|off` — whether VPP carries IPv6 routes and neighbours.
     ///
     /// Default `off`, which is VPP as it has always been: IPv4 only.
@@ -5736,6 +5745,11 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
             "off" => Ok(ModuleDirective::VppSteerInboundFirst(false)),
             _ => Err("steer-inbound-first expects on|off".to_string()),
         }),
+        "unresolvable-ix" => parse_single_arg(line, rest, "unresolvable-ix", |t| match t {
+            "withhold" => Ok(ModuleDirective::VppUnresolvableIx(true)),
+            "block" => Ok(ModuleDirective::VppUnresolvableIx(false)),
+            _ => Err("unresolvable-ix expects withhold|block".to_string()),
+        }),
         "require-table-complete" => {
             parse_single_arg(line, rest, "require-table-complete", |t| match t {
                 "on" => Ok(ModuleDirective::VppRequireTableComplete(true)),
@@ -8486,6 +8500,25 @@ module vpp-offload
         let e = Config::parse(&format!("{base}  steer-inbound-first yes\n")).unwrap_err();
         assert!(
             format!("{e}").contains("steer-inbound-first expects on|off"),
+            "{e}"
+        );
+        for (v, want) in [("withhold", true), ("block", false)] {
+            let cfg = Config::parse(&format!("{base}  unresolvable-ix {v}\n")).unwrap();
+            let vpp = cfg
+                .modules
+                .iter()
+                .find(|m| m.name == "vpp-offload")
+                .unwrap();
+            assert!(
+                vpp.directives
+                    .contains(&ModuleDirective::VppUnresolvableIx(want)),
+                "{:?}",
+                vpp.directives
+            );
+        }
+        let e = Config::parse(&format!("{base}  unresolvable-ix on\n")).unwrap_err();
+        assert!(
+            format!("{e}").contains("unresolvable-ix expects withhold|block"),
             "{e}"
         );
     }

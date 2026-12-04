@@ -333,6 +333,7 @@ current value without a mapping table:
 | `packetframe_vpp_exempt_drift_v6` | `> 0` — an IPv6 kernel path VPP cannot take while a port carries `v6-divert`; diverted v6 for it is (or will be) blackholed. Present ONLY while some port carries `v6-divert` under `v6 on`, so alarm on `absent()` only on boxes configured that way: it is omitted, never zeroed, when the v6 scan cannot read. Counts only findings no `drift-accept6` covers |
 | `packetframe_vpp_exempt_drift_v6_accepted` | not an alarm — v6 findings a `drift-accept6` covers (still blackholed if diverted). Present exactly when the series above is; a step up means a new route appeared under an accepted prefix |
 | `packetframe_vpp_drift_scan_ms` | informational — wall time of the latest drift scan; absent until one finishes. A sustained rise means the kernel's tables grew or its routing lock is contended. See [The exemption tripwire](#the-exemption-tripwire-exempt-drift) |
+| `packetframe_vpp_routes{state="ix_waiting"}` | not an alarm — unresolvable routes [waiting on an exchange member](#routes-waiting-on-an-exchange-member-unresolvable-ix) not heard from yet; out of VPP, their steered traffic follows the default. Normal after a boot and falling; a value that holds for an hour is a member that has not spoken since |
 | `packetframe_vpp_neighbours_unplaced` | `> 0` — a bridge neighbour the kernel FDB has not placed behind any member port; routes through it are unresolvable |
 | `packetframe_vpp_neighbour_moves` | a step — spanning tree moved neighbours between trunks and VPP followed; worth correlating with switch events |
 | `packetframe_vpp_kernel_path_dropping{port}` | `1` — a steered port's PF is dropping exempt traffic in the kernel's receive (`packetframe_vpp_kernel_rx_drops_per_second` at 100/s or more). See [the kernel path for exempt traffic](#the-kernel-path-for-exempt-traffic) |
@@ -1903,7 +1904,146 @@ the first steer for a real reason: a steered v4 packet whose route VPP
 lacks does not die there, it follows a less specific VPP route out of the
 box. And v4 has the remedies v6 lacks: `steer-exempt` keeps a prefix's
 traffic on the kernel, and the third kernel-delivered shape leaves a v4
-route the kernel carries elsewhere out of VPP on the kernel's word.
+route the kernel carries elsewhere out of VPP on the kernel's word. The
+one v4 case that waits aside instead is decided by the module, not
+accepted by the operator:
+[routes waiting on an exchange member](#routes-waiting-on-an-exchange-member-unresolvable-ix).
+
+#### Routes waiting on an exchange member (`unresolvable-ix`)
+
+**The case.** After a reboot, an exchange's route servers send their
+whole table within seconds of the sessions coming up, and every route
+names another member as next hop. PacketFrame never asks for an address
+at an exchange (fast-path's `ix-mode` stops its probes, and VPP's
+neighbours are static), so a member's MAC is known only once it speaks:
+neigh-snoop learns it from the member's own ARP or ND, or from its
+persisted cache. On the reference deployment, after a firmware upgrade,
+about 1,500 route-server routes were unresolvable when the table landed
+and took about 30 minutes to fall to a handful. Each failed verify
+(`verify INCOMPLETE … unresolvable=N`), and every port's first steer,
+transit ports included, waited for the last of them. One member that
+stays quiet could hold steering indefinitely.
+
+**What 0.6.8 does.** An unresolvable IPv4 route **waits** instead of
+blocking when all of these hold:
+
+1. Every next hop lies in an **exchange LAN**: an IPv4 `prefix` of a
+   bridge neigh-snoop declares `ix-mode`.
+2. **None of those next hops has been heard**: no neighbour reported for
+   it, or a bridge neighbour the FDB has not placed behind a port yet, or
+   one that resolves now and is on its way back to the drain. And none is
+   the router's own address.
+3. **VPP holds an installed IPv4 default route** (`fallback-default`, or
+   a learned default).
+
+A waiting route is out of VPP, exactly like an unresolvable one, but it
+is not counted as unresolvable: it fails no verify, blocks no first steer
+and degrades no row. (The `steer-inbound-first` early steer counts only
+routes overlapping the allowlist, which an exchange member's routes are
+not, so it never waited on them; the full steer that follows it no longer
+does either.) It joins VPP the
+moment its next hop is heard, through the same hand-back every late
+neighbour takes (the neighbour's arrival re-queues every route through
+it). Nothing is restarted or re-verified for it.
+
+Anything else still blocks, as before: a transit next hop, a route with
+one exchange path and one transit path, an exchange next hop that **is**
+known and still maps to nothing VPP owns (`not a VPP port`, a VLAN not
+declared, a neighbour behind a non-member or on a tagged VLAN with no
+BVI), and every exchange route while VPP has no default. Waiting does not
+clear any of those.
+
+**What its traffic does while it waits.** Unsteered traffic, on ports
+not yet steered or traffic no rule diverts, stays on the eBPF and kernel
+path as before, where the kernel resolves the member on demand. Steered
+traffic for a waiting route **does not reach the kernel**: VPP has no
+route for the prefix, so it takes VPP's longest match, which is a
+covering route or, at worst, the default, and leaves the box toward that
+route's next hop (usually a transit). It is never dropped in VPP: that
+is what condition 3 is for. There is no IPv4 path from VPP back into the
+kernel for forwarded traffic. The hand-back veth carries only IPv6
+addressed to the router itself, behind a guard ACL, and a forwarded
+hand-back would bypass the vendor's firewall and its conntrack (see
+[the early-steer design](vpp-early-steer-design.md), item 3). A
+`steer-exempt` per waiting prefix is not an answer either: the NIC holds
+16 to 256 rules per port, and a route server's table is thousands of
+prefixes.
+
+So the trade is: in exchange for steering within minutes of a reboot,
+outbound traffic to members not heard from yet takes the default route
+for a while instead of the exchange. Which traffic is affected depends
+on the port's direction:
+
+- **`direction dst` ports** divert only traffic to the allowlist, whose
+  routes are `local-route`s. No waiting route can match it, so they were
+  never at risk (and `steer-inbound-first` already steered them early).
+- **`src` and `both` ports** divert the customers' outbound traffic,
+  whatever its destination. Traffic to a waiting prefix leaves by the
+  default until the member is heard.
+
+This is not new behaviour for a steered VPP: a member that goes quiet
+after the steer has always left its routes out of VPP, with steered
+traffic on the default, and steering has never come down for it. Waiting
+aside makes the first steer accept the state the steered VPP already
+lives in. Without the kernel forwarding to the member, it is heard when
+it next ARPs for one of our addresses, which an active member does
+within minutes, or from neigh-snoop's persisted cache at boot.
+
+**How "exchange" is known.** From neigh-snoop's `ix-mode` bridges and
+their `prefix` lines, which the loader hands vpp-offload. `ix-mode` is
+already the operator's statement that a bridge is an exchange where
+PacketFrame does not probe, which is exactly why a next hop on it
+resolves late, and its prefixes are the LAN's own ranges. That needs no
+second list to keep in step, works before any neighbour is known (a
+route's next hop carries no device until its neighbour arrives), and
+never mistakes a transit or customer next hop for an exchange one.
+`ix-mode` itself is restart-only in neigh-snoop; its `prefix` lines are
+hot there and here: a `reconfigure` that changes them reaches vpp-offload
+within a tick, and the routes it holds are filed again. A removed range
+blocks again at once; a range added lets the routes already unresolvable
+under it wait (any beyond the first 4,096 others are filed when next
+classified, and block until then). A reload that neigh-snoop refuses
+changes nothing here either. Without a neigh-snoop section, or without
+an `ix-mode` bridge, nothing waits.
+
+**Why it is on by default.** An operator who declared `ix-mode` has
+told PacketFrame that next hops on that bridge are learned, not asked
+for. Holding every port's steer on the slowest member's next ARP is the
+outcome this release exists to remove, and the state it steers into is
+one the steered VPP already accepts. The lever back is one line:
+
+```
+module vpp-offload
+  unresolvable-ix block      # default: withhold
+```
+
+`block` makes every unresolvable route block as before 0.6.8. Read at
+attach: a `reconfigure` that changes it is refused, so restart to apply.
+
+**What you see.** While routes wait, the `fib-synced` row says so on
+whichever form it is in, without degrading it:
+
+```
+fib-synced: healthy — 1093212 routes, 64/64 probes matched; 1412 waiting on IX next hops
+  not yet heard (192.0.2.10 (612 routes); 192.0.2.11 (300 routes); 192.0.2.12 (211 routes);
+  192.0.2.13 (180 routes); 192.0.2.14 (61 routes); +23 more next hop(s)); out of VPP, their
+  steered traffic follows the default route
+```
+
+The verify summary carries the same clause, and
+`packetframe_vpp_routes{state="ix_waiting"}` counts them, apart from
+`state="unresolvable"`, which carries only the routes that block. The
+event log gets an `ix_waiting_routes` record (`routes`, `nexthops`)
+whenever the next hops or their counts change, at most once a minute,
+and `detail: none` once nothing waits: the count falling is routes
+joining VPP. Waiting routes take no name slot on the unresolvable lists,
+so a transit route that goes unresolvable during the wait is still the
+first name on `fib-synced` and on a refused steer.
+
+A waiting count that does not fall is a member that is up (its route
+server session announces its routes) but has not spoken on the LAN since
+the boot. `ip neigh show <nexthop>` on the router and neigh-snoop's
+`packetframe status` row say whether anything has been learned.
 
 ### What to measure (the numbers rung 0 exists for)
 
@@ -2292,7 +2432,8 @@ place; waiting for first convergence; inbound-first: …` with what holds
 it. Once steered, the `steering` row reads `inbound-first: IPv4 by
 destination steered on eth2, eth3; …` and the `fib-synced` row says how
 far into the load it steered and over how many routes; both are designed
-states, not pages.
+states, not pages. Once the full verify's steer adds the other ports,
+both rows read as on any steered box (`IPv4 steered; …`).
 
 Things to know:
 - **The liveness budget tightens.** From the early steer to the end of
@@ -3921,12 +4062,15 @@ releases the VF. Deaf is *frozen counter AND unreachable hosts AND*
 The module handles this itself: it toggles `IFF_ALLMULTI` on each
 member's kernel netdev (the "rx-mode kick" — look for `kernel rx-mode
 re-asserted` in the attach log), which forces the PF driver to resend
-its rx-mode and the AF to re-install its defaults. A freshly attached
-port is kicked as soon as its VF has settled (its promisc vote is in),
-before the next port attaches, and every member is kicked again once
-the attach is done. Kicked only at the end, each port stayed deaf
-while every later port attached: about a second per fresh VPP on a
-bridge member, and multicast on every member. The VPP-side `sw_interface_set_promisc` the attach also sends
+its rx-mode and the AF to re-install its defaults. Each port is kicked
+as soon as its VF has settled (its promisc vote is in), before the next
+port attaches, and every member is kicked again once the attach is
+done. That holds for an adopted VPP too (a keep-VPP restart): the
+attach re-asserts each reused port's state, and that re-assert disables
+the entries again just as a fresh port start does. Kicked only at the
+end, each port stayed deaf while every later port attached, and on an
+adopted VPP through the IPv6 hand-back setup as well: a second or more
+on a bridge member, and multicast on every member. The VPP-side `sw_interface_set_promisc` the attach also sends
 does NOT re-enable them — only a PF-side event does; that was measured,
 not assumed (w6: five kick cycles, ~1 s recovery each; w8: a stable
 promisc-voting VPP went dark anyway).
@@ -4048,7 +4192,9 @@ minutes old. That is `birdc` failing, not the table being incomplete.
 
 ### `packetframe_vpp_routes{state="unresolvable"} > 0`
 
-A route whose nexthop device this module cannot map. Steady state is
+A route whose nexthop device this module cannot map. (Routes [waiting on
+an exchange member](#routes-waiting-on-an-exchange-member-unresolvable-ix)
+are counted on `state="ix_waiting"` instead, and are not this.) Steady state is
 exactly zero — the live table has only two egress devices, no VLAN
 nexthops, no tunnels — so any non-zero value means either a new egress
 device appeared in the table or a member port is missing. Check the
@@ -5119,6 +5265,8 @@ stop the daemon, then `packetframe detach --all`.
   | `a steer would be refused: the authority is not this mirror's feed; ...` | Bird up, carrying a table that is not this one — the 23 h deferral above. If this box is *meant* to be fed from elsewhere, set `integrity-authority none` and it becomes the informational row above rather than a false alarm. |
   | `a steer would be refused: the authority reports zero routes` | The degenerate form of the same thing — bird answering, and answering nothing. |
   | `a steer would be refused: the comparison is too old` | Aged past the 900 s window. Comparisons have stopped landing; with no error beside it, they are not being attempted. |
+  | `DISQUALIFIED: <reason>; a steer would be refused until a clean check agrees` | The FRR authority disqualifies the mirror whatever the counts say: an upstream down or without End-of-RIB alongside another objection, a session that moved, a narrowed export ([FRR authority](packetframe-fib.md)). Every steer is refused until a clean, agreeing check. |
+  | `upstreams loading: <reason>; a steer waits unless a fresh VPP takes the seeded door` | The FRR authority's only objection is declared upstreams still loading, as after a reboot. Steers wait for them, except a fresh VPP's first steer over a whole route-ledger seed, which [the seeded fresh door](#a-fresh-vpp-and-a-seeded-mirror) lets through. |
   | `previous comparison: …; last check (…) failed: <error>` | `birdc` or the mirror read is failing. Any numbers shown are the previous comparison, ageing. |
   | no `fib-integrity` row at all | Nothing is checking on this box — kernel-fib mode, or a control plane with no route source. The authority will read `Absent`. |
 
