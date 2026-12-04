@@ -9079,6 +9079,427 @@ fn routes_through_a_neighbour_that_resolves_late_are_installed_when_it_does() {
     );
 }
 
+/// Unresolvable routes waiting on exchange members (0.6.8), end to end:
+/// a fresh load whose route-server routes name an exchange next hop no
+/// neighbour has been reported for, beside a default route through a
+/// transit neighbour VPP can reach.
+mod ix_waiting {
+    use super::*;
+    use packetframe_vpp_offload::engine::SourceChanges;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    type NeighChange = (IpAddr, Option<(String, [u8; 6])>);
+
+    pub fn transit() -> IpAddr {
+        "198.51.100.9".parse().unwrap()
+    }
+
+    pub fn default_route() -> IpPrefix {
+        IpPrefix::V4 {
+            addr: [0; 4],
+            prefix_len: 0,
+        }
+    }
+
+    /// The exchange LAN the fake's next hop sits in.
+    pub fn ix_lan() -> Vec<packetframe_common::config::Ipv4Prefix> {
+        vec![packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(192, 0, 2, 0),
+            prefix_len: 24,
+        }]
+    }
+
+    /// Six routes via the exchange next hop, whose neighbour arrives when
+    /// the test says, and the default via a transit neighbour known from
+    /// the start. `requeue_via` hands the exchange routes back, as the
+    /// production feed does when their neighbour arrives.
+    pub struct Exchange {
+        /// Routes via the transit next hop: the default, and whatever the
+        /// test adds (an allowlisted prefix).
+        pub transit_routes: Vec<IpPrefix>,
+        pub routes: Vec<IpPrefix>,
+        pub known: Rc<RefCell<bool>>,
+        pub neigh_pending: Rc<RefCell<Vec<NeighChange>>>,
+        pub pending: Rc<RefCell<Vec<IpPrefix>>>,
+    }
+    impl RouteSource for Exchange {
+        fn requeue(&self, changes: SourceChanges) {
+            self.neigh_pending.borrow_mut().extend(changes.neighbours);
+            self.pending
+                .borrow_mut()
+                .extend(changes.routes.into_iter().map(|(p, _)| p));
+        }
+        fn requeue_via(&self, nexthops: &[IpAddr]) {
+            if nexthops.contains(&fake_vpp::nh()) {
+                self.pending
+                    .borrow_mut()
+                    .extend(self.routes.iter().copied());
+            }
+        }
+        fn route_count(&self) -> u64 {
+            (self.routes.len() + self.transit_routes.len()) as u64
+        }
+        fn change_seq(&self) -> u64 {
+            0
+        }
+        fn backlog(&self) -> u64 {
+            (self.pending.borrow().len() + self.neigh_pending.borrow().len()) as u64
+        }
+        fn drain_changes(&self, max: usize) -> SourceChanges {
+            let neighbours = std::mem::take(&mut *self.neigh_pending.borrow_mut());
+            let mut q = self.pending.borrow_mut();
+            let take = q.len().min(max);
+            SourceChanges {
+                routes: q
+                    .drain(..take)
+                    .map(|p| (p, Some(vec![fake_vpp::nh()])))
+                    .collect(),
+                neighbours,
+            }
+        }
+        fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
+            for p in &self.transit_routes {
+                visit(*p, &[transit()]);
+            }
+            for p in &self.routes {
+                visit(*p, &[fake_vpp::nh()]);
+            }
+        }
+        fn for_each_neighbour(&self, visit: &mut dyn FnMut(IpAddr, &str, [u8; 6])) {
+            visit(transit(), "eth4", [0x02, 0, 0, 0, 0, 0x09]);
+            if *self.known.borrow() {
+                visit(fake_vpp::nh(), "eth4", MAC);
+            }
+        }
+    }
+
+    pub struct Rig {
+        pub fake: Fake,
+        pub rt: Runtime,
+        pub d: Driver,
+        pub now: Instant,
+        pub known: Rc<RefCell<bool>>,
+        pub neigh_pending: Rc<RefCell<Vec<NeighChange>>>,
+        pub log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    /// A fresh load with `steer-at-start`, the engine given `ix_nets` as
+    /// attach gives it the `ix-mode` bridges' prefixes.
+    pub fn rig(tag: &str, ix_nets: Vec<packetframe_common::config::Ipv4Prefix>) -> Rig {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        rig_with(
+            tag,
+            ix_nets,
+            vec![default_route()],
+            Box::new(steered::RecordingSteering {
+                rules: Vec::new(),
+                log: log.clone(),
+            }),
+            false,
+            log,
+        )
+    }
+
+    pub fn rig_with(
+        tag: &str,
+        ix_nets: Vec<packetframe_common::config::Ipv4Prefix>,
+        transit_routes: Vec<IpPrefix>,
+        steering: Box<dyn packetframe_vpp_offload::runtime::Steering>,
+        inbound_first: bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Rig {
+        let fake = Fake::start(tag);
+        let engine = ConvergenceEngine::new(
+            &fake.path,
+            vec![PortAttach {
+                port: "eth4".into(),
+                pci_addr: "0002:07:00.1".into(),
+                port_id: 0,
+                num_rx_queues: 1,
+                pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                accept_macs: vec![],
+                mtu: None,
+                vlans: vec![],
+            }],
+            vec!["eth4".into()],
+            1_000_000,
+            FamilyPolicy::V4Only,
+            packetframe_common::config::Ipv4Prefix {
+                addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
+                prefix_len: 32,
+            },
+        )
+        .with_ix_nets(ix_nets);
+        let known = Rc::new(RefCell::new(false));
+        let neigh_pending = Rc::new(RefCell::new(Vec::new()));
+        let rt = Runtime::new(
+            engine,
+            Box::new(Exchange {
+                transit_routes,
+                routes: (0..6).map(|i| fake_vpp::v4(0, i)).collect(),
+                known: Rc::clone(&known),
+                neigh_pending: Rc::clone(&neigh_pending),
+                pending: Rc::new(RefCell::new(Vec::new())),
+            }),
+            steering,
+            Box::new(NullStore),
+            Box::new(NoResources),
+            "/usr/bin/vpp",
+            "/tmp/startup.conf",
+        );
+        rt.steer_inbound_first(inbound_first);
+        {
+            let (mut obs, _) = rt.views();
+            use packetframe_vpp_offload::driver::Observe as _;
+            assert!(obs.api_ready());
+        }
+        let mut d = Driver::new();
+        let now = Instant::now();
+        {
+            let (_, mut fx) = rt.views();
+            d.inject(now, Event::Adopted { steered: false }, &mut fx);
+            d.inject(now, Event::SteerWantedAtStart, &mut fx);
+        }
+        Rig {
+            fake,
+            rt,
+            d,
+            now,
+            known,
+            neigh_pending,
+            log,
+        }
+    }
+
+    impl Rig {
+        pub fn tick_for(&mut self, ticks: usize) -> Vec<Event> {
+            let (mut obs, mut fx) = self.rt.views();
+            let mut seen = Vec::new();
+            for _ in 0..ticks {
+                let t = self.d.tick(self.now, &mut obs, &mut fx);
+                seen.extend(t.events.clone());
+                for e in self.rt.take_pending() {
+                    seen.extend(self.d.inject(self.now, e, &mut fx).events);
+                }
+                self.rt.set_steered(self.d.supervisor().is_steered());
+                self.now += t
+                    .sleep
+                    .unwrap_or(Duration::from_millis(100))
+                    .max(Duration::from_millis(1));
+            }
+            seen
+        }
+    }
+}
+
+/// The first steer does not wait on routes whose every next hop is an
+/// exchange member not heard from yet: the default route carries their
+/// steered traffic, verify passes over what is installed, and the port
+/// steers. The `fib-synced` row says what waits and on whom. When the
+/// member is heard, the routes join VPP through the late-neighbour
+/// hand-back, with steering never taken down.
+#[test]
+fn routes_waiting_on_an_unheard_exchange_member_hold_no_first_steer_and_join_when_it_is_heard() {
+    let mut r = ix_waiting::rig("ix-waiting-steers", ix_waiting::ix_lan());
+    let seen = r.tick_for(256);
+    let c = r.rt.status().counts;
+    assert_eq!(
+        (c.installed, c.unresolvable, c.ix_waiting),
+        (1, 0, 6),
+        "the default installed, the six exchange routes waiting: {c:?}"
+    );
+    assert_eq!(r.d.state(), State::Steered, "{seen:?}");
+    assert_eq!(r.log.lock().unwrap().as_slice(), &["steer"]);
+    let st = r.rt.status();
+    assert_eq!(st.ix_waiting_named, ["192.0.2.1 (6 routes)"]);
+
+    // The member speaks: its neighbour arrives, and every route through
+    // it is handed back and installs. Steering stays up throughout.
+    *r.known.borrow_mut() = true;
+    r.neigh_pending
+        .borrow_mut()
+        .push((fake_vpp::nh(), Some(("eth4".to_string(), MAC))));
+    let _ = r.fake.drain_events();
+    r.tick_for(64);
+    let c = r.rt.status().counts;
+    assert_eq!(
+        (c.installed, c.unresolvable, c.ix_waiting),
+        (7, 0, 0),
+        "the waiting routes join VPP once their next hop is heard: {c:?}"
+    );
+    assert_eq!(r.d.state(), State::Steered);
+    assert_eq!(
+        r.log.lock().unwrap().as_slice(),
+        &["steer"],
+        "never unsteered"
+    );
+    let routes_added = r
+        .fake
+        .drain_events()
+        .into_iter()
+        .filter(|e| matches!(e, fake_vpp::Event::Route(rt) if rt.is_add))
+        .count();
+    assert_eq!(routes_added, 6, "one add per joining route");
+}
+
+/// The same table with no exchange LAN — no `ix-mode` bridge, or
+/// `unresolvable-ix block` — holds the first steer as before 0.6.8: the
+/// six routes are unresolvable like any other, and nothing is steered.
+#[test]
+fn without_an_exchange_lan_the_same_routes_still_hold_the_first_steer() {
+    let mut r = ix_waiting::rig("ix-waiting-block", Vec::new());
+    let seen = r.tick_for(256);
+    let c = r.rt.status().counts;
+    assert_eq!(
+        (c.installed, c.unresolvable, c.ix_waiting),
+        (1, 6, 0),
+        "{c:?}"
+    );
+    assert_ne!(r.d.state(), State::Steered, "{seen:?}");
+    assert!(
+        r.log.lock().unwrap().is_empty(),
+        "no rule may be installed over unresolvable routes"
+    );
+}
+
+/// With `steer-inbound-first`, routes waiting on exchange members hold
+/// neither half: the `direction dst` port steers early on the routes
+/// overlapping its allowlist (which the waiting routes are not), and the
+/// full target, the `both` port with it, follows the verify at the end of
+/// the load instead of waiting for the member. Without an exchange LAN the
+/// early steer still happens, and the full one does not.
+#[test]
+fn routes_waiting_on_exchange_members_hold_neither_the_inbound_first_nor_the_full_steer() {
+    use packetframe_common::config::VppSteerDirection;
+    use packetframe_vpp_offload::runtime::{SteerOutcome, Steering, SteeringAudit};
+    use packetframe_vpp_offload::steer::{inbound_targets, McamBudget, RuleSet};
+    use std::sync::{Arc, Mutex};
+
+    type Plans = Vec<(String, u32, RuleSet)>;
+
+    /// Narrows to the inbound-first ports the way the real NIC seam does,
+    /// and logs which plan each steer installed.
+    struct Narrowing {
+        configured: Plans,
+        inbound_only: bool,
+        installed: Plans,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Steering for Narrowing {
+        fn steer(&mut self) -> Result<SteerOutcome, String> {
+            self.installed = if self.inbound_only {
+                self.log.lock().unwrap().push("steer inbound-first");
+                inbound_targets(&self.configured)
+            } else {
+                self.log.lock().unwrap().push("steer all");
+                self.configured.clone()
+            };
+            Ok(SteerOutcome::Steered)
+        }
+        fn unsteer(&mut self) -> Result<(), String> {
+            self.log.lock().unwrap().push("unsteer");
+            self.installed.clear();
+            Ok(())
+        }
+        fn missing_from_nic(&self) -> Result<SteeringAudit, String> {
+            Ok(SteeringAudit::clean())
+        }
+        fn installed(&self) -> Vec<(String, u32)> {
+            self.installed
+                .iter()
+                .flat_map(|(p, _, s)| s.locations().into_iter().map(|l| (p.clone(), l)))
+                .collect()
+        }
+        fn installed_plan(&self) -> Plans {
+            self.installed.clone()
+        }
+        fn target_plan(&self) -> Plans {
+            if self.inbound_only {
+                inbound_targets(&self.configured)
+            } else {
+                self.configured.clone()
+            }
+        }
+        fn retarget(&mut self, targets: Plans) {
+            self.configured = targets;
+        }
+        fn set_inbound_only(&mut self, on: bool) -> bool {
+            self.inbound_only = on;
+            true
+        }
+        fn configured_ports(&self) -> usize {
+            self.configured.len()
+        }
+    }
+
+    let allow = IpPrefix::V4 {
+        addr: [203, 0, 113, 0],
+        prefix_len: 24,
+    };
+    let plan = |dir| {
+        RuleSet::plan(
+            &[allow],
+            &[],
+            McamBudget::default(),
+            dir,
+            &[[0x02, 0, 0, 0, 0, 1]],
+        )
+        .expect("fits")
+    };
+    let targets: Plans = vec![
+        ("eth4".into(), 0, plan(VppSteerDirection::Dst)),
+        ("eth5".into(), 0, plan(VppSteerDirection::Both)),
+    ];
+    // Two drain batches of transit routes, so the load spans several
+    // drains and the early steer lands before its end; the allowlisted
+    // prefix sorts after all of them.
+    let mut transit_routes: Vec<IpPrefix> = (0..9_000usize)
+        .map(|i| fake_vpp::v4(1 + (i / 256) as u8, (i % 256) as u8))
+        .collect();
+    transit_routes.extend([ix_waiting::default_route(), allow]);
+    for (ix_nets, full) in [(ix_waiting::ix_lan(), true), (Vec::new(), false)] {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let mut r = ix_waiting::rig_with(
+            if full {
+                "ix-waiting-inbound"
+            } else {
+                "ix-waiting-inbound-block"
+            },
+            ix_nets,
+            transit_routes.clone(),
+            Box::new(Narrowing {
+                configured: targets.clone(),
+                inbound_only: false,
+                installed: Vec::new(),
+                log: log.clone(),
+            }),
+            true,
+            log.clone(),
+        );
+        let seen = r.tick_for(256);
+        let c = r.rt.status().counts;
+        let log = log.lock().unwrap().clone();
+        if full {
+            assert_eq!((c.unresolvable, c.ix_waiting), (0, 6), "{c:?}");
+            assert_eq!(r.d.state(), State::Steered, "{seen:?}");
+            assert_eq!(
+                log,
+                ["steer inbound-first", "steer all"],
+                "the dst port steers early, and the full target follows the verify"
+            );
+        } else {
+            assert_eq!((c.unresolvable, c.ix_waiting), (6, 0), "{c:?}");
+            assert_eq!(
+                log,
+                ["steer inbound-first"],
+                "the dst port steers early; the full target waits on the unresolvable routes"
+            );
+        }
+    }
+}
+
 /// The inbound-first steer, end to end against the fake VPP
 /// (`docs/runbooks/vpp-early-steer-design.md`, last section). A fresh load
 /// of a table bigger than one drain batch, whose allowlisted /16 sorts

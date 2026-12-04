@@ -639,6 +639,31 @@ impl FibProgrammerHandle {
         rx.await.map_err(|_| ProgrammerError::Shutdown)
     }
 
+    /// The route source's session is established (BGP: OPEN exchanged;
+    /// BMP: Initiation received), before any route of it is dispatched:
+    /// with `route-ledger-replica listen`, the first such connect of the
+    /// process to a mirror holding no route-source route seeds the mirror
+    /// from the kept replica, exactly as a start seeds from its own ledger.
+    /// Queued, not awaited: every route event the session sends after
+    /// this is applied after the seed, as at a start. Without a replica
+    /// adopter, and at every later connect, it does nothing.
+    pub async fn queue_adopt_replica(&self) -> Result<(), ProgrammerError> {
+        self.tx
+            .send(Command::AdoptReplica { reply: None })
+            .await
+            .map_err(|_| ProgrammerError::Shutdown)
+    }
+
+    /// [`Self::queue_adopt_replica`], answered: for tests.
+    pub async fn adopt_replica(&self) -> Result<AdoptOutcome, ProgrammerError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::AdoptReplica { reply: Some(tx) })
+            .await
+            .map_err(|_| ProgrammerError::Shutdown)?;
+        rx.await.map_err(|_| ProgrammerError::Shutdown)
+    }
+
     /// Snapshot the mirror's route-source advertisements as a route
     /// ledger record for `identity` (the configured route source),
     /// stamped `written_at_unix`. Queued behind every command already
@@ -652,6 +677,30 @@ impl FibProgrammerHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::EncodeLedger {
+                identity,
+                written_at_unix,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ProgrammerError::Shutdown.to_string())?;
+        rx.await
+            .map_err(|_| ProgrammerError::Shutdown.to_string())?
+    }
+
+    /// [`Self::encode_ledger`] for `route-ledger-replica push`, taken only
+    /// while this box is the one being fed: `Ok(Err(why))` when the mirror
+    /// holds no route-source routes, or when some are unconfirmed since
+    /// the route source's session went down (a box that was primary keeps
+    /// its last session's routes for the next one; pushing them would
+    /// hand the standby a table nobody feeds) or since a seed.
+    pub async fn replica_snapshot(
+        &self,
+        identity: String,
+        written_at_unix: u64,
+    ) -> Result<Result<EncodedLedger, &'static str>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ReplicaSnapshot {
                 identity,
                 written_at_unix,
                 reply: tx,
@@ -887,6 +936,14 @@ fn spawn_recorder(
                 Command::EncodeLedger { reply, .. } => {
                     let _ = reply.send(Err("a recording handle holds no mirror".into()));
                 }
+                Command::ReplicaSnapshot { reply, .. } => {
+                    let _ = reply.send(Err("a recording handle holds no mirror".into()));
+                }
+                Command::AdoptReplica { reply } => {
+                    if let Some(r) = reply {
+                        let _ = r.send(AdoptOutcome::NotConfigured);
+                    }
+                }
                 // Fire-and-forget; nothing to record or reply to.
                 Command::SetCacheEnabled { .. } | Command::SetNexthopPin { .. } => {}
             }
@@ -952,6 +1009,32 @@ enum Command {
         written_at_unix: u64,
         reply: oneshot::Sender<Result<EncodedLedger, String>>,
     },
+    /// [`Command::EncodeLedger`] only while this box is fed. See
+    /// [`FibProgrammerHandle::replica_snapshot`].
+    ReplicaSnapshot {
+        identity: String,
+        written_at_unix: u64,
+        reply: oneshot::Sender<Result<Result<EncodedLedger, &'static str>, String>>,
+    },
+    /// The route source has connected: seed from the standby's replica if
+    /// this is the first connect to an empty mirror. See
+    /// [`FibProgrammerHandle::queue_adopt_replica`].
+    AdoptReplica {
+        reply: Option<oneshot::Sender<AdoptOutcome>>,
+    },
+}
+
+/// What [`FibProgrammerHandle::adopt_replica`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// The replica passed; the mirror seeds from it ahead of every route
+    /// event queued after this.
+    Adopted,
+    /// Not adopted, by the code the event and the status row carry.
+    NotAdopted(&'static str),
+    /// No `route-ledger-replica listen`, or this process already decided
+    /// at an earlier connect.
+    NotConfigured,
 }
 
 /// Per-nexthop state tracked in userspace. Refcount lets multiple
@@ -1391,6 +1474,15 @@ pub struct FibProgrammer {
     /// ([`packetframe_common::fib::FeedSession::mark_seed_whole`]). `None`
     /// in harnesses and without a second tier.
     feed_session: Option<Arc<packetframe_common::fib::FeedSession>>,
+    /// `route-ledger-replica listen`: reads the kept replica back at the
+    /// route source's first connect ([`Self::adopt_replica`]). Taken by
+    /// that connect, so the decision is made once per process.
+    replica: Option<crate::fib::replica::Adopter>,
+    /// A seed was handed over, at the start or by an adoption.
+    seed_ever: bool,
+    /// A route source has dispatched an event other than `PeerUp`: its
+    /// first connect is behind us.
+    session_event_seen: bool,
 }
 
 /// A recompute's FIB write, between [`FibProgrammer::recompute_prepare`]
@@ -1433,6 +1525,8 @@ struct PendingSeed {
     advertisements: u64,
     failed: u64,
     first_error: Option<String>,
+    /// An adopted replica, not this box's own ledger.
+    from_replica: bool,
 }
 
 /// A `Resync` mark walk, an `InitiationComplete` GC or a `PeerDown` being
@@ -1480,6 +1574,10 @@ pub struct EncodedLedger {
     pub confirmed_at_unix: u64,
     /// The record is attested ([`LedgerMeta::attested_for`] is not empty).
     pub attested: bool,
+    /// Some of its route-source routes are unconfirmed since the route
+    /// source's session went down or since a seed: this box is not the
+    /// one being fed, and the record is no replica for a standby.
+    pub unconfirmed: bool,
     /// Time the programmer spent building it.
     pub took: Duration,
 }
@@ -1671,6 +1769,9 @@ impl FibProgrammer {
                 completeness: None,
                 attestation_scope: None,
                 feed_session: None,
+                replica: None,
+                seed_ever: false,
+                session_event_seen: false,
             },
             FibProgrammerHandle {
                 tx: cmd_tx,
@@ -1695,6 +1796,7 @@ impl FibProgrammer {
         // mirror over and over as it grows a route at a time.
         self.routes_v4.reserve(ledger.counts.v4.prefixes as usize);
         self.routes_v6.reserve(ledger.counts.v6.prefixes as usize);
+        self.seed_ever = true;
         self.seed = Some(PendingSeed {
             cursor: ledger.seed_cursor(),
             ledger,
@@ -1702,7 +1804,85 @@ impl FibProgrammer {
             advertisements: 0,
             failed: 0,
             first_error: None,
+            from_replica: false,
         });
+    }
+
+    /// Adopt the standby's replica at the route source's first connect
+    /// (`route-ledger-replica listen`). Same window as [`Self::set_seed`].
+    pub fn set_replica_adopter(&mut self, adopter: crate::fib::replica::Adopter) {
+        self.replica = Some(adopter);
+    }
+
+    /// [`FibProgrammerHandle::queue_adopt_replica`]. Once per process, at
+    /// the first connect: the adopter is taken whatever the outcome.
+    ///
+    /// Only into a mirror no route source has spoken to. A seed from the
+    /// start is this box's own table and fresher than any replica; routes
+    /// a session already sent are fresher still, and a seed may never
+    /// land over them (see [`SEED_CHUNK`]). The resolver's own routes
+    /// (`local-prefix`, `fallback-default`) are not route-source routes and
+    /// do not count.
+    fn adopt_replica(&mut self) -> AdoptOutcome {
+        let Some(adopter) = self.replica.take() else {
+            return AdoptOutcome::NotConfigured;
+        };
+        let refused = if self.seed_ever {
+            Some((
+                "seeded-at-start",
+                "this start seeded the route mirror from its own route ledger",
+            ))
+        } else if self.session_event_seen || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
+        {
+            Some((
+                "mirror-not-empty",
+                "the route source had already sent this process routes",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, detail)) = refused {
+            adopter.not_adopted(code, detail.into());
+            return AdoptOutcome::NotAdopted(code);
+        }
+        let ledger = match adopter.adopt() {
+            Ok(l) => l,
+            Err(r) => return AdoptOutcome::NotAdopted(r.code()),
+        };
+        // As a start reports its seed before handing it over, so a
+        // completeness check or a held GC that looks while it applies
+        // sees one.
+        if let Some(status) = &self.ledger_status {
+            let mut st = status.lock().expect("ledger status lock");
+            let max_age_secs = st.max_age_secs;
+            st.start = StartReport::Seeded;
+            st.seed = Some(SeedReport {
+                writer_version: ledger.meta.writer_version.clone(),
+                written_at_unix: ledger.meta.written_at_unix,
+                confirmed_at_unix: ledger.meta.confirmed_at_unix,
+                attested: ledger.attested,
+                max_age_secs,
+                counts: ledger.counts,
+                applied_at: None,
+                apply_took: None,
+                failed: 0,
+                unconfirmed: ledger.counts.advertisements(),
+                stream_started_at: None,
+                reconciled: None,
+                from_replica: true,
+            });
+        }
+        // Before the session's first UPDATE raises it, through the handle
+        // the second tier's gates read, as a start does before the route
+        // source can connect.
+        if let Some(h) = &self.feed_session {
+            h.mark_mirror_seeded();
+        }
+        self.set_seed(ledger);
+        if let Some(p) = self.seed.as_mut() {
+            p.from_replica = true;
+        }
+        AdoptOutcome::Adopted
     }
 
     /// Write each seeded FIB entry with its own syscall instead of in
@@ -2043,10 +2223,7 @@ impl FibProgrammer {
                 // already removed that peer's key here (review
                 // finding). Anything owed a repair counts as session
                 // state until the repair lands.
-                let any = self.replay != ReplayState::Complete
-                    || !self.recompute_owed.is_empty()
-                    || self.routes_by_peer.keys().any(|p| is_session_peer(*p));
-                let _ = reply.send(any);
+                let _ = reply.send(self.has_session_routes());
             }
             Command::SessionFamilies { reply } => {
                 // Early-exit per family: O(session peers), not O(routes),
@@ -2082,7 +2259,36 @@ impl FibProgrammer {
             } => {
                 let _ = reply.send(self.encode_ledger(identity, written_at_unix));
             }
+            Command::ReplicaSnapshot {
+                identity,
+                written_at_unix,
+                reply,
+            } => {
+                use crate::fib::replica::{NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED};
+                let r = if !self.has_session_routes() {
+                    Ok(Err(NOTHING_NO_ROUTES))
+                } else if self.unseen_session > 0 {
+                    Ok(Err(NOTHING_UNCONFIRMED))
+                } else {
+                    self.encode_ledger(identity, written_at_unix).map(Ok)
+                };
+                let _ = reply.send(r);
+            }
+            Command::AdoptReplica { reply } => {
+                let outcome = self.adopt_replica();
+                if let Some(r) = reply {
+                    let _ = r.send(outcome);
+                }
+            }
         }
+    }
+
+    /// Whether the mirror holds route-source state: see
+    /// [`Command::HasSessionRoutes`]'s arm.
+    fn has_session_routes(&self) -> bool {
+        self.replay != ReplayState::Complete
+            || !self.recompute_owed.is_empty()
+            || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
     }
 
     // --- Route ledger ---
@@ -2254,6 +2460,7 @@ impl FibProgrammer {
             );
         }
         let age = super::route_ledger::now_unix().saturating_sub(meta.written_at_unix);
+        let origin = if p.from_replica { "replica" } else { "ledger" };
         info!(
             prefixes_v4 = counts.v4.prefixes,
             prefixes_v6 = counts.v6.prefixes,
@@ -2262,9 +2469,11 @@ impl FibProgrammer {
             took_ms = took.as_millis() as u64,
             failed = p.failed,
             first_error = p.first_error.as_deref().unwrap_or(""),
+            origin,
             "route mirror seeded from the route ledger: forwarding on the previous process's \
-             table while the route source replays it; its re-advertisements confirm each \
-             route and its InitiationComplete removes what it no longer has"
+             table (or, for a replica, the primary's) while the route source replays it; its \
+             re-advertisements confirm each route and its InitiationComplete removes what it no \
+             longer has"
         );
         // The start recorded the max-age it judged the ledger against; the
         // programmer does not know it. Without a start's report (harnesses)
@@ -2310,7 +2519,8 @@ impl FibProgrammer {
         .field("age_secs", age)
         .field("writer_version", meta.writer_version.clone())
         .field("took_ms", took.as_millis() as u64)
-        .field("attested", attested);
+        .field("attested", attested)
+        .field("origin", origin);
         if p.failed > 0 {
             ev = ev.field("failed", p.failed);
         }
@@ -2331,6 +2541,7 @@ impl FibProgrammer {
                 unconfirmed: self.unseen_session,
                 stream_started_at: None,
                 reconciled: None,
+                from_replica: p.from_replica,
             });
         }
     }
@@ -2634,6 +2845,7 @@ impl FibProgrammer {
             counts,
             confirmed_at_unix,
             attested,
+            unconfirmed: self.unseen_session > 0,
             took: started.elapsed(),
         })
     }
@@ -3661,6 +3873,16 @@ impl FibProgrammer {
         event: RouteEvent,
         reply: oneshot::Sender<Result<(), ProgrammerError>>,
     ) {
+        // Whether a route source has spoken: the replica's adoption window
+        // ([`Self::adopt_replica`]). The resolver's own Add and Del are not
+        // a route source's; `Resync` and `InitiationComplete` only ever are.
+        self.session_event_seen |= match &event {
+            RouteEvent::PeerUp { .. } => false,
+            RouteEvent::Add { peer_id, .. }
+            | RouteEvent::Del { peer_id, .. }
+            | RouteEvent::PeerDown { peer_id } => is_session_peer(*peer_id),
+            RouteEvent::Resync | RouteEvent::InitiationComplete => true,
+        };
         let outcome = match event {
             RouteEvent::PeerUp { peer_id, .. } => {
                 // Informational. Per-peer state is initialized lazily

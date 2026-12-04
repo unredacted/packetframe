@@ -638,6 +638,15 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
         crate::feasibility::allowlist_from_config(&config),
     ));
 
+    // The exchange LANs (neigh-snoop's `ix-mode` bridges' v4 `prefix`
+    // lines), one object vpp-offload reads and the SIGHUP path republishes
+    // into, as for the allowlist: those lines are hot in neigh-snoop, and
+    // a range removed there must stop letting routes wait in vpp-offload.
+    #[cfg(feature = "vpp-offload")]
+    let ix_nets = std::sync::Arc::new(packetframe_common::fib::SharedPrefixes::new(
+        crate::feasibility::neigh_snoop_ix_nets_from_config(&config),
+    ));
+
     // Origin ASes for flow export's IPFIX records, published by the
     // FibProgrammer: built when flow export runs and fast-path learns
     // routes from BGP or BMP. With or without an IPFIX collector yet,
@@ -729,6 +738,10 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
                     Ok(lr) => m.set_local_routes(lr),
                     Err(e) => return Err(RunError::Startup(e)),
                 }
+                // The exchange LANs, from the snooper's `ix-mode` bridges:
+                // a route waiting only on members not heard from yet does
+                // not hold steering. Same edge as fast-path's ix-mode.
+                m.set_ix_nets(ix_nets.clone());
                 if let Some(c) = &completeness {
                     m.set_completeness(c.clone());
                 }
@@ -1048,6 +1061,8 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
         &module_gauges,
         #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
         &allowlist,
+        #[cfg(feature = "vpp-offload")]
+        &ix_nets,
     )
     .map_err(RunError::Runtime)?;
 
@@ -1287,6 +1302,7 @@ fn drive_signal_loop(
     module_gauges: &crate::metrics::ModuleGauges,
     #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
     allowlist: &packetframe_common::fib::SharedPrefixes,
+    #[cfg(feature = "vpp-offload")] ix_nets: &packetframe_common::fib::SharedPrefixes,
 ) -> Result<Termination, String> {
     use signal_hook::{
         consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2},
@@ -1314,6 +1330,8 @@ fn drive_signal_loop(
                         module_gauges,
                         #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
                         allowlist,
+                        #[cfg(feature = "vpp-offload")]
+                        ix_nets,
                     );
                     // Only when it actually published: a rejected
                     // reload refreshed nothing, and skipping the next
@@ -1363,6 +1381,7 @@ fn reconfigure_from_signal(
     module_gauges: &std::sync::Mutex<String>,
     #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
     allowlist: &packetframe_common::fib::SharedPrefixes,
+    #[cfg(feature = "vpp-offload")] ix_nets: &packetframe_common::fib::SharedPrefixes,
 ) -> Published {
     use packetframe_common::module::ModuleConfig;
 
@@ -1454,6 +1473,15 @@ fn reconfigure_from_signal(
     let allowlist_before = allowlist.get();
     #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
     allowlist.publish(crate::feasibility::allowlist_from_config(&new_config));
+    // The exchange LANs the same way, put back if neigh-snoop refuses the
+    // reload: vpp-offload must not let routes wait on ranges the snooper
+    // did not take.
+    #[cfg(feature = "vpp-offload")]
+    let ix_nets_before = ix_nets.get();
+    #[cfg(feature = "vpp-offload")]
+    ix_nets.publish(crate::feasibility::neigh_snoop_ix_nets_from_config(
+        &new_config,
+    ));
 
     let mut failures: Vec<String> = Vec::new();
     // Every one of these reaches the marker AND the event log: they are
@@ -1490,6 +1518,10 @@ fn reconfigure_from_signal(
                 #[cfg(any(feature = "vpp-offload", feature = "flow-export"))]
                 if name == "fast-path" {
                     allowlist.publish(allowlist_before.clone());
+                }
+                #[cfg(feature = "vpp-offload")]
+                if name == "neigh-snoop" {
+                    ix_nets.publish(ix_nets_before.clone());
                 }
             }
         }

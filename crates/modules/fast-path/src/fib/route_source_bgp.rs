@@ -1045,6 +1045,15 @@ impl BgpListener {
             .await
             .map_err(|e| RouteSourceError::recoverable(format!("send KEEPALIVE: {e}")))?;
 
+        // The session is up and none of its routes has been dispatched: a
+        // standby's first connect seeds from its replica here, ahead of
+        // them (`route-ledger-replica listen`; nothing otherwise). Here
+        // rather than at the first UPDATE, which FRR in restart mode holds
+        // back for `select-defer-time`: the seed forwards in the meantime.
+        if let Err(e) = self.prog_handle.queue_adopt_replica().await {
+            warn!(error = %e, "route-ledger replica adoption could not be queued");
+        }
+
         // Step 4: established. The connection splits three ways: the
         // reader frames messages and runs the hold timer, the liveness
         // thread sends the periodic KEEPALIVEs and watches for the peer
@@ -5024,6 +5033,7 @@ mod tests {
                 unconfirmed: 3,
                 stream_started_at: Some(Instant::now()),
                 reconciled: None,
+                from_replica: false,
             }
         }
 

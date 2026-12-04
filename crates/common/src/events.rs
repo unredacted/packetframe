@@ -161,6 +161,10 @@ pub mod kind {
     /// The set of named unresolvable routes changed (rate-limited at the
     /// source); `detail` "none" once it empties.
     pub const UNRESOLVABLE_ROUTES: &str = "unresolvable_routes";
+    /// The unresolvable IPv4 routes waiting aside on exchange members not
+    /// heard from yet changed (vpp-offload, rate-limited at the source):
+    /// `routes`, `nexthops`; `detail` "none" once nothing waits.
+    pub const IX_WAITING_ROUTES: &str = "ix_waiting_routes";
     /// A port's driver declined an RSS-action keep rule, so its keeps
     /// deliver to PF queue 0 (`port`, `detail` the driver's answer). Once
     /// per port per process.
@@ -243,6 +247,17 @@ pub mod kind {
     /// The route source's first completed initial dump after a seed
     /// garbage-collected what it did not re-advertise.
     pub const ROUTE_LEDGER_RECONCILED: &str = "route_ledger_reconciled";
+    /// `route-ledger-replica push`: the standby accepted a push (`ok`
+    /// true) or a push failed (`ok` false, `reason`). Only on a change:
+    /// the first push, the first failure, the first success after one.
+    pub const ROUTE_LEDGER_REPLICA_PUSH: &str = "route_ledger_replica_push";
+    /// `route-ledger-replica listen`: a push was kept (`ok` true) or
+    /// rejected (`ok` false, `reason`). Only on a change, as above.
+    pub const ROUTE_LEDGER_REPLICA_RECEIVE: &str = "route_ledger_replica_receive";
+    /// `route-ledger-replica listen`: the route source connected for the
+    /// first time to an empty mirror, and the replica was adopted as the
+    /// seed (`adopted` true) or not (`reason`). Once per process.
+    pub const ROUTE_LEDGER_REPLICA_ADOPTION: &str = "route_ledger_replica_adoption";
     /// The route source's End-of-RIB arrived over routes from before its
     /// session (`over`: `seed` for an unreconciled route-ledger seed,
     /// `earlier-session` after a reconnect) while the FRR authority did

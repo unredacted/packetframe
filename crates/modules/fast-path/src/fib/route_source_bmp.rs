@@ -709,6 +709,12 @@ impl BmpStation {
         match msg.message_body {
             BmpMessageBody::InitiationMessage(_) => {
                 info!("BMP INITIATION received from bird");
+                // A standby's first connect seeds from its replica here,
+                // ahead of the stream's routes (`route-ledger-replica
+                // listen`; nothing otherwise).
+                if let Err(e) = self.prog_handle.queue_adopt_replica().await {
+                    warn!(error = %e, "route-ledger replica adoption could not be queued");
+                }
             }
             BmpMessageBody::TerminationMessage(_) => {
                 info!("BMP TERMINATION received from bird");

@@ -64,6 +64,7 @@ module neigh-snoop
   coverage-interval 60s                                 # hot
   frr-gate v4 IX-RESOLVED-NH v6 IX-RESOLVED-NH6         # presence/names RESTART-ONLY
   rs-coverage-interval 300s                             # hot
+  rearm-failed 3600s                                    # hot; off unless set
 ```
 
 - `bridge` is the directive (not `interface`, which is guard's; the
@@ -83,8 +84,8 @@ module neigh-snoop
   on two lines; a peer outside every prefix of its bridge; more peer
   addresses than `table-max`; a repeated singleton; `persist-dir`
   equal to the global `state-dir`; `route-server` without `frr-gate`;
-  a `/0` prefix; and, last, a neigh-snoop section without a fast-path
-  section.
+  `rearm-failed` with no `ix-mode` bridge; a `/0` prefix; and, last,
+  a neigh-snoop section without a fast-path section.
 - Adding or removing the module section is restart-only (the daemon
   cannot construct modules after startup). Restart is the usual dance:
   stop → `packetframe detach` → start.
@@ -112,6 +113,10 @@ module neigh-snoop
 7. Add `peer … route-server` lines. Watch `rs_demoted_prefixes` fall
    over the first day; that number is the real cost of passive
    learning, in prefixes.
+8. Optionally, once `ix-mode` is on and `mcast_resolicit` reads 0 on
+   the bridge, add `rearm-failed 3600s` (SIGHUP) and run T9. Read
+   "Re-arming failed neighbours" first: it changes how long the gate
+   keeps a peer that never answers.
 
 ## Counters and gauges
 
@@ -130,9 +135,14 @@ All labelled `module="neigh-snoop",iface="<bridge>"`:
   our MAC; **this is the real number**), `requested` (diagnostic),
   `unconfirmed`, `failed`, `overridden`, `skipped_same_mac`,
   `skipped_permanent`, `skipped_noarp`, `skipped_holddown`,
-  `skipped_unknown_state`, `mac_conflict`.
+  `skipped_unknown_state`, `mac_conflict`, `skipped_kernel_mac` (a
+  seed from a persisted entry not yet heard, or a re-arm, found the
+  kernel holding another MAC in STALE and left it).
 - `seed_total{outcome}` — `requested`, `confirmed`, `expired`,
-  `bad_entry`.
+  `bad_entry`, `replaced` (a persisted MAC a live sighting replaced
+  before anything else was heard from that address).
+- `rearm_total{outcome}` — `requested`, `confirmed`, `unconfirmed`,
+  `failed`, `too_old`, `exhausted`; see "Re-arming failed neighbours".
 - `persist_total{outcome}`, `link_events_total{kind}` (`up`, `down`,
   `recreated`), `socket_errors_total`,
   `frames_outgoing_dropped_total`, `frames_backpressure_dropped_total`.
@@ -172,7 +182,10 @@ Attribution notes:
   overwritten. Such a write changes nothing and so counts
   `unconfirmed`; the next sighting decides again on the row the
   kernel's next notification or re-read brings. Only a STALE row with
-  another MAC is replaced.
+  another MAC is replaced, and only with a MAC heard since this start:
+  a persisted entry nobody has repeated yet, and a re-arm, fill an
+  absent or unresolved row and nothing else (`skipped_kernel_mac`),
+  since whatever the kernel learned since the start is newer.
 - `frames_outgoing_dropped_total` should be zero. Non-zero means the
   socket filter is not attached.
 - `recreated` link events during a provision or BGP upload are normal;
@@ -247,6 +260,137 @@ Every BGP upload restarts bgpd and toggles the IX bridge, which
 flushes the kernel neighbour table; expect a `recreated`/`down`/`up`
 sequence, a re-seed, and a gate refill after each one.
 
+## Re-arming failed neighbours (`rearm-failed`)
+
+### What already happens at start, and the gap
+
+At start, and whenever a bridge comes back, every persisted entry heard
+within `seed-max-age` is installed `NUD_STALE` with its cached MAC
+(counted in `seed_total`), so the FIB, fast-path's resolver and VPP
+resolve those next hops at once. Entries older than `seed-max-age` are
+dropped at load (`seed_total{outcome="expired"}`). A seed from the file
+only fills a row the kernel holds absent, INCOMPLETE or FAILED until the
+address is heard live: a MAC the kernel learned since boot is newer than
+the file (`skipped_kernel_mac`).
+
+The gap is what follows the seed. A STALE entry the kernel uses goes
+DELAY, then PROBE, and is confirmed by unicast probes to the cached MAC.
+If those probes go unanswered, the entry goes FAILED. That happens when
+the fabric path is not forwarding yet: ports still settling after a
+boot, VPP taking its ports over, or a member port bouncing under a
+bridge that keeps carrier through another member (which flushes nothing
+and so re-seeds nothing). On a fabric that drops our broadcasts, nothing
+then repairs the entry until that peer ARPs or solicits on its own, and
+some routers do that only every tens of minutes. Every route via it
+stays unresolvable for that long, VPP's verify included. On the
+reference deployment, route-server routes via one such next hop stayed
+unresolvable for over 40 minutes after a reboot, with its MAC in the
+persisted cache the whole time.
+
+### What `rearm-failed <N>s` does
+
+On `ix-mode` bridges only, when the kernel reports a learned address
+INCOMPLETE or FAILED, the learned MAC is installed STALE again. It is
+the same write a seed makes, through the same paced installer and the
+same dispatch-time decision:
+
+- **Age.** Only if the address was heard within `N`, measured from the
+  entry's persisted `last_seen`, so time spent down counts against it.
+  An older failure counts `too_old` (once per episode) and is left to
+  the next sighting. Recommended: `3600s`. Bounds: 60s to 86400s.
+- **Budget.** At most six re-arms per address per episode, at 0, 30,
+  90, 210, 450 and 930 s after the first failure: about fifteen minutes
+  of cover. A failure inside a gap waits for the gap to end, and is
+  re-armed then if the kernel still holds the address unresolved or not
+  at all. A re-arm write the kernel refuses or never echoes waits the
+  same way. A spent budget counts `exhausted` (once per episode).
+- **Reload.** A SIGHUP that adds `rearm-failed` or raises `N` looks at
+  every learned address the kernel already holds INCOMPLETE or FAILED,
+  since those failures are not reported again. A spent budget stays
+  spent.
+- **Episodes.** An episode ends when the peer is heard (any admitted
+  frame) or the kernel confirms the entry (REACHABLE). A bring-up starts
+  every address afresh, since its seed covers all of them.
+- **Never over a fresher binding.** A re-arm only fills an absent or
+  unresolved row. A MAC the kernel holds REACHABLE, DELAY, PROBE,
+  PERMANENT or NOARP is never touched, and a STALE row holding another
+  MAC is left too (`skipped_kernel_mac`).
+- **Live snooping wins.** A frame from the address with a new MAC
+  replaces the table entry by the usual rules, and turns a re-arm still
+  queued for it into an ordinary install. If the entry came from
+  the persisted file and had not been heard yet, that counts
+  `seed_total{outcome="replaced"}` and is logged with both MACs
+  (`learned MAC changed`, `from_persisted=true`). A later re-arm uses
+  the MAC heard last.
+- **It never transmits.** The module writes neighbour entries and
+  nothing else. What follows a re-arm is the kernel's own unicast
+  confirmation (below).
+
+The `snoop:<br>` row reads, for example, `812 entries; seeded 790 (3 too
+old, 2 replaced live); re-armed 4 (1 too old, 0 spent)`. Each re-arm
+logs `kernel failed a learned neighbour; re-armed as STALE with the
+learned MAC` with the attempt number and how long ago the address was
+heard (the first 20 per bridge at INFO, then DEBUG).
+
+### What the kernel sends after a seed or a re-arm
+
+Nothing until the entry is used. Then, on 5.15 and later
+(`neigh_timer_handler`, `arp_solicit`, `ndisc_solicit`): DELAY for
+`delay_first_probe_time` (5 s), then PROBE sends `ucast_probes` (3)
+unicast ARP requests or neighbour solicitations to the held MAC,
+`retrans_time` (1 s) apart, then `mcast_resolicit` multicast re-probes
+(default **0**), then FAILED. So a used STALE entry is confirmed or
+failed by unicast only, which the fabric permits. What broadcasts is a
+FAILED or absent entry that traffic hits: it goes INCOMPLETE and sends
+`mcast_probes` broadcast ARP or multicast NS, which the fabric drops. A
+re-arm turns that state back into STALE, so it can only remove
+broadcasts, never add one. The netns suite checks this end to end on
+CI's 5.15 and 6.6 kernels (`a_used_stale_entry_is_probed_unicast_only`).
+Check the bridge's setting before enabling:
+
+```
+sysctl net.ipv4.neigh.<br>.mcast_resolicit net.ipv6.neigh.<br>.mcast_resolicit
+```
+
+Both must be 0. A non-zero value makes every unanswered PROBE end in
+that many broadcasts, for seeds as much as for re-arms.
+
+### Risks, and why it is off by default
+
+- **A peer whose MAC changed while we were down.** We re-arm the old
+  MAC, its unicast probes go unanswered, and the entry fails again,
+  until the budget is spent or the peer speaks. A router that comes up
+  with a new MAC resolves its BGP neighbours by broadcast, so it is
+  usually heard within minutes. Bounded by the age limit and the budget.
+- **A peer that left the exchange.** Its sessions are down, so no route
+  uses it, nothing probes its entry, and it never fails: no re-arm
+  arises. If something does use it, the age limit and the budget bound
+  the cost.
+- **The FRR gate.** The gate lists an address while the kernel holds a
+  MAC for it REACHABLE, STALE, DELAY or PROBE, and removes it only after
+  `remove-after` (default 180 s) of continuous FAILED or absent. A
+  re-armed entry is listed again at once. So for a peer that really does
+  not answer, its IX routes are preferred over transit again with each
+  re-arm, and it leaves the lists for good `remove-after` after the last
+  one: with the defaults about eighteen minutes after the first failure
+  (930 s + 180 s) instead of three. Two of the episode's gaps are longer
+  than 180 s, so in between it can leave the lists and come back at most
+  twice, each a re-evaluation of the routes via it. With `remove-after` at 120 s or more, the first
+  three re-arms never let it leave. For a peer that answers once the
+  path is back, which is the case this exists for, the route-server
+  routes via it stay preferred instead of falling to transit until it
+  next speaks.
+- **VPP and fast-path.** Both mirror the kernel's neighbour table, so a
+  re-armed next hop resolves for them as soon as the entry is STALE, as
+  a seeded one does. Their traffic does not pass through the kernel's
+  neighbour code, so an entry only they forward through stays STALE
+  until the kernel itself sends to it.
+
+It is off by default because it changes the gate's timing for a peer
+that never answers, from `remove-after` to about eighteen minutes. Turn
+it on where that is worth the steering time it saves after every
+reboot, which is the case on an IX router with VPP offload.
+
 ## Acceptance tests
 
 Run as root on the router. Placeholders: `<br>` the bridge, `<peer>` a
@@ -288,6 +432,12 @@ session has never been up from their side).
   must follow within seconds and the `netlink` row must clear; then
   `participant_addresses{state="resolved"}` must agree with what
   `ip neigh show dev <br>` holds for learned addresses.
+- **T9 re-arm (with `rearm-failed`).** Pick a learned participant with
+  no session of ours. `ip neigh replace <ip> dev <br> nud failed`: the
+  entry must return `STALE` with the learned MAC within a second or two,
+  `rearm_total{outcome="confirmed"}` must move, and T3's capture must
+  stay empty. Fail it again at once: it stays FAILED until 30 s after
+  the first re-arm.
 
 ## Triage by symptom
 
@@ -380,6 +530,17 @@ session has never been up from their side).
   counted `install_total{outcome="confirmed"}` if its echo arrived in
   that window and `unconfirmed` if not. The installer moves to a fresh
   connection.
+- **`rearm_total{outcome="exhausted"}` climbing on one bridge**: the
+  kernel keeps failing addresses whose MAC we hold and that do not
+  answer unicast probes. Either the fabric path is still down (check
+  the member ports, not just the bridge, which keeps carrier through
+  any one of them), or those peers' MACs changed while we were not
+  listening and they have not spoken since. Both end when the peer is
+  heard.
+- **`snoop:<br>` row reads `re-armed 0 (N too old, …)`**: the failed
+  addresses were last heard longer ago than `rearm-failed`. Expected
+  after a long outage; raise the limit only if those peers are known
+  to keep their MACs.
 - **`evictions` non-zero**: raise `table-max`.
 - **Persisted table ignored at start ("file is for bridge …")**: a
   JSON file was copied between bridges; delete it.

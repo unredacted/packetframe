@@ -28,6 +28,9 @@ libc.workspace = true
 bgpkit-parser.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
+# `route-ledger-replica`'s push MAC (fib/replica.rs).
+hmac.workspace = true
+sha2.workspace = true
 
 # aya (userspace) is Linux-only (uses netlink, SYS_bpf, etc.); the
 # loader implementation is cfg-gated accordingly. Non-Linux builds

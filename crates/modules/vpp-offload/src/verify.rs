@@ -297,6 +297,14 @@ pub struct VerifyOutcome {
     /// engine ([`crate::engine::ConvergenceEngine::unresolvable_named`]),
     /// which alone holds the mapping. Empty when `unresolvable` is 0.
     pub unresolvable_named: Vec<String>,
+    /// Unresolvable routes waiting aside on exchange members not heard
+    /// from yet ([`crate::engine::ConvergenceEngine::ix_waiting`]): left
+    /// out of `unresolvable` by the engine, so they fail nothing. Said in
+    /// the summary because they are missing from VPP all the same.
+    pub ix_waiting: u64,
+    /// The next hops those wait on, filled by the engine
+    /// ([`crate::engine::ConvergenceEngine::ix_waiting_named`]).
+    pub ix_waiting_named: Vec<String>,
     /// Routes held back by capacity. Degraded but *known*, and
     /// deliberately NOT a verify failure: withholding is the designed
     /// response to a table that outgrew its heap, and failing verify
@@ -575,6 +583,12 @@ impl VerifyOutcome {
             s.push_str(&format!(
                 ", {} kernel-delivered prefix(es) without a steer-exempt",
                 self.unexempted_local
+            ));
+        }
+        if self.ix_waiting > 0 {
+            s.push_str(&format!(
+                ", {}",
+                ix_waiting_clause(self.ix_waiting, &self.ix_waiting_named)
             ));
         }
         if self.sampled == 0 {
@@ -945,6 +959,17 @@ pub fn verify_inbound(
         }
     }
     Ok(out)
+}
+
+/// How every surface says the routes waiting on exchange members:
+/// `"N waiting on IX next hops not yet heard (a; b; +K more); out of VPP,
+/// their steered traffic follows the default route"`.
+pub fn ix_waiting_clause(routes: u64, named: &[String]) -> String {
+    format!(
+        "{routes} waiting on IX next hops not yet heard{}; out of VPP, their steered traffic \
+         follows the default route",
+        named_in_parens(named)
+    )
 }
 
 /// `" (a; b; +K more)"` for named unresolvable routes, nothing for none.
