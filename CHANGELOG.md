@@ -28,7 +28,26 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.8] - UNRELEASED
+## [0.6.8] - 2026-12-04
+
+A point release on 0.6.7, about the first minutes after a reboot or a failover. An HA standby can now hold a recent copy of its primary's route ledger, pushed every few minutes over an authenticated connection, and seed from it the moment its route source connects, instead of loading the table cold. Routes through exchange members not heard from yet no longer hold a fresh VPP's first steer, and a member port that is administratively down no longer fails vpp-offload's start. Link-local destinations go to the kernel before the FIB. A 0.6.7 config and route ledger carry over unchanged.
+
+### Upgrading from 0.6.7
+
+1. Install the 0.6.8 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, with or without vpp-offload, as for 0.6.7. VPP, its steering and its routes stay up.
+
+- **New default on exchange LANs: `unresolvable-ix withhold`.** Where a neigh-snoop `ix-mode` bridge declares a v4 `prefix`, an unresolvable IPv4 route whose every next hop is a member not heard from yet waits out of VPP while VPP holds a default route, and its steered traffic follows that default until the member is heard. Set `unresolvable-ix block` for 0.6.7's behaviour. Without an `ix-mode` bridge nothing changes. [#456](https://github.com/unredacted/packetframe/pull/456)
+- **The VPP sampler plugin needs VPP 26.10.** The plugin in the arm64 .deb and tarball is built against 26.10's headers, and a VPP of another release will not load it. Only flow export uses it. [#463](https://github.com/unredacted/packetframe/pull/463)
+- **A `route-ledger-replica` key must sit where only root can change it:** the file mode 0600 and owned by root, and every directory above it not writable by group or others. On a system where `/etc` is group-writable, keep the key elsewhere. [#458](https://github.com/unredacted/packetframe/pull/458)
+- **Rolling back to 0.6.7:** remove `route-ledger-replica`, `unresolvable-ix` and `rearm-failed` lines first; 0.6.7 refuses them.
+
+### Highlights
+
+- **An HA standby takes over with its primary's table.** With `route-ledger-replica`, the box with a table pushes its route ledger to the standby every few minutes and at a clean stop, authenticated with HMAC-SHA256. The standby keeps the newest push that passes every seed check, and seeds from it when its route source first connects, so its fast path forwards on the table at once and an attested replica opens a fresh VPP's seeded door. Off by default. [#458](https://github.com/unredacted/packetframe/pull/458)
+- **Exchange members not heard from yet no longer hold the first steer.** Their routes wait out of VPP while it holds a default route, and join when the member is heard. [#456](https://github.com/unredacted/packetframe/pull/456) neigh-snoop can also put a learned MAC back after the kernel fails it on an exchange LAN (`rearm-failed`, opt-in). [#457](https://github.com/unredacted/packetframe/pull/457)
+- **An admin-down member port no longer fails vpp-offload's start.** It waits, and joins steering without a restart when it comes up. [#459](https://github.com/unredacted/packetframe/pull/459)
+- **Link-local destinations go to the kernel before the FIB**, so replies on a VTI's or an HA link's link-local subnet no longer leave through a WAN port. [#462](https://github.com/unredacted/packetframe/pull/462)
 
 ### Changes
 
@@ -52,6 +71,35 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **flow-export**
 
 - The VPP sampler plugin builds on upstream vpp-plugin-rs again, plus the one VPP 26.10 change upstream does not have yet, and so builds against VPP 26.10 only. Its build no longer notices a change of VPP headers: after installing another VPP, run `cargo clean` before rebuilding it. [#463](https://github.com/unredacted/packetframe/pull/463)
+
+**Build and CI**
+
+- Rust 1.100.1 [#461](https://github.com/unredacted/packetframe/pull/461); anyhow 1.0.105 and clap 4.6.10 [#460](https://github.com/unredacted/packetframe/pull/460).
+
+### Known limitations
+
+- A standby adopts a replica only at its route source's first connect in a process, and only into an empty mirror. A second takeover in the same process loads as a reconnect does; a restart clears this.
+- The replica is authenticated, not encrypted: it carries the routing table the box forwards on. The key is a shared secret on both boxes, re-read at every push, so rotating it needs no restart but pushes fail until both hold the new one.
+- `unresolvable-ix withhold` sends steered traffic for a withheld prefix along VPP's default route until the member is heard, not along the kernel's path.
+- A port that comes up after the start is planned into steering with every other port's state as it is then; steering on such a port has been exercised with routes but without traffic through it.
+- `rearm-failed` never transmits: a member that never answers keeps returning to the `frr-gate` lists for about fifteen minutes. 0.6.7's other limitations still apply.
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.8/packetframe_0.6.8_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.8/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.8_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.7...v0.6.8
 
 ## [0.6.7] - 2026-11-30
 
