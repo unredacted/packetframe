@@ -294,10 +294,11 @@ fast-path accepts, never one it refused.
     `rust-toolchain.toml` names.
   - Run `cargo build --release --locked` in
     `crates/vpp-plugins/pf-sampler`. The build takes the version it
-    requires from those headers, and rebuilds when they change.
-  - The pinned `vpp-plugin` fork builds against the VPP releases its
-    pin comment in `crates/vpp-plugins/pf-sampler/Cargo.toml` names.
-    A release that changes the headers it uses needs the fork adapted
+    requires from those headers. It does not notice when they change,
+    so after installing another VPP run `cargo clean` there first.
+  - `vpp-plugin` supports one VPP release at a time, the one the pin
+    comment in `crates/vpp-plugins/pf-sampler/Cargo.toml` names. A
+    release that changes the headers it uses needs that pin moved
     first, as 26.10 did.
   - Install `target/release/libpf_sampler.so` as the packaged plugin's
     path above, then restart VPP: it reads that directory only at

@@ -16,16 +16,15 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-# Our fork: the fixes this plugin needs, upstream's as PRs (VPP 26.06, the
-# baseline node variant, the x4 feature-next fix, version_required:
-# rshearman/vpp-plugin-rs#11-#14) and the fork's own (VPP_BUILD_VER read
-# past a line marker, SwIfIndex Display, the WARNING severity, a build
-# script that reruns when the VPP headers it compiled against change,
-# 26.10's chain-length slow path, so it builds against 26.06 and 26.10, and
-# node functions registered only for the march variants each VPP defines,
-# so it builds on x86 against 26.06 and later).
-# Pinned by commit; the tag pf/2026-11-19.3 keeps it reachable.
-vpp-plugin = { git = "https://github.com/unredacted/vpp-plugin-rs", rev = "51d531dfc17ecd93611d61749ef71b9fb11d869f", features = ["process-node"] }
+# Our fork, which is upstream main (c2d822a) plus one commit that moves
+# it to VPP 26.10 (26.10's four-argument
+# vlib_buffer_length_in_chain_slow_path), offered upstream as
+# rshearman/vpp-plugin-rs#28. Everything else the fork once
+# carried is upstream now. Once that lands, pin upstream instead.
+# vpp-plugin supports one VPP release at a time: this pin builds
+# against 26.10 only. Pinned by commit; the tag pf/2026-12-03 keeps it
+# reachable.
+vpp-plugin = { git = "https://github.com/unredacted/vpp-plugin-rs", rev = "6f58a7cec64dc392255be08246c24ee05a61cbf9", features = ["process-node"] }
 packetframe-sampler-core = { path = "../pf-sampler-core" }
 packetframe-sampler-shm = { path = "../../sampler-shm" }
 arrayvec = "0.7.6"
