@@ -55,8 +55,8 @@ use network_types::{
 };
 
 use crate::datapath::{
-    bump_match_subset, decrement_ipv4_ttl, decrement_ipv6_hop_limit, icmpv6_type, mss_clamp_tcp,
-    tcp_syn_flag_set,
+    bump_match_subset, decrement_ipv4_ttl, decrement_ipv6_hop_limit, icmpv6_type,
+    is_link_local_v4, is_link_local_v6, mss_clamp_tcp, tcp_syn_flag_set,
 };
 use crate::maps::{
     bump, stats_base, StatIdx, StatsPtr, ALLOW_V4, ALLOW_V6, BLOCK_V4, BLOCK_V6, CFG,
@@ -276,6 +276,11 @@ fn tc_handle_ipv4(
         bump(stats, StatIdx::BogonDropped);
         return Ok(TC_ACT_SHOT as i32);
     }
+    // Link-local destinations: see main.rs handle_ipv4.
+    if is_link_local_v4(&dst_bytes) {
+        bump(stats, StatIdx::PassLinkLocal);
+        return Ok(TC_ACT_OK as i32);
+    }
     if dry_run {
         bump(stats, StatIdx::FwdDryRun);
         return Ok(TC_ACT_OK as i32);
@@ -364,6 +369,11 @@ fn tc_handle_ipv6(
     if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V6.get(&dst_key).is_some() {
         bump(stats, StatIdx::BogonDropped);
         return Ok(TC_ACT_SHOT as i32);
+    }
+    // Link-local destinations: see main.rs handle_ipv4.
+    if is_link_local_v6(&dst_bytes) {
+        bump(stats, StatIdx::PassLinkLocal);
+        return Ok(TC_ACT_OK as i32);
     }
     if dry_run {
         bump(stats, StatIdx::FwdDryRun);

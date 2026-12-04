@@ -277,12 +277,20 @@ pub enum StatIdx {
     /// Of `sample_selected`, the ones `SAMPLES` had no room for (the
     /// reader is behind): samples the reader never saw.
     SampleEmitFailed = 54,
+    // --- Link-local destinations. Append-only. --------------------------
+    /// Allowlist-matched frame addressed to the router whose destination
+    /// is link-local (169.254.0.0/16, fe80::/10), handed to the kernel
+    /// before the FIB lookup. The FIB never holds these, so its default
+    /// would otherwise send them out a WAN port; the kernel delivers them
+    /// through the device that owns them (a VTI, an HA link). Climbs with
+    /// traffic to such devices from fast-path ports; zero elsewhere.
+    PassLinkLocal = 55,
 }
 
 /// Total counter count. Sizes the `[u64; N]` value of the single-entry
 /// `STATS` per-CPU map. New counters bump this; dashboards keying on
 /// indices keep working.
-pub const STATS_COUNT: u32 = 55;
+pub const STATS_COUNT: u32 = 56;
 
 /// `STATS_COUNT` as usize, for the array-of-counters value type.
 pub const STATS_COUNT_USIZE: usize = STATS_COUNT as usize;

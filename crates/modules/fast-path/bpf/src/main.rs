@@ -38,7 +38,7 @@ mod tc;
 
 use datapath::{
     bump_match_subset, bytes_to_u32x4, decrement_ipv4_ttl, decrement_ipv6_hop_limit, icmpv6_type,
-    l4_ports,
+    is_link_local_v4, is_link_local_v6, l4_ports,
 };
 use maps::{
     bump, stats_base, RxMacKey, StatIdx, StatsPtr, ALLOW_V4, ALLOW_V6, BLOCK_V4, BLOCK_V6, CFG,
@@ -327,6 +327,14 @@ fn handle_ipv4(
         return Ok(xdp_action::XDP_DROP);
     }
 
+    // Link-local destinations go to the kernel: the FIB never holds
+    // them, so its default would send them out a WAN port. After the
+    // block-prefix drop, so an operator's explicit block still wins.
+    if is_link_local_v4(&dst_bytes) {
+        bump(stats, StatIdx::PassLinkLocal);
+        return Ok(xdp_action::XDP_PASS);
+    }
+
     if dry_run {
         bump(stats, StatIdx::FwdDryRun);
         return Ok(xdp_action::XDP_PASS);
@@ -539,6 +547,12 @@ fn handle_ipv6(
     if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V6.get(&dst_key).is_some() {
         bump(stats, StatIdx::BogonDropped);
         return Ok(xdp_action::XDP_DROP);
+    }
+
+    // See handle_ipv4.
+    if is_link_local_v6(&dst_bytes) {
+        bump(stats, StatIdx::PassLinkLocal);
+        return Ok(xdp_action::XDP_PASS);
     }
 
     if dry_run {

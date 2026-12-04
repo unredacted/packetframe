@@ -51,6 +51,28 @@ pub fn decrement_ipv6_hop_limit(ip: *mut Ipv6Hdr) {
     }
 }
 
+// --- Link-local destinations --------------------------------------------
+
+/// IPv4 link-local, 169.254.0.0/16 (RFC 3927).
+///
+/// No route source delivers link-local (FRR's zebra never redistributes
+/// it), so in packetframe-fib mode a link-local destination the kernel
+/// reaches through a device the fast path does not own, such as a VTI's
+/// /30 or an HA interconnect, matches only a covering default and would
+/// be redirected out a WAN port that cannot deliver it. Both datapaths
+/// hand such frames to the kernel, in either forwarding mode: no
+/// fast-path port is where a link-local address lives off-box.
+#[inline(always)]
+pub fn is_link_local_v4(dst: &[u8; 4]) -> bool {
+    dst[0] == 169 && dst[1] == 254
+}
+
+/// IPv6 link-local, fe80::/10. Same reasoning as [`is_link_local_v4`].
+#[inline(always)]
+pub fn is_link_local_v6(dst: &[u8; 16]) -> bool {
+    dst[0] == 0xfe && dst[1] & 0xc0 == 0x80
+}
+
 // --- Bounds-checked packet readers ---------------------------------------
 
 /// Read sport/dport from the L4 header at `offset`. Returns raw BE
