@@ -144,6 +144,17 @@ pub struct IntegritySnapshot {
     /// Not an `error`: nothing failed to be read, and the remedy is in
     /// the operator's BGP configuration rather than in this checker.
     pub revoked: Option<packetframe_common::fib::Revocation>,
+    /// When the most recent readable check found declared upstreams still
+    /// loading and nothing else wrong
+    /// (`packetframe_common::fib::TableCompleteness::loading_only`), or
+    /// `None`. Only the FRR authority sets it.
+    ///
+    /// The row's one way to tell that revocation from the rest. Both read
+    /// as `Ineligible`, but vpp-offload's seeded fresh door lets a fresh
+    /// VPP over a whole route-ledger seed steer through this one, so a row
+    /// saying "a steer would be refused" over it predicted a refusal the
+    /// gate does not make.
+    pub loading_at: Option<Instant>,
     /// Why the most recent run could not complete. Cleared at the start
     /// of every run, so it always describes `last_run` and never an
     /// older one.
@@ -276,6 +287,10 @@ pub enum IntegrityPosture {
         /// it to predict the gate correctly, and a message cannot be
         /// turned back into the verdict it describes.
         revoked: Option<packetframe_common::fib::Revocation>,
+        /// `revoked` is upstreams still loading and nothing else, read
+        /// within `STEER_MAX_REPORT_AGE`: the window vpp-offload's seeded
+        /// fresh door ages the same reading by.
+        loading_only: bool,
     },
     /// The snapshot was being written at the instant status sampled it.
     ///
@@ -314,6 +329,11 @@ impl IntegrityPosture {
             error: snap.last_error.clone(),
             authority: snap.authority,
             revoked: snap.revoked.clone(),
+            loading_only: snap.revoked.is_some()
+                && snap.loading_at.is_some_and(|at| {
+                    now.saturating_duration_since(at)
+                        <= packetframe_common::fib::STEER_MAX_REPORT_AGE
+                }),
         }
     }
 
@@ -348,12 +368,14 @@ impl IntegrityPosture {
                 error,
                 authority,
                 revoked,
+                loading_only,
             } => Self::checked_health(
                 *run_age,
                 sample.as_ref(),
                 error.as_deref(),
                 *authority,
                 revoked.as_ref(),
+                *loading_only,
             ),
         };
         SubsystemHealth {
@@ -384,6 +406,7 @@ impl IntegrityPosture {
         error: Option<&str>,
         authority: Option<&'static str>,
         revoked: Option<&packetframe_common::fib::Revocation>,
+        loading_only: bool,
     ) -> (HealthState, String) {
         use crate::health_text::{age, brief};
         let mut state = HealthState::Healthy;
@@ -393,12 +416,25 @@ impl IntegrityPosture {
         // qualifying it: the counts can agree perfectly while the mirror
         // is ineligible, and a row that led with them would describe an
         // authority that is refusing every steer.
+        //
+        // Upstreams still loading is the one revocation a steer can pass:
+        // vpp-offload's seeded fresh door lets a fresh VPP over a whole
+        // route-ledger seed through it. "Would be refused" there predicted
+        // a refusal the gate does not make, so it gets its own words.
         if let Some(r) = revoked {
             state = state.worse_of(HealthState::Degraded);
-            clauses.push(format!(
-                "DISQUALIFIED: {}; a steer would be refused until a clean check agrees",
-                brief(r.describe())
-            ));
+            clauses.push(if loading_only {
+                format!(
+                    "upstreams loading: {}; a steer waits unless a fresh VPP takes the \
+                     seeded door",
+                    brief(r.describe())
+                )
+            } else {
+                format!(
+                    "DISQUALIFIED: {}; a steer would be refused until a clean check agrees",
+                    brief(r.describe())
+                )
+            });
         }
 
         match sample {
@@ -551,6 +587,7 @@ mod tests {
             authority: Some("bird"),
             revoked: None,
             upstreams: None,
+            loading_at: None,
         }
     }
 
@@ -818,6 +855,7 @@ mod tests {
             authority: None,
             revoked: None,
             upstreams: None,
+            loading_at: None,
         };
         let h = IntegrityPosture::observe(&snap, at + Duration::from_secs(4)).subsystem_health();
         assert_eq!(h.state, HealthState::Degraded);
@@ -846,6 +884,7 @@ mod tests {
             authority: Some("bird"),
             revoked: None,
             upstreams: None,
+            loading_at: None,
         };
         let p = IntegrityPosture::observe(&snap, compared_at + Duration::from_secs(305));
         match &p {
@@ -975,6 +1014,95 @@ mod tests {
         // The counts are still shown — an operator watching the mirror
         // refill needs them, and hiding them was never the fix.
         assert!(msg.contains("69155"), "{msg}");
+    }
+
+    /// Upstreams loading and nothing else is the one revocation
+    /// vpp-offload's seeded fresh door lets a steer through, so its row
+    /// must not predict a refusal. Aged as the door ages it: a loading
+    /// reading older than `STEER_MAX_REPORT_AGE` no longer opens the door,
+    /// and the row goes back to DISQUALIFIED.
+    #[test]
+    fn a_loading_only_revocation_does_not_predict_a_refusal() {
+        use packetframe_common::fib::{Revocation, STEER_MAX_REPORT_AGE};
+        let at = t0();
+        let mut snap = clean_run(at, 1_070_000, 1_366_000, drift(0.27, 0.01));
+        snap.authority = Some("FRR");
+        snap.revoked = Some(Revocation::UpstreamNotReady(
+            "upstream 192.0.2.1 is Established but has not sent End-of-RIB for ipv4 on this \
+             session — its table is still filling, so a count taken now describes a partial RIB"
+                .into(),
+        ));
+        snap.loading_at = Some(at);
+
+        let row = IntegrityPosture::observe(&snap, at + Duration::from_secs(15)).subsystem_health();
+        let msg = row.message.expect("a message");
+        assert_eq!(
+            row.state,
+            HealthState::Degraded,
+            "loading is still not converged"
+        );
+        assert!(
+            msg.starts_with(
+                "upstreams loading: upstream 192.0.2.1 is Established but has not sent \
+                 End-of-RIB for ipv4 on this session; a steer waits unless a fresh VPP takes \
+                 the seeded door"
+            ),
+            "{msg}"
+        );
+        assert!(!msg.contains("DISQUALIFIED"), "{msg}");
+        assert!(!msg.contains("would be refused"), "{msg}");
+        assert!(msg.contains("1070000") && msg.contains("1366000"), "{msg}");
+
+        let late = at + STEER_MAX_REPORT_AGE + Duration::from_secs(1);
+        let msg = IntegrityPosture::observe(&snap, late)
+            .subsystem_health()
+            .message
+            .expect("a message");
+        assert!(msg.starts_with("DISQUALIFIED: "), "{msg}");
+
+        // A loading reading with no standing revocation (a converged
+        // check cleared it) is no clause at all.
+        snap.revoked = None;
+        let msg = IntegrityPosture::observe(&snap, at + Duration::from_secs(15))
+            .subsystem_health()
+            .message
+            .expect("a message");
+        assert!(
+            !msg.contains("loading") && !msg.contains("DISQUALIFIED"),
+            "{msg}"
+        );
+    }
+
+    /// The handle's reading drives it, and a clean check whose counts
+    /// disagree ends "loading" while the revocation stands: that is a
+    /// count mismatch, which the door refuses, so the row says
+    /// DISQUALIFIED again.
+    #[test]
+    fn a_count_mismatch_after_loading_reads_as_disqualified() {
+        use packetframe_common::fib::{
+            AuthorityObservation, CompletenessReport, Revocation, TableCompleteness,
+        };
+        let h = TableCompleteness::new();
+        let r = Revocation::UpstreamNotReady("upstream 192.0.2.1 is not Established".into());
+        h.record(AuthorityObservation::Loading(r.clone()));
+        assert!(h.loading_only().is_some());
+        h.record(AuthorityObservation::Clean(CompletenessReport {
+            authority_routes: 1000,
+            mirror_routes: 900,
+            unsourced_routes: 0,
+            at: Instant::now(),
+        }));
+        assert!(h.loading_only().is_none());
+
+        let at = t0();
+        let mut snap = clean_run(at, 1000, 900, drift(0.1, 0.01));
+        snap.revoked = Some(r);
+        snap.loading_at = h.loading_only();
+        let msg = IntegrityPosture::observe(&snap, at + Duration::from_secs(5))
+            .subsystem_health()
+            .message
+            .expect("a message");
+        assert!(msg.starts_with("DISQUALIFIED: "), "{msg}");
     }
 
     /// The predictor is the decision function, not a copy of it.

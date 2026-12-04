@@ -5123,6 +5123,8 @@ stop the daemon, then `packetframe detach --all`.
   | `a steer would be refused: the authority is not this mirror's feed; ...` | Bird up, carrying a table that is not this one — the 23 h deferral above. If this box is *meant* to be fed from elsewhere, set `integrity-authority none` and it becomes the informational row above rather than a false alarm. |
   | `a steer would be refused: the authority reports zero routes` | The degenerate form of the same thing — bird answering, and answering nothing. |
   | `a steer would be refused: the comparison is too old` | Aged past the 900 s window. Comparisons have stopped landing; with no error beside it, they are not being attempted. |
+  | `DISQUALIFIED: <reason>; a steer would be refused until a clean check agrees` | The FRR authority disqualifies the mirror whatever the counts say: an upstream down or without End-of-RIB alongside another objection, a session that moved, a narrowed export ([FRR authority](packetframe-fib.md)). Every steer is refused until a clean, agreeing check. |
+  | `upstreams loading: <reason>; a steer waits unless a fresh VPP takes the seeded door` | The FRR authority's only objection is declared upstreams still loading, as after a reboot. Steers wait for them, except a fresh VPP's first steer over a whole route-ledger seed, which [the seeded fresh door](#a-fresh-vpp-and-a-seeded-mirror) lets through. |
   | `previous comparison: …; last check (…) failed: <error>` | `birdc` or the mirror read is failing. Any numbers shown are the previous comparison, ageing. |
   | no `fib-integrity` row at all | Nothing is checking on this box — kernel-fib mode, or a control plane with no route source. The authority will read `Absent`. |
 

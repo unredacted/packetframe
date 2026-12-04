@@ -32,6 +32,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 ### Changes
 
+**fast-path**
+
+- Under `integrity-authority frr`, the `fib-integrity` row reads `upstreams loading: …; a steer waits unless a fresh VPP takes the seeded door` when upstreams still loading is the authority's only objection, instead of `DISQUALIFIED: …; a steer would be refused`. A fresh VPP over a whole route-ledger seed steers through that state, so the old row predicted a refusal that does not happen. Every other disqualification reads as before. [#455](https://github.com/unredacted/packetframe/pull/455)
+
 **vpp-offload**
 
 - With `steer-inbound-first on`, the `steering` row reads as steered once the full verify's steer is in, instead of keeping the early steer's `inbound-first: IPv4 by destination steered on …` after every port had steered. [#453](https://github.com/unredacted/packetframe/pull/453)
