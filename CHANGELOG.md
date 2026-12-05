@@ -28,13 +28,40 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.9] - UNRELEASED
+## [0.6.9] - 2026-12-05
+
+A point release on 0.6.8 for HA standbys. A `local-route` on a `vlans all` port whose VLAN the port does not carry yet, as on a standby whose trunks stay outside the bridge until it takes over, now waits for the VLAN instead of failing VPP's start, so a standby keeps VPP up while passive and installs the route when the takeover brings the VLAN. A 0.6.8 config and route ledger carry over unchanged.
+
+### Upgrading from 0.6.8
+
+1. Install the 0.6.9 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.8. VPP, its steering and its routes stay up.
+
+- **The VPP sampler plugin is built against the same VPP as 0.6.8's** (26.10 at stable/2610 18220f248), so a VPP that loads 0.6.8's plugin loads this one.
+- **Rolling back to 0.6.8** needs no config change. On 0.6.8, a `local-route` waiting for its VLAN fails VPP's start again until the port carries it.
 
 ### Changes
 
 **vpp-offload**
 
 - A `local-route` on a `vlans all` port that does not carry its VLAN at attach, as on an HA standby whose trunks sit outside the bridge until it takes over, no longer fails the attach and restarts VPP every 30 s. The route waits, is named on the `ports` row, holds the first steer, and goes in at the VLAN refresh that brings the VLAN, without a restart. [#466](https://github.com/unredacted/packetframe/pull/466)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.9/packetframe_0.6.9_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.9/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.9_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.8...v0.6.9
 
 ## [0.6.8] - 2026-12-05
 
