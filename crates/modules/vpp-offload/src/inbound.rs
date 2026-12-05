@@ -137,6 +137,9 @@ pub enum InboundHold {
     UnexemptedLocal(Vec<IpPrefix>),
     /// A configured `mss-clamp vlan` is not in place.
     MssClampMissing(u64),
+    /// A `local-route` waits for its VLAN on its port, so VPP has no
+    /// attached route for it yet.
+    AttachedRouteWaiting(u64),
 }
 
 impl InboundHold {
@@ -173,6 +176,9 @@ impl InboundHold {
                     .join(", ")
             ),
             Self::MssClampMissing(n) => format!("{n} configured mss-clamp vlan(s) not in place"),
+            Self::AttachedRouteWaiting(n) => {
+                format!("{n} local-route(s) wait for their VLAN on the port")
+            }
         }
     }
 
@@ -205,6 +211,7 @@ pub struct GateInputs {
     /// Unexempted kernel-delivered subnets overlapping the subset.
     pub unexempted: Vec<IpPrefix>,
     pub mss_clamps_missing: u64,
+    pub attached_waiting: u64,
 }
 
 /// The inbound-first gate: `None` when the inbound subset is ready to
@@ -246,6 +253,7 @@ pub fn judge_holes(i: &GateInputs) -> Option<InboundHold> {
             ..i.subset
         },
         mss_clamps_missing: 0,
+        attached_waiting: 0,
         ..i.clone()
     };
     judge_subset(&settled)
@@ -270,6 +278,9 @@ pub fn judge_subset(i: &GateInputs) -> Option<InboundHold> {
     }
     if i.mss_clamps_missing > 0 {
         return Some(InboundHold::MssClampMissing(i.mss_clamps_missing));
+    }
+    if i.attached_waiting > 0 {
+        return Some(InboundHold::AttachedRouteWaiting(i.attached_waiting));
     }
     None
 }
@@ -349,6 +360,13 @@ mod tests {
         let mut i = ready();
         i.mss_clamps_missing = 1;
         assert_eq!(judge(&i), Some(InboundHold::MssClampMissing(1)));
+
+        let mut i = ready();
+        i.attached_waiting = 1;
+        let h = judge(&i).expect("a waiting local-route holds the steer");
+        assert_eq!(h, InboundHold::AttachedRouteWaiting(1));
+        assert!(h.clears_itself(), "a VLAN refresh installs it");
+        assert!(judge_holes(&i).is_none(), "a first-steer hold, not a hole");
     }
 
     #[test]

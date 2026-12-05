@@ -2109,7 +2109,10 @@ One line does three things at attach:
    turns untagged or tagged on the port, moves the route within seconds
    in one replacing route update (`attached route moved` in the
    journal, with both interface indices). A move VPP refused or never
-   answered is re-sent on the next placement pass.
+   answered is re-sent on the next placement pass. On a `vlans all` port
+   that does not carry the VLAN yet, the route waits for it and holds
+   the first steer (see [A local-route whose VLAN the port does not carry
+   yet](#a-local-route-whose-vlan-the-port-does-not-carry-yet)).
 2. **The neighbour mirror**: kernel neighbours on the backing bridge
    (the `via` of the covering fast-path `local-prefix`) become VPP
    static neighbours, each on the subif of the member port the bridge
@@ -5443,6 +5446,35 @@ Three things to know:
   comes up is always drawn from the config of the steering the daemon
   holds, so a reload and a port coming up at the same time cannot undo
   each other.
+
+### A local-route whose VLAN the port does not carry yet
+
+A `vlans all` port carries whatever VLANs the kernel bridge gives it,
+read again at every VLAN refresh. An HA standby gateway keeps its trunks
+outside the bridge while it is passive, so they carry no VLAN at all
+until it takes over, and a `local-route` on such a port has no
+interface to sit on at attach. Up to 0.6.8 that failed the attach
+(`the attached route for local-route <prefix> could not be installed
+(no subif index for <port>.<vlan>)`), and VPP was torn down and
+restarted on backoff, every 30 s, until the VLAN appeared.
+
+Now such a route **waits**:
+
+- **Attach goes on without it.** The `ports` row names it (`local-route
+  <prefix> on <port> vlan <vid> waiting for the VLAN on the port; first
+  steer held until installed`) and is at least Degraded while it waits.
+  The journal says `local-route waits` once.
+- **The first steer waits for it**, like a missing `mss-clamp`: until
+  the route is in, a steered packet for its prefix would follow a less
+  specific route. `steer` and `steer-at-start` say so and steer on their
+  own once it is installed. An inbound-first steer reads the same hold.
+- **The VLAN refresh that brings the VLAN installs it** (`attached
+  route installed now that the port carries its VLAN`), on the VLAN's
+  BVI, VF or subif as for any `local-route`, without a restart.
+
+A port with a declared VLAN list (`vlans 88,1337`) is unchanged: config
+names the VLAN, attach creates its subif, and a miss there is still an
+attach failure.
 
 ### A member port needs two things admin-up does not give it
 

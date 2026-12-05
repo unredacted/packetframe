@@ -1639,6 +1639,20 @@ fn apply_steering(
                         crate::driver::STEER_RETRY_EVERY.as_secs()
                     ));
                 }
+                if counts.attached_waiting > 0 {
+                    return Err(format!(
+                        "refusing the first steer: {} `local-route` line(s) wait for their \
+                         VLAN on the port: {}. VPP has no attached route for them yet, so a \
+                         steered packet for one would follow a less specific route. A \
+                         `vlans all` port carries what the kernel bridge gives it; the route \
+                         goes in at the VLAN refresh that brings the VLAN. The request is \
+                         remembered: the module steers on its own once they are installed, at \
+                         most {}s later",
+                        counts.attached_waiting,
+                        runtime.attached_routes_waiting().join(", "),
+                        crate::driver::STEER_RETRY_EVERY.as_secs()
+                    ));
+                }
                 if counts.mss_clamps_missing > 0 {
                     return Err(format!(
                         "refusing the first steer: {} `mss-clamp vlan` line(s) not in place \

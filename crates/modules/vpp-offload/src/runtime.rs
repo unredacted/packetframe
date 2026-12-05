@@ -3281,6 +3281,11 @@ impl Runtime {
 
     /// The configured `mss-clamp vlan` lines not in place, each with
     /// why, for the refusal that names them.
+    /// The local routes waiting for their VLAN, for the refusal message.
+    pub fn attached_routes_waiting(&self) -> Vec<String> {
+        self.core.borrow().engine.attached_routes_waiting()
+    }
+
     pub fn mss_clamps_missing(&self) -> Vec<String> {
         self.core
             .borrow()
@@ -3647,6 +3652,7 @@ impl Runtime {
                 .port_watch
                 .as_ref()
                 .and_then(|w| w.replan_pending().map(str::to_string)),
+            local_routes_waiting: c.engine.attached_routes_waiting(),
             steer_v6_divert: v6_divert_summary(&c.steering.installed_plan()),
             steer_v6_only: {
                 let plan = c.steering.installed_plan();
@@ -3942,6 +3948,9 @@ pub struct RuntimeStatus {
     /// Member ports out of the ntuple work while administratively down
     /// ([`crate::port_wait`]).
     pub ports_waiting: Vec<String>,
+    /// `local-route` lines waiting for their VLAN on a `vlans all` port
+    /// ([`crate::engine::ConvergenceEngine::attached_routes_waiting`]).
+    pub local_routes_waiting: Vec<String>,
     /// A port came up and the steering has not taken a plan with it in
     /// yet: why, or "planning" while it simply has not run.
     pub port_replan_pending: Option<String>,
@@ -4892,7 +4901,9 @@ impl Core {
             .into_iter()
             .filter(|p| crate::sink::overlaps_any(*p, dests))
             .collect();
-        inputs.mss_clamps_missing = self.engine.counts().mss_clamps_missing;
+        let counts = self.engine.counts();
+        inputs.mss_clamps_missing = counts.mss_clamps_missing;
+        inputs.attached_waiting = counts.attached_waiting;
         crate::inbound::judge_subset(&inputs)
     }
 

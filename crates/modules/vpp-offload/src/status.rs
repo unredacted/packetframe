@@ -444,6 +444,8 @@ pub struct StatusSnapshot {
     pub ports: Vec<PortLink>,
     /// See [`crate::runtime::RuntimeStatus::ports_waiting`].
     pub ports_waiting: Vec<String>,
+    /// See [`crate::runtime::RuntimeStatus::local_routes_waiting`].
+    pub local_routes_waiting: Vec<String>,
     /// See [`crate::runtime::RuntimeStatus::port_replan_pending`].
     pub port_replan_pending: Option<String>,
     /// The runtime could not persist something it observed.
@@ -768,6 +770,7 @@ impl StatusSnapshot {
             awaiting_reconciliation: false,
             ports,
             ports_waiting: Vec::new(),
+            local_routes_waiting: Vec::new(),
             port_replan_pending: None,
             store_error,
             drain_error,
@@ -858,6 +861,7 @@ impl StatusSnapshot {
         );
         snap.steer_hold = rs.steer_hold;
         snap.ports_waiting = rs.ports_waiting;
+        snap.local_routes_waiting = rs.local_routes_waiting;
         snap.port_replan_pending = rs.port_replan_pending;
         snap.inbound_first = rs.inbound_first;
         snap.seeded_door_refused = rs.seeded_door_refused;
@@ -2707,7 +2711,8 @@ impl StatusSnapshot {
     /// ([`crate::port_wait`]). A waiting port is at least Degraded: it
     /// forwards nothing and takes no steering until it comes up, which
     /// is a fact about the box an operator reading the row should see,
-    /// whatever VPP says about its VF.
+    /// whatever VPP says about its VF. Likewise a `local-route` waiting
+    /// for its VLAN on a `vlans all` port, which holds the first steer.
     fn ports_health(&self) -> SubsystemHealth {
         let mut row = self.vpp_ports_health();
         let mut notes = Vec::new();
@@ -2719,6 +2724,12 @@ impl StatusSnapshot {
                     .collect::<Vec<_>>()
                     .join(", "),
             );
+        }
+        if !self.local_routes_waiting.is_empty() {
+            notes.push(format!(
+                "local-route {} waiting for the VLAN on the port; first steer held until installed",
+                self.local_routes_waiting.join(", ")
+            ));
         }
         if let Some(why) = self
             .port_replan_pending
@@ -5633,6 +5644,17 @@ mod tests {
                 .find(|r| r.name == SUBSYS_PORTS)
                 .expect("ports row")
         };
+        assert_eq!(row(&s).state, HealthState::Healthy);
+
+        s.local_routes_waiting = vec!["192.0.2.0/24 on eth4 vlan 210".into()];
+        let r = row(&s);
+        assert_eq!(r.state, HealthState::Degraded);
+        let msg = r.message.unwrap_or_default();
+        assert!(
+            msg.contains("local-route 192.0.2.0/24 on eth4 vlan 210 waiting for the VLAN"),
+            "{msg}"
+        );
+        s.local_routes_waiting.clear();
         assert_eq!(row(&s).state, HealthState::Healthy);
 
         s.ports_waiting = vec!["eth2".into()];
