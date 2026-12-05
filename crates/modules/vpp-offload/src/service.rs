@@ -1440,6 +1440,14 @@ fn take_port_plan(
     shared: &Shared,
 ) -> Option<String> {
     let now = Instant::now();
+    // VPP first holds what the plan would divert: a bridge MAC its VF
+    // does not accept yet, or a diverted VLAN with no subinterface, would
+    // blackhole the frames the plan sends it (the next placement pass
+    // adds both, seconds away).
+    if let Err(why) = runtime.port_vpp_ready() {
+        runtime.port_replan_soon(now, why);
+        return None;
+    }
     let plan = runtime.port_plan(now)?;
     let inbound =
         plan.want_steer && driver.state() == State::Syncing && driver.supervisor().is_steered();

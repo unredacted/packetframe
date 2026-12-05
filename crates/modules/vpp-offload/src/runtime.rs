@@ -3235,6 +3235,27 @@ impl Runtime {
         }
     }
 
+    /// Whether VPP holds what a plan drawn from the ports' bridge shapes
+    /// now would divert ([`crate::port_wait::PortWatch::needs`]): `Err`
+    /// names the first thing missing.
+    pub fn port_vpp_ready(&self) -> Result<(), String> {
+        let c = self.core.borrow();
+        let Some(w) = c.port_watch.as_ref() else {
+            return Ok(());
+        };
+        for (port, macs, vlans) in w.needs() {
+            c.engine.vpp_holds(&port, &macs, &vlans)?;
+        }
+        Ok(())
+    }
+
+    /// VPP is not ready for the plan yet: tried again soon.
+    pub fn port_replan_soon(&self, now: std::time::Instant, why: String) {
+        if let Some(w) = self.core.borrow_mut().port_watch.as_mut() {
+            w.replan_soon(now, why);
+        }
+    }
+
     /// Let a held fence go, whatever VPP is doing: the module's stop.
     pub fn release_core_fence(&self, reason: &str) {
         let now = std::time::Instant::now();
@@ -3653,6 +3674,11 @@ impl Runtime {
                 .as_ref()
                 .and_then(|w| w.replan_pending().map(str::to_string)),
             local_routes_waiting: c.engine.attached_routes_waiting(),
+            v6_divert_waiting: c
+                .port_watch
+                .as_ref()
+                .map(|w| w.v6_waiting())
+                .unwrap_or_default(),
             steer_v6_divert: v6_divert_summary(&c.steering.installed_plan()),
             steer_v6_only: {
                 let plan = c.steering.installed_plan();
@@ -3948,6 +3974,9 @@ pub struct RuntimeStatus {
     /// Member ports out of the ntuple work while administratively down
     /// ([`crate::port_wait`]).
     pub ports_waiting: Vec<String>,
+    /// `v6-divert` VLANs a `vlans all` steering port's bridge does not
+    /// carry yet, one line per port ([`crate::port_wait::PortWatch::v6_waiting`]).
+    pub v6_divert_waiting: Vec<String>,
     /// `local-route` lines waiting for their VLAN on a `vlans all` port
     /// ([`crate::engine::ConvergenceEngine::attached_routes_waiting`]).
     pub local_routes_waiting: Vec<String>,
@@ -4125,6 +4154,7 @@ impl Core {
             let (kind, port) = match change {
                 crate::port_wait::Change::Down(p) => (event_kind::PORT_WAITING, p),
                 crate::port_wait::Change::Up(p) => (event_kind::PORT_IN_SERVICE, p),
+                crate::port_wait::Change::Reshaped(p) => (event_kind::PORT_RESHAPED, p),
             };
             event_log::Event::info(crate::MODULE_NAME, kind)
                 .field("port", port.clone())

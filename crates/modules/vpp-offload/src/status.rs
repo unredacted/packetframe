@@ -446,6 +446,8 @@ pub struct StatusSnapshot {
     pub ports_waiting: Vec<String>,
     /// See [`crate::runtime::RuntimeStatus::local_routes_waiting`].
     pub local_routes_waiting: Vec<String>,
+    /// See [`crate::runtime::RuntimeStatus::v6_divert_waiting`].
+    pub v6_divert_waiting: Vec<String>,
     /// See [`crate::runtime::RuntimeStatus::port_replan_pending`].
     pub port_replan_pending: Option<String>,
     /// The runtime could not persist something it observed.
@@ -771,6 +773,7 @@ impl StatusSnapshot {
             ports,
             ports_waiting: Vec::new(),
             local_routes_waiting: Vec::new(),
+            v6_divert_waiting: Vec::new(),
             port_replan_pending: None,
             store_error,
             drain_error,
@@ -862,6 +865,7 @@ impl StatusSnapshot {
         snap.steer_hold = rs.steer_hold;
         snap.ports_waiting = rs.ports_waiting;
         snap.local_routes_waiting = rs.local_routes_waiting;
+        snap.v6_divert_waiting = rs.v6_divert_waiting;
         snap.port_replan_pending = rs.port_replan_pending;
         snap.inbound_first = rs.inbound_first;
         snap.seeded_door_refused = rs.seeded_door_refused;
@@ -2729,6 +2733,13 @@ impl StatusSnapshot {
             notes.push(format!(
                 "local-route {} waiting for the VLAN on the port; first steer held until installed",
                 self.local_routes_waiting.join(", ")
+            ));
+        }
+        if !self.v6_divert_waiting.is_empty() {
+            notes.push(format!(
+                "v6-divert {} waiting for the VLAN on the port (IPv6 there stays on the kernel \
+                 path until it is carried)",
+                self.v6_divert_waiting.join(", ")
             ));
         }
         if let Some(why) = self

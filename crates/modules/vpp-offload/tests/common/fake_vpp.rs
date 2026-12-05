@@ -43,11 +43,12 @@ use packetframe_vpp_offload::vpp_api::generated::{
     IpRouteAddDelReply, IpRouteDetails, IpRouteLookup, IpRouteLookupReply, L2FibTableDetails,
     L2InterfaceVlanTagRewrite, L2InterfaceVlanTagRewriteReply, L2fibAddDel, L2fibAddDelReply,
     MessageTableEntry, Prefix, SockclntCreateReply, SwInterfaceAddDelAddressReply,
-    SwInterfaceAddDelMacAddressReply, SwInterfaceDetails, SwInterfaceSetFlagsReply,
-    SwInterfaceSetL2Bridge, SwInterfaceSetL2BridgeReply, SwInterfaceSetMacAddressReply,
-    SwInterfaceSetMtu, SwInterfaceSetMtuReply, SwInterfaceSetPromiscReply,
-    SwInterfaceSetRxPlacement, SwInterfaceSetRxPlacementReply, SwInterfaceSetUnnumberedReply,
-    ADDRESS_IP4, ADDRESS_IP6, FIB_API_PATH_NH_PROTO_IP4, FIB_API_PATH_TYPE_NORMAL, MESSAGE_META,
+    SwInterfaceAddDelMacAddress, SwInterfaceAddDelMacAddressReply, SwInterfaceDetails,
+    SwInterfaceSetFlagsReply, SwInterfaceSetL2Bridge, SwInterfaceSetL2BridgeReply,
+    SwInterfaceSetMacAddressReply, SwInterfaceSetMtu, SwInterfaceSetMtuReply,
+    SwInterfaceSetPromiscReply, SwInterfaceSetRxPlacement, SwInterfaceSetRxPlacementReply,
+    SwInterfaceSetUnnumberedReply, ADDRESS_IP4, ADDRESS_IP6, FIB_API_PATH_NH_PROTO_IP4,
+    FIB_API_PATH_TYPE_NORMAL, MESSAGE_META,
 };
 use packetframe_vpp_offload::vpp_api::generated::{
     AfPacketCreateV3, AfPacketCreateV3Reply, AfPacketDelete, AfPacketDeleteReply, AfPacketDetails,
@@ -375,6 +376,9 @@ pub struct Behaviour {
     /// While set, the first member port reports admin-up but LINK-DOWN —
     /// a cable pulled mid-run, toggled by the test between scans.
     pub first_port_dark: Option<&'static std::sync::atomic::AtomicBool>,
+    /// While set, every IPv6 enable is refused (retval -1) without
+    /// applying it, toggled by the test between passes.
+    pub refuse_ip6_enable: Option<&'static std::sync::atomic::AtomicBool>,
     /// Leave the `mss_clamp` plugin's messages out of the handshake — a
     /// VPP built without it.
     pub no_mss_clamp_plugin: bool,
@@ -703,6 +707,20 @@ fn serve(
                 .encode(&mut out);
             }
             "sw_interface_add_del_mac_address" => {
+                let mut d = Decoder::new(&req);
+                let r = SwInterfaceAddDelMacAddress::decode(&mut d)
+                    .expect("decodes as a secondary MAC op");
+                // Which MAC on which interface, beside the generic name.
+                let _ = tx.send(Event::Msg(format!(
+                    "secondary mac if={} mac={} add={}",
+                    r.sw_if_index,
+                    r.addr
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                    r.is_add
+                )));
                 out = reply_head("sw_interface_add_del_mac_address_reply");
                 SwInterfaceAddDelMacAddressReply {
                     context: ctx,
@@ -1665,10 +1683,15 @@ fn serve(
                     r.sw_if_index, r.enable
                 )));
                 let mut enabled = ip6_enabled.lock().unwrap();
+                let refused = r.enable
+                    && behaviour
+                        .refuse_ip6_enable
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
                 // VPP v26.06 `ip6_link_enable`: a re-enable answers
                 // VALUE_EXIST (-81); a disable of a link that has none
                 // answers IP6_NOT_ENABLED (-62).
                 let retval = match (r.enable, enabled.contains(&r.sw_if_index)) {
+                    _ if refused => -1,
                     (true, true) => -81,
                     (true, false) => {
                         enabled.insert(r.sw_if_index);
