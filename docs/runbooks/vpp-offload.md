@@ -5476,6 +5476,54 @@ A port with a declared VLAN list (`vlans 88,1337`) is unchanged: config
 names the VLAN, attach creates its subif, and a miss there is still an
 attach failure.
 
+### An HA standby: passive, then the takeover
+
+A passive standby runs the same config as its primary, but its kernel
+bridge is not the primary's: its trunks sit outside `switch0`, so a
+`vlans all` port carries no VLAN and receives only its own MAC; its WAN
+ports are admin-down; its bridges are down and its VRRP addresses
+absent. The module starts and keeps VPP up in that state, and follows
+the takeover as the bridge fills in, without a restart:
+
+| On the passive standby | At the takeover |
+|---|---|
+| A WAN port admin-down waits (see above) | It comes up: `port_in_service`, steering planned with it |
+| A `local-route` on a VLAN the trunk does not carry waits and holds the first steer | The VLAN refresh adds the subif or BVI and installs it |
+| A `v6-divert` VLAN the trunk does not carry is left out of the plan; the `ports` row says `v6-divert <port> vlan <vid> waiting for the VLAN on the port` | Planned in once VPP has the VLAN's subif |
+| An `mss-clamp vlan` with no VPP interface yet holds the first steer | Clamped when the interface appears |
+| The trunk's plan names its own MAC | Planned again with the bridge's MAC, once the VF accepts it |
+
+**Re-planning on a bridge change.** Every 2 s the port watch reads each
+steering port's master, the VLANs the bridge carries tagged on it, and
+its receive MACs. A change (`port_reshaped`, and `a steering port's
+bridge changed under it` in the journal) owes a plan, taken the way a
+port coming up is. The loop takes it only once VPP can receive what the
+plan diverts: the VF accepts every receive MAC and each diverted VLAN
+has its subinterface. Until then it is tried again every 2 s
+(`steering re-plan waits for VPP to follow the bridge`), because a rule
+sending frames VPP cannot classify would blackhole them. A box leaving
+the bridge (a demotion) is re-planned the same way.
+
+**The bridge MAC.** A member that joins the bridge after attach has its
+VF accept the bridge's MAC as a secondary address at the next placement
+pass (`its VF now accepts the bridge's MAC`), and every later attach of
+a respawned VPP adds it too. The primary MAC stays the port's own.
+
+**Refusals while following the bridge.** VPP refusing a new subif, a
+bridge domain, an attached route or the secondary MAC is reported on
+the FDB row (`VPP refused following the bridge (retried each pass)`)
+and retried at the next placement pass, whatever the state. Up to 0.6.9
+one such refusal during a load was a convergence failure: the VPP was
+torn down and loaded again, at the moment of a takeover. A lost API
+still fails the pass.
+
+**The link gate after a takeover.** The FDB is cold, so most bridged
+neighbours flood. A flooding neighbour counts the members of its
+bridge domain as in use only when none of them is live, because VPP's
+flood reaches it through any live member. A dark trunk therefore does
+not hold the first steer while its peer trunk is up. A neighbour the
+FDB has placed still holds exactly its member.
+
 ### A member port needs two things admin-up does not give it
 
 Both were found by tracing a live VPP on 2026-08-07, each hidden behind
