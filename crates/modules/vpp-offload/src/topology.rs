@@ -272,10 +272,13 @@ pub trait Topology {
     fn port_vlans(&self) -> Result<PortVlans, String>;
     /// The bridge `port` is enslaved to, if any.
     fn master_of(&self, port: &str) -> Option<String>;
-    /// The MAC of `port`'s bridge master, when it has one: frames to the
-    /// router arrive with it, so the port's VF must accept it
-    /// ([`crate::engine::ConvergenceEngine`] follows it at runtime).
-    fn master_mac(&self, _port: &str) -> Option<[u8; 6]> {
+    /// Every MAC frames to the router arrive with on `port` now: its own,
+    /// its bridge master's when it is a member, and the L3 devices of the
+    /// VLANs it carries ([`kernel_receive_macs`]). The steering plans
+    /// rules for each, so the port's VF must accept each
+    /// ([`crate::engine::ConvergenceEngine`] follows the set at runtime).
+    /// `None` when it cannot be read.
+    fn receive_macs(&self, _port: &str) -> Option<Vec<[u8; 6]>> {
         None
     }
     /// The kernel's L3 device for `bridge`/`vid`, if the router has one —
@@ -565,10 +568,9 @@ impl Topology for KernelTopology {
         Some(link.file_name()?.to_str()?.to_string())
     }
 
-    fn master_mac(&self, port: &str) -> Option<[u8; 6]> {
-        packetframe_common::topology::parse_mac(
-            &std::fs::read_to_string(format!("/sys/class/net/{port}/master/address")).ok()?,
-        )
+    fn receive_macs(&self, port: &str) -> Option<Vec<[u8; 6]>> {
+        let macs = kernel_receive_macs(port);
+        (!macs.is_empty()).then_some(macs)
     }
 
     fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3> {

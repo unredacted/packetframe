@@ -3598,9 +3598,14 @@ fn a_refused_first_install_of_a_waiting_local_route_keeps_the_hold() {
     assert!(!e.counts().blocks_first_steer());
 }
 
+/// A VLAN L3 device whose MAC differs from its bridge's: frames to the
+/// router on that VLAN arrive with it.
+const VLAN_L3_MAC: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x02];
+
 /// A kernel whose port joins the bridge after attach: [`Kernel`] plus a
 /// master MAC the test sets, as an HA standby's trunk gains one at the
-/// takeover.
+/// takeover. Once a member, it receives at the bridge's MAC and at one
+/// VLAN device's own.
 struct Joining {
     inner: Kernel,
     master_mac: std::sync::Arc<std::sync::Mutex<Option<[u8; 6]>>>,
@@ -3619,8 +3624,11 @@ impl Topology for Joining {
     fn master_of(&self, port: &str) -> Option<String> {
         self.inner.master_of(port)
     }
-    fn master_mac(&self, _port: &str) -> Option<[u8; 6]> {
-        *self.master_mac.lock().unwrap()
+    fn receive_macs(&self, _port: &str) -> Option<Vec<[u8; 6]>> {
+        Some(match *self.master_mac.lock().unwrap() {
+            Some(bridge) => vec![bridge, VLAN_L3_MAC],
+            None => vec![[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]],
+        })
     }
     fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3> {
         self.inner.bridge_l3(bridge, vid)
@@ -3700,12 +3708,13 @@ fn a_port_joining_the_bridge_has_its_vf_accept_the_bridge_mac() {
     e.refresh_placement(&m).expect("refresh");
     assert_eq!(
         secondaries(fake.drain_events()),
-        vec![format!(
-            "secondary mac if={ASSIGNED_INDEX} mac=02:00:00:00:b0:01 add=1"
-        )],
-        "the VF accepts the bridge MAC"
+        vec![
+            format!("secondary mac if={ASSIGNED_INDEX} mac=02:00:00:00:b0:01 add=1"),
+            format!("secondary mac if={ASSIGNED_INDEX} mac=02:00:00:00:b0:02 add=1"),
+        ],
+        "the VF accepts every receive MAC: the bridge's and a VLAN device's"
     );
-    assert!(e.vpp_holds("eth4", &[BRIDGE_MAC], &[]).is_ok());
+    assert!(e.vpp_holds("eth4", &[BRIDGE_MAC, VLAN_L3_MAC], &[]).is_ok());
     e.refresh_placement(&m).expect("refresh");
     assert!(
         secondaries(fake.drain_events()).is_empty(),
@@ -3730,6 +3739,77 @@ fn a_port_joining_the_bridge_has_its_vf_accept_the_bridge_mac() {
             .any(|s| s.contains("mac=02:00:00:00:b0:01")),
         "a fresh attach accepts the bridge MAC too"
     );
+}
+
+/// A `v6-divert` VLAN that arrives on a trunk is held as not ready while
+/// VPP refuses IPv6 on its subinterface: the re-plan that would divert
+/// IPv6 to it waits, and the refusal is retried rather than failing the
+/// pass (review finding).
+#[test]
+fn a_new_vlan_without_ip6_is_not_ready_for_a_v6_divert_plan() {
+    static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let vlans = std::sync::Arc::new(std::sync::Mutex::new(PortVlans::default()));
+    let master_mac = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let fake = Fake::start_behaving(
+        "vlan-ip6-refused",
+        Behaviour {
+            refuse_ip6_enable: Some(&REFUSE),
+            ..Default::default()
+        },
+    );
+    let mut e = ConvergenceEngine::new(
+        &fake.path,
+        vec![PortAttach {
+            port: "eth4".into(),
+            pci_addr: "0002:07:00.1".into(),
+            port_id: 0,
+            num_rx_queues: 1,
+            pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            accept_macs: vec![],
+            mtu: None,
+            vlans: vec![],
+        }],
+        vec!["eth4".into()],
+        1_000_000,
+        FamilyPolicy::Both,
+        packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
+            prefix_len: 32,
+        },
+    )
+    .with_trunk_ports(vec!["eth4".into()])
+    .with_topology(Box::new(Joining {
+        inner: Kernel {
+            kinds: vec![],
+            fdb: std::sync::Arc::new(std::sync::Mutex::new(Ok(fdb_with(&[])))),
+            vlans: vlans.clone(),
+            masters: vec![],
+            l3: vec![],
+        },
+        master_mac: master_mac.clone(),
+    }));
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("attach");
+    let m = Mirror { routes: vec![] };
+    e.refresh_placement(&m).expect("refresh");
+
+    // The takeover, with VPP refusing IPv6 on the new subif.
+    REFUSE.store(true, std::sync::atomic::Ordering::SeqCst);
+    *master_mac.lock().unwrap() = Some(BRIDGE_MAC);
+    *vlans.lock().unwrap() = PortVlans::from_entries([("eth4".to_string(), 210, false)]);
+    e.refresh_placement(&m)
+        .expect("a refusal is retried, not a failed pass");
+    let why = e
+        .vpp_holds("eth4", &[BRIDGE_MAC, VLAN_L3_MAC], &[210])
+        .expect_err("the subif exists but has no IPv6");
+    assert!(why.contains("IPv6 is not enabled"), "{why}");
+
+    // VPP takes it at the next pass: ready.
+    REFUSE.store(false, std::sync::atomic::Ordering::SeqCst);
+    e.refresh_placement(&m).expect("retry");
+    assert!(e
+        .vpp_holds("eth4", &[BRIDGE_MAC, VLAN_L3_MAC], &[210])
+        .is_ok());
 }
 
 /// A neighbour on the port's UNTAGGED VLAN (br0 over switch0.1 on a UniFi

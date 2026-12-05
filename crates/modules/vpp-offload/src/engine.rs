@@ -2821,46 +2821,57 @@ impl ConvergenceEngine {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// Have each member's VF accept its bridge master's MAC, for a port
-    /// that joined the bridge since attach. Recorded on the port so every
-    /// later attach (a respawned VPP) adds it too. A MAC already held, or
-    /// the port's own, sends nothing; a port without a VF yet waits.
+    /// Have each member's VF accept every MAC frames to the router arrive
+    /// with on it ([`Topology::receive_macs`]: the bridge's, and its VLANs'
+    /// L3 devices'), for a port that joined the bridge or gained a VLAN
+    /// since attach. The same set the steering plans rules for, so a plan
+    /// [`Self::vpp_holds`] admits never diverts a frame the VF punts. Each
+    /// is recorded on the port so every later attach (a respawned VPP)
+    /// adds it too. A MAC already held, or the port's own, sends nothing;
+    /// a port without a VF yet, or whose MACs cannot be read, waits.
+    ///
+    /// [`Topology::receive_macs`]: crate::topology::Topology::receive_macs
     fn ensure_accept_macs(&mut self) -> Result<(), EngineError> {
         for i in 0..self.ports.len() {
             let port = self.ports[i].port.clone();
-            let Some(mac) = self.topology.master_mac(&port) else {
+            let Some(macs) = self.topology.receive_macs(&port) else {
                 continue;
             };
-            if mac == self.ports[i].pf_mac || self.ports[i].accept_macs.contains(&mac) {
-                continue;
-            }
             let Some(vf) = self
                 .port_index
                 .get(&crate::sink::NexthopTarget::Vf { port: port.clone() })
             else {
                 continue;
             };
-            let t = self.transport.as_mut().ok_or(EngineError::NotConnected)?;
-            if let Err(e) = crate::attach::add_accept_mac(t, &port, vf, mac) {
-                if matches!(e, AttachError::Transport(_)) {
-                    self.disconnect();
+            for mac in macs {
+                if mac == self.ports[i].pf_mac || self.ports[i].accept_macs.contains(&mac) {
+                    continue;
                 }
-                return Err(e.into());
+                let t = self.transport.as_mut().ok_or(EngineError::NotConnected)?;
+                if let Err(e) = crate::attach::add_accept_mac(t, &port, vf, mac) {
+                    if matches!(e, AttachError::Transport(_)) {
+                        self.disconnect();
+                    }
+                    return Err(e.into());
+                }
+                self.ports[i].accept_macs.push(mac);
+                tracing::info!(
+                    port = %port,
+                    mac = %crate::attach::hex_mac(&mac),
+                    "member receives frames to the router at a new MAC (it joined the bridge, \
+                     or carries a new VLAN); its VF now accepts it as a secondary address, \
+                     before any steering diverts frames addressed to it"
+                );
             }
-            self.ports[i].accept_macs.push(mac);
-            tracing::info!(
-                port = %port,
-                bridge_mac = %crate::attach::hex_mac(&mac),
-                "member joined the bridge; its VF now accepts the bridge's MAC as a secondary \
-                 address, before any steering diverts frames addressed to it"
-            );
         }
         Ok(())
     }
 
     /// Whether VPP can take what a plan for `port` diverts: its VF accepts
     /// every receive MAC (its own, or one added as a secondary), and each
-    /// of `vlans` has its subinterface. `Err` says what is missing.
+    /// of `vlans` (its `v6-divert` VLANs) has its subinterface with IPv6
+    /// enabled, and its BVI too when the VLAN is bridged: a frame diverted
+    /// to an interface without ip6 is dropped. `Err` says what is missing.
     pub fn vpp_holds(&self, port: &str, macs: &[[u8; 6]], vlans: &[u16]) -> Result<(), String> {
         if self.transport.is_none() {
             return Err("VPP is not connected".into());
@@ -2886,6 +2897,33 @@ impl ConvergenceEngine {
                 .is_none()
         }) {
             return Err(format!("VPP has no subinterface for {port} vlan {v} yet"));
+        }
+        if self.drainer.families().carries_v6() {
+            for v in vlans {
+                let sub = self.port_index.get(&crate::sink::NexthopTarget::Subif {
+                    port: port.to_string(),
+                    vlan: *v,
+                });
+                let bridged = sub.is_some_and(|s| {
+                    self.bd_members
+                        .get(v)
+                        .is_some_and(|members| members.contains(&s))
+                });
+                let bvi = self
+                    .port_index
+                    .bvis()
+                    .find(|(vid, _)| vid == v)
+                    .map(|(_, i)| i)
+                    .filter(|_| bridged);
+                for idx in sub.into_iter().chain(bvi) {
+                    if !self.ip6_ready.contains(&idx) {
+                        return Err(format!(
+                            "IPv6 is not enabled yet on the interface {port} vlan {v} is \
+                             received on (index {idx})"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3905,10 +3943,11 @@ impl ConvergenceEngine {
             if let Some(mtu) = self.topology.mtu(&p.port) {
                 p.mtu = Some(mtu);
             }
-            // Likewise the bridge MAC: a port that joined the bridge after
+            // Likewise the receive MACs: a port that joined the bridge after
             // bring-up (an HA standby's trunk at the takeover) has its VF
-            // accept the bridge's MAC on every later attach too.
-            if let Some(mac) = self.topology.master_mac(&p.port) {
+            // accept the bridge's MAC, and those of its VLANs' L3 devices,
+            // on every later attach too.
+            for mac in self.topology.receive_macs(&p.port).unwrap_or_default() {
                 if mac != p.pf_mac && !p.accept_macs.contains(&mac) {
                     p.accept_macs.push(mac);
                 }
