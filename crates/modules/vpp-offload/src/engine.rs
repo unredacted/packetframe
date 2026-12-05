@@ -4056,11 +4056,11 @@ impl ConvergenceEngine {
                     detail: format!("no subif index for {}.{}", lr.port, lr.vlan),
                 });
             };
-            self.attached_waiting.remove(&lr.prefix.network());
             // A REPLACE: whatever this prefix held — an adopted VPP's
             // route on an interface it no longer belongs on — leaves as
             // the one path lands, in one message.
             self.send_attached(&lr, sw_if_index)?;
+            self.attached_waiting.remove(&lr.prefix.network());
             tracing::info!(
                 prefix = %lr.prefix,
                 port = %lr.port,
@@ -4134,7 +4134,10 @@ impl ConvergenceEngine {
     ///
     /// Except a route attach left waiting for its VLAN
     /// ([`Self::attached_waiting`]): its first install is made here, by
-    /// the refresh that gave the VLAN its interface.
+    /// the refresh that gave the VLAN its interface. It stays waiting,
+    /// and holding the first steer, until VPP acknowledges an install: a
+    /// refused or unanswered first send is retried like an unconfirmed
+    /// move, and only its success releases the hold.
     fn rehome_attached_routes(&mut self) -> Result<(), EngineError> {
         for lr in self.local_routes.clone() {
             let prefix = lr.prefix.network();
@@ -4145,11 +4148,12 @@ impl ConvergenceEngine {
                 let Some(to) = self.attached_target(&lr) else {
                     continue;
                 };
-                // Out of the waiting set before the send: a failed send
-                // leaves it in `attached_at` as unconfirmed, which the
-                // next refresh sends again like any other.
-                self.attached_waiting.remove(&prefix);
+                // A failed send leaves it unconfirmed in `attached_at`,
+                // which the next refresh sends again below, and still
+                // waiting: the steer stays held until an install is
+                // acknowledged.
                 self.send_attached(&lr, to)?;
+                self.attached_waiting.remove(&prefix);
                 tracing::info!(
                     prefix = %lr.prefix,
                     port = %lr.port,
@@ -4166,6 +4170,9 @@ impl ConvergenceEngine {
                 continue;
             }
             self.send_attached(&lr, to)?;
+            // The retry of a refused or unanswered first install: only
+            // now is the route in, and the steer it held free to go.
+            self.attached_waiting.remove(&prefix);
             tracing::info!(
                 prefix = %lr.prefix,
                 port = %lr.port,

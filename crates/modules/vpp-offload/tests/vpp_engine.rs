@@ -3503,6 +3503,83 @@ fn a_local_route_waits_for_its_vlan_on_a_trunk() {
     assert!(routes(fake.drain_events()).is_empty());
 }
 
+/// A waiting `local-route` whose first install VPP refuses keeps holding
+/// the first steer until a retry is acknowledged: the hold must not be
+/// released by the attempt (review finding).
+#[test]
+fn a_refused_first_install_of_a_waiting_local_route_keeps_the_hold() {
+    let vlans = std::sync::Arc::new(std::sync::Mutex::new(PortVlans::default()));
+    let fake = Fake::start_behaving(
+        "local-route-wait-refused",
+        Behaviour {
+            track_routes: true,
+            // Op 0 is the mirror's route; op 1 the waiting route's install.
+            reject_route_add_at: Some(1),
+            ..Default::default()
+        },
+    );
+    let mut e = ConvergenceEngine::new(
+        &fake.path,
+        vec![PortAttach {
+            port: "eth4".into(),
+            pci_addr: "0002:07:00.1".into(),
+            port_id: 0,
+            num_rx_queues: 1,
+            pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            accept_macs: vec![],
+            mtu: None,
+            vlans: vec![],
+        }],
+        vec!["eth4".into()],
+        1_000_000,
+        FamilyPolicy::V4Only,
+        packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
+            prefix_len: 32,
+        },
+    )
+    .with_trunk_ports(vec!["eth4".into()])
+    .with_local_routes(vec![LocalRoute {
+        vlan: 210,
+        kernel_dev: "br210".into(),
+        ..local_route()
+    }])
+    .with_topology(Box::new(Kernel {
+        kinds: vec![("br210", bridge_vlan(210))],
+        fdb: std::sync::Arc::new(std::sync::Mutex::new(Ok(fdb_with(&[])))),
+        vlans: vlans.clone(),
+        masters: vec![("eth4", "switch0")],
+        l3: vec![("switch0", 210, BRIDGE_MAC)],
+    }));
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("attach");
+    let m = Mirror {
+        routes: vec![v4(0, 0)],
+    };
+    e.begin_resync(&m);
+    drain_to_empty(&mut e);
+    assert_eq!(e.counts().attached_waiting, 1);
+    fake.drain_events();
+
+    *vlans.lock().unwrap() = PortVlans::from_entries([("eth4".to_string(), 210, false)]);
+    assert!(e.refresh_placement(&m).is_err(), "the refusal is reported");
+    assert_eq!(
+        e.counts().attached_waiting,
+        1,
+        "refused: still waiting, still holding the steer"
+    );
+    assert!(e.counts().blocks_first_steer());
+    fake.drain_events();
+
+    e.refresh_placement(&m).expect("retry");
+    assert_eq!(
+        e.counts().attached_waiting,
+        0,
+        "acknowledged: the hold goes"
+    );
+    assert!(!e.counts().blocks_first_steer());
+}
+
 /// A neighbour on the port's UNTAGGED VLAN (br0 over switch0.1 on a UniFi
 /// box) is programmed on the VF itself, not on a tagged subif.
 #[test]
