@@ -28,7 +28,7 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.8] - 2026-12-04
+## [0.6.8] - 2026-12-05
 
 A point release on 0.6.7, about the first minutes after a reboot or a failover. An HA standby can now hold a recent copy of its primary's route ledger, pushed every few minutes over an authenticated connection, and seed from it the moment its route source connects, instead of loading the table cold. Routes through exchange members not heard from yet no longer hold a fresh VPP's first steer, and a member port that is administratively down no longer fails vpp-offload's start. Link-local destinations go to the kernel before the FIB. A 0.6.7 config and route ledger carry over unchanged.
 
@@ -38,7 +38,7 @@ A point release on 0.6.7, about the first minutes after a reboot or a failover. 
 2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, with or without vpp-offload, as for 0.6.7. VPP, its steering and its routes stay up.
 
 - **New default on exchange LANs: `unresolvable-ix withhold`.** Where a neigh-snoop `ix-mode` bridge declares a v4 `prefix`, an unresolvable IPv4 route whose every next hop is a member not heard from yet waits out of VPP while VPP holds a default route, and its steered traffic follows that default until the member is heard. Set `unresolvable-ix block` for 0.6.7's behaviour. Without an `ix-mode` bridge nothing changes. [#456](https://github.com/unredacted/packetframe/pull/456)
-- **The VPP sampler plugin needs VPP 26.10.** The plugin in the arm64 .deb and tarball is built against 26.10's headers, and a VPP of another release will not load it. Only flow export uses it. [#463](https://github.com/unredacted/packetframe/pull/463)
+- **The VPP sampler plugin needs the VPP 26.10 build at stable/2610 18220f248** (`26.10.0-24~g18220f248~b33`). The plugin in the arm64 .deb and tarball is built against that build's headers, and a VPP built from any other commit, an earlier 26.10 one included, leaves it inactive (VPP still starts). Only flow export uses it. [#463](https://github.com/unredacted/packetframe/pull/463)
 - **A `route-ledger-replica` key must sit where only root can change it:** the file mode 0600 and owned by root, and every directory above it not writable by group or others. On a system where `/etc` is group-writable, keep the key elsewhere. [#458](https://github.com/unredacted/packetframe/pull/458)
 - **Rolling back to 0.6.7:** remove `route-ledger-replica`, `unresolvable-ix` and `rearm-failed` lines first; 0.6.7 refuses them.
 
@@ -75,6 +75,7 @@ A point release on 0.6.7, about the first minutes after a reboot or a failover. 
 **Build and CI**
 
 - Rust 1.100.1 [#461](https://github.com/unredacted/packetframe/pull/461); anyhow 1.0.105 and clap 4.6.10 [#460](https://github.com/unredacted/packetframe/pull/460).
+- The vendored VPP API description (`SOURCE.json`) is re-taken from the VPP 26.10 build at stable/2610 18220f248, whose API files and `generated.rs` are unchanged, and CI finds a VPP release by the tag its manifest records, since every VPP build is now its own release. [#465](https://github.com/unredacted/packetframe/pull/465)
 
 ### Known limitations
 
@@ -97,7 +98,7 @@ dpkg -i "packetframe_0.6.8_${ARCH}.deb"
 systemctl daemon-reload
 ```
 
-Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10).
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
 
 **Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.7...v0.6.8
 

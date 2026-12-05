@@ -1,14 +1,17 @@
 {
   "vpp_ref": "v26.10",
   "vpp_branch": "stable/2610",
-  "vpp_commit": "b4caea9817032447f0ee29ffecec35b46a7143dd",
+  "vpp_commit": "18220f2488d29043bb21da6567143e78d8f79ec1",
   "platform": "octeon9",
   "gateway": "efg",
   "distro": "debian-bullseye",
   "arch": "arm64",
-  "octeon_pmd": "dev_octeon,net_cn10k,net_cn20k,net_cn9k",
+  "octeon_pmd": "dev_octeon",
+  "release_tag": "vpp-v26.10-18220f248-octeon9-bullseye-arm64-b33",
+  "build_number": "33",
+  "package_version": "26.10.0-24~g18220f248~b33-octeon9",
   "patches": "none (upstream verbatim)",
   "packaging": "etc/sysctl.d/80-vpp.conf removed from the vpp .deb — applied at every boot, its vm.nr_hugepages=1024 is a 512 GiB hugepage request on 64K-page kernels (bricked a 64 GB EFG 2026-08-21); hugepage sizing belongs to the consumer at attach; and the vpp .deb ships no postrm — the upstream one unbinds every vfio-pci/igb_uio/uio_pci_generic device and rescans PCI on remove, purge and every upgrade (an upgrade pulled the VFs from under a running VPP); device binding belongs to the consumer; and the vpp .deb preinst no longer runs start-stop-daemon --stop --exec /usr/bin/vpp, which stopped any running VPP on every install and upgrade, so a new VPP can be installed while the old one forwards (it keeps its loaded image until restarted)",
-  "built_by": "unredacted/vpp-unifi@6c198f95dc592e557852e744ffae2cdfc04db4db",
-  "workflow_run": "https://github.com/unredacted/vpp-unifi/actions/runs/46196000958"
+  "built_by": "unredacted/vpp-unifi@48d78213a62c3013262916656df1a414d64c00a0",
+  "workflow_run": "https://github.com/unredacted/vpp-unifi/actions/runs/47485271587"
 }

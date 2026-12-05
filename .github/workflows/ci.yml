@@ -138,17 +138,11 @@ jobs:
           set -euo pipefail
           vendored=crates/modules/vpp-offload/vpp-api
           src_repo=$(jq -r '.built_by' "$vendored/SOURCE.json" | cut -d'@' -f1)
-          src_ref=$(jq -r '.vpp_ref' "$vendored/SOURCE.json")
-          src_platform=$(jq -r '.platform' "$vendored/SOURCE.json")
-          # distro is recorded as "debian-<name>"; the tag wants the
-          # bare name. Same tag construction as the publisher's.
-          src_distro=$(jq -r '.distro' "$vendored/SOURCE.json" | sed 's/^debian-//')
-          src_arch=$(jq -r '.arch' "$vendored/SOURCE.json")
-          # A build from a release's stable branch names its commit in the
-          # tag (vpp-<ref>-<commit:9>-...); manifests from before vpp-unifi
-          # recorded vpp_branch have none and keep the short form.
-          src_build=$(jq -r 'if (.vpp_branch // "") != "" then "-" + .vpp_commit[0:9] else "" end' "$vendored/SOURCE.json")
-          tag="vpp-${src_ref}${src_build}-${src_platform}-${src_distro}-${src_arch}"
+          # The manifest names its own release: every build of a source
+          # is its own release (vpp-...-b<build>), so the tag cannot be
+          # rebuilt from the other fields. The diff below proves the
+          # release really carries this manifest.
+          tag=$(jq -er '.release_tag' "$vendored/SOURCE.json")
           dl=$(mktemp -d)
           gh release download "$tag" --repo "$src_repo" --dir "$dl" \
             --pattern 'vpp-api-json.tar.gz' --pattern 'manifest.json' --pattern 'SHA256SUMS'
