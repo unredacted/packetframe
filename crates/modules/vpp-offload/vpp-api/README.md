@@ -122,12 +122,14 @@ it:
 1. Bump the gateway pins in vpp-unifi (`pins/efg-bullseye.toml` and
    `pins/efg-trixie.toml`, together), merge; its CI builds, verifies
    and publishes the new tags (~45 min).
-2. Here, from the repo root. A pin that builds a commit on a release's
-   stable branch publishes `vpp-<ref>-<commit:9>-<platform>-...`; one
-   that builds the bare tag publishes `vpp-<ref>-<platform>-...`:
+2. Here, from the repo root, with the bullseye release's tag. Every
+   build is its own release, named `vpp-<ref>[-<commit:9>]-<platform>-
+   <distro>-<arch>-b<build>` (the commit only for a stable-branch pin),
+   and its `manifest.json` records that tag as `release_tag`, which is
+   what CI reads back:
 
    ```sh
-   tag=vpp-<ref>-<commit:9>-<platform>-bullseye-arm64
+   tag=vpp-<ref>-<commit:9>-<platform>-bullseye-arm64-b<build>
    dir=$(mktemp -d)
    gh release download "$tag" -R unredacted/vpp-unifi -D "$dir" \
      -p vpp-api-json.tar.gz -p manifest.json -p SHA256SUMS
@@ -155,7 +157,7 @@ does not change. Take the file from the SAME release it names, so CI's
 byte-binding still holds:
 
 ```sh
-tag=$(jq -r '"vpp-\(.vpp_ref)\(if (.vpp_branch // "") != "" then "-" + .vpp_commit[0:9] else "" end)-\(.platform)-\(.distro|sub("^debian-";""))-\(.arch)"' \
+tag=$(jq -er .release_tag \
   crates/modules/vpp-offload/vpp-api/SOURCE.json)
 dir=$(mktemp -d)
 gh release download "$tag" -R unredacted/vpp-unifi -D "$dir" \

@@ -428,11 +428,9 @@ release the running binaries were codegen'd against:
 # From a checkout of this repo (workstation with `gh` authenticated;
 # scp to the shadow afterwards, or run on the box if it has both).
 src=crates/modules/vpp-offload/vpp-api/SOURCE.json
-ref=$(jq -r .vpp_ref "$src"); plat=$(jq -r .platform "$src")
 repo=$(jq -r .built_by "$src" | cut -d@ -f1)
-# A stable-branch build names its commit in the tag (vpp-<ref>-<commit:9>-...).
-build=$(jq -r 'if (.vpp_branch // "") != "" then "-" + .vpp_commit[0:9] else "" end' "$src")
-gh release download "vpp-${ref}${build}-${plat}-bullseye-arm64" \
+# The release names itself in its manifest.
+gh release download "$(jq -er .release_tag "$src")" \
   --repo "$repo" --dir /tmp/vpp
 ```
 

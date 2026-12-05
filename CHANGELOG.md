@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.9] - UNRELEASED
+
+### Changes
+
+**Build and CI**
+
+- The vendored VPP API description (`SOURCE.json`) is re-taken from the VPP 26.10 build at stable/2610 18220f248, whose API files and `generated.rs` are unchanged, and CI finds a VPP release by the tag its manifest records, since every VPP build is now its own release. [#465](https://github.com/unredacted/packetframe/pull/465)
+
 ## [0.6.8] - 2026-12-04
 
 A point release on 0.6.7, about the first minutes after a reboot or a failover. An HA standby can now hold a recent copy of its primary's route ledger, pushed every few minutes over an authenticated connection, and seed from it the moment its route source connects, instead of loading the table cold. Routes through exchange members not heard from yet no longer hold a fresh VPP's first steer, and a member port that is administratively down no longer fails vpp-offload's start. Link-local destinations go to the kernel before the FIB. A 0.6.7 config and route ledger carry over unchanged.
