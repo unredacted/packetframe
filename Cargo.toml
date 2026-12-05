@@ -47,15 +47,17 @@ exclude = [
 # loads and steers sooner, `packetframe vpp restart`, a crashed
 # daemon comes back by itself), 0.6.8 (route-ledger replication
 # to an HA standby, exchange members not heard from yet no longer
-# hold the first steer, an admin-down port no longer fails the start)
-# and 0.6.9 (a local-route waits for a VLAN its port does not carry).
+# hold the first steer, an admin-down port no longer fails the start),
+# 0.6.9 (a local-route waits for a VLAN its port does not carry) and
+# 0.6.10 (an HA standby keeps VPP up while passive and follows the
+# takeover).
 # Code comments that cite 0.2.8/0.2.9/0.2.10 name versions that never
 # shipped; that work is part of 0.5.0 (see CHANGELOG.md).
 #
 # Every crate inherits this via `version.workspace = true`, and the
 # release workflow refuses a tag that disagrees with it or with the
 # root `VERSION` file — keep all three in step.
-version = "0.6.9"
+version = "0.6.10"
 edition = "2021"
 # MSRV. Never below a compiler CI has actually run: CI only builds with
 # the stable pin (which lives in `rust-toolchain.toml`), and the old

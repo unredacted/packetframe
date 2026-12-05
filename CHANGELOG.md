@@ -28,13 +28,41 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.10] - UNRELEASED
+## [0.6.10] - 2026-12-05
+
+A point release on 0.6.9 for HA standbys. A passive standby runs its primary's config on a different kernel bridge: its trunks sit outside the bridge, carry no VLAN and receive only their own MAC until it takes over. vpp-offload now starts and keeps VPP up in that state, and follows the takeover as the bridge fills in, without a restart. A 0.6.9 config and route ledger carry over unchanged.
+
+### Upgrading from 0.6.9
+
+1. Install the 0.6.10 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.9. VPP, its steering and its routes stay up.
+
+- **A steering port is planned again when its kernel bridge changes under it** (it joins or leaves the bridge, or its VLANs or receive MACs move), with the new event `port_reshaped`. On a primary this follows a bridge re-provisioned under a running daemon, which 0.6.9 kept steering with its start-time plan.
+- **The sampler plugin is built against the same VPP as 0.6.9's** (26.10 at stable/2610 18220f248).
+- **Rolling back to 0.6.9** needs no config change.
 
 ### Changes
 
 **vpp-offload**
 
 - An HA standby keeps VPP up while passive and follows the takeover without a restart. A `v6-divert` VLAN its trunk does not carry yet waits, out of the plan, instead of refusing vpp-offload's start. A steering port whose bridge membership, VLANs or receive MACs change is planned again once VPP holds what the plan diverts (event `port_reshaped`). Its VF accepts the bridge's MAC from the next placement pass. A VPP refusal while following the bridge is retried instead of tearing VPP down mid-load. A flooding neighbour no longer holds a dark trunk in use while its bridge domain has a live member. [#468](https://github.com/unredacted/packetframe/pull/468)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.10/packetframe_0.6.10_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.10/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.10_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.9...v0.6.10
 
 ## [0.6.9] - 2026-12-05
 
