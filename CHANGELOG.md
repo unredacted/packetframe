@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- A `local-route` on a `vlans all` port that does not carry its VLAN at attach, as on an HA standby whose trunks sit outside the bridge until it takes over, no longer fails the attach and restarts VPP every 30 s. The route waits, is named on the `ports` row, holds the first steer, and goes in at the VLAN refresh that brings the VLAN, without a restart. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+- A `local-route` on a `vlans all` port that does not carry its VLAN at attach, as on an HA standby whose trunks sit outside the bridge until it takes over, no longer fails the attach and restarts VPP every 30 s. The route waits, is named on the `ports` row, holds the first steer, and goes in at the VLAN refresh that brings the VLAN, without a restart. [#466](https://github.com/unredacted/packetframe/pull/466)
 
 ## [0.6.8] - 2026-12-05
 
