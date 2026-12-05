@@ -573,7 +573,7 @@ fn prefix_of(p: Ipv4Prefix) -> Prefix {
 
 /// `02:55:66:77:88:56`, for error messages an operator compares against
 /// `ip link` output.
-fn hex_mac(m: &[u8; 6]) -> String {
+pub(crate) fn hex_mac(m: &[u8; 6]) -> String {
     m.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -1052,6 +1052,36 @@ fn set_accept_macs(
             "secondary MAC accepted — frames addressed to the bridge now classify instead \
              of punting, without moving what the NIC delivers"
         );
+    }
+    Ok(())
+}
+
+/// Add one secondary MAC to a member's VF at runtime: the bridge MAC of a
+/// port that joined the bridge after attach (an HA standby taking
+/// over). The same call [`set_accept_macs`] makes at attach; VPP's
+/// duplicate refusal (`DUPLICATE_SECONDARY_RETVAL`) means the VF already
+/// holds it, so it counts as accepted.
+pub(crate) fn add_accept_mac(
+    t: &mut Transport,
+    port: &str,
+    sw_if_index: u32,
+    mac: [u8; 6],
+) -> Result<(), AttachError> {
+    let reply = t.request::<SwInterfaceAddDelMacAddress, SwInterfaceAddDelMacAddressReply>(
+        SwInterfaceAddDelMacAddress {
+            context: 0,
+            sw_if_index,
+            addr: mac,
+            is_add: 1,
+        },
+    )?;
+    if reply.retval != 0 && reply.retval != DUPLICATE_SECONDARY_RETVAL {
+        return Err(AttachError::Refused {
+            step: "sw_interface_add_del_mac_address",
+            port: port.to_string(),
+            retval: reply.retval,
+            detail: hex_mac(&mac),
+        });
     }
     Ok(())
 }

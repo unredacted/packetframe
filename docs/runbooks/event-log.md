@@ -119,6 +119,7 @@ Kinds are stable: scripts and alerts may key on them.
 | `nic_irqs_moved` | NIC queue IRQs that attach had moved off VPP's cores were found back on them (a port re-opened: a speed change, a udapi reconfig) and were moved off again ([IRQ affinity before attach](vpp-offload.md#irq-affinity-before-attach)). Checked every 2 s; reported at most once per 5 min, with everything moved since the last | `irqs`, `ifaces`, `vpp_cores` |
 | `port_waiting` | A member port is administratively down, so the driver takes no ntuple rule on it: its rule table, `steer-capacity` and steering wait until it comes up ([a port that is down](vpp-offload.md#a-member-port-that-is-administratively-down)). At start (`at: start`) or when it goes down later | `port`, `at` (at start only) |
 | `port_in_service` | A waiting member port came up: `steer-capacity` is applied to it and the steering is planned again with it, from `Ready` or `Steered` | `port` |
+| `port_reshaped` | A steering member's kernel bridge changed under it (it joined or left the bridge, or its VLANs or receive MACs moved): the steering is planned again once VPP holds what the plan diverts | `port` |
 
 **fast-path**
 

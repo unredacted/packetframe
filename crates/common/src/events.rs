@@ -234,6 +234,10 @@ pub mod kind {
     /// A member port that was waiting came up (`port`): `steer-capacity`
     /// is applied and the steering is planned again with it.
     pub const PORT_IN_SERVICE: &str = "port_in_service";
+    /// A steering member's kernel bridge changed under it (`port`): it
+    /// joined or left the bridge, or its VLANs or receive MACs moved. Its
+    /// steering is planned again once VPP holds what the plan diverts.
+    pub const PORT_RESHAPED: &str = "port_reshaped";
 
     // --- fast-path ---
     /// `wan-egress` put back policy rules that had disappeared from the

@@ -50,6 +50,21 @@
 //! moment, and the link gate, which reads VPP's view of the member,
 //! keeps refusing a steer while routes egress it. No plan is made on the
 //! way down: the other ports' rules have no reason to move.
+//!
+//! ## When its bridge changes under it
+//!
+//! A steering port's plan also depends on the kernel bridge: the MACs
+//! frames to the router arrive with on it (the bridge's, once it is a
+//! member) and, on a `vlans all` trunk, which of its `v6-divert` VLANs
+//! the bridge carries. An HA standby's trunks sit outside the bridge
+//! until it takes over, so a plan made there names the port's own MAC
+//! and no v6 VLAN, and would stay that way. The watch therefore keeps
+//! each steering port's [`PortShape`] (master, tagged VLANs, receive
+//! MACs), read every [`SHAPE_EVERY`], and owes a plan when one changes,
+//! exactly as for a port coming up. The loop takes it only once VPP can
+//! receive what it diverts: the VF accepts every receive MAC and each
+//! diverted VLAN has its subinterface ([`PortWatch::needs`]); until
+//! then it is tried again every [`SOON`].
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -60,6 +75,23 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// How often a plan that could not be made or taken is tried again.
 pub const REPLAN_EVERY: Duration = Duration::from_secs(30);
+
+/// How often each steering port's bridge shape is read.
+pub const SHAPE_EVERY: Duration = Duration::from_secs(2);
+
+/// How soon a plan VPP is not ready for yet is tried again: VPP follows
+/// a new VLAN or bridge MAC at its next placement pass, seconds away.
+pub const SOON: Duration = Duration::from_secs(2);
+
+/// What a steering port's plan reads from the kernel bridge: its master,
+/// the VLANs the bridge carries tagged on it, and the MACs frames to the
+/// router arrive with on it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortShape {
+    pub master: Option<String>,
+    pub tagged: Vec<u16>,
+    pub macs: Vec<[u8; 6]>,
+}
 
 /// `IFF_UP` from `include/uapi/linux/if.h`.
 const IFF_UP: u32 = 0x1;
@@ -110,6 +142,11 @@ pub fn table_refused_while_down(sysfs_net: &Path, iface: &str) -> bool {
 pub trait PortService {
     /// [`admin_up_in`] for one member port.
     fn admin_up(&self, port: &str) -> Result<bool, String>;
+    /// The port's [`PortShape`] now; `None` when it cannot be read, which
+    /// is not evidence of a change.
+    fn shape(&self, _port: &str) -> Option<PortShape> {
+        None
+    }
     /// Apply `steer-capacity` to a port that just came up. Advisory, as
     /// at attach: a short table is logged and the plan says the rest.
     fn ensure_capacity(&self, cfg: &crate::VppOffloadConfig, port: &str);
@@ -129,6 +166,9 @@ pub enum Change {
     Down(String),
     /// A waiting port came up: it is to be brought in.
     Up(String),
+    /// A steering port's bridge shape changed (it joined or left the
+    /// bridge, or its VLANs or receive MACs moved): planned again.
+    Reshaped(String),
 }
 
 /// The loop's watch over the member ports' admin state.
@@ -156,6 +196,10 @@ pub struct PortWatch {
     replan_failing: Option<String>,
     /// The last flags read error, likewise.
     read_failing: Option<String>,
+    /// Each steering port's bridge shape as last read; a port missing
+    /// here has not been read yet.
+    shapes: std::collections::BTreeMap<String, PortShape>,
+    last_shape_check: Option<Instant>,
 }
 
 impl PortWatch {
@@ -167,7 +211,7 @@ impl PortWatch {
         ports: Vec<String>,
         waiting: &[String],
     ) -> Self {
-        Self {
+        let mut w = Self {
             service,
             cfg,
             ports,
@@ -176,7 +220,73 @@ impl PortWatch {
             replan_at: None,
             replan_failing: None,
             read_failing: None,
+            shapes: std::collections::BTreeMap::new(),
+            last_shape_check: None,
+        };
+        // The shape attach planned from: read as close to its plan as
+        // the watch can be.
+        for port in w.steering_ports() {
+            if let Some(shape) = w.service.shape(&port) {
+                w.shapes.insert(port, shape);
+            }
         }
+        w
+    }
+
+    /// The `steer on` ports, in config order.
+    fn steering_ports(&self) -> Vec<String> {
+        self.cfg
+            .ports
+            .iter()
+            .filter(|l| l.2)
+            .map(|l| l.0.clone())
+            .collect()
+    }
+
+    /// `v6-divert` VLANs of `vlans all` steering ports that the bridge
+    /// does not carry on them yet, one line per port: left out of the
+    /// plan until it does ([`crate::VppOffloadConfig::v6_steering`]).
+    pub fn v6_waiting(&self) -> Vec<String> {
+        self.steering_ports()
+            .into_iter()
+            .filter_map(|p| {
+                let shape = self.shapes.get(&p)?;
+                let vids = self.cfg.v6_divert_waiting(&p, &shape.tagged);
+                (!vids.is_empty()).then(|| {
+                    format!(
+                        "{p} vlan {}",
+                        vids.iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// What VPP must have before a plan drawn from the shapes now can be
+    /// taken: per steering port in service, the receive MACs its VF must
+    /// accept and the `v6-divert` VLANs its subinterfaces must exist for.
+    /// A port not read yet asks nothing.
+    pub fn needs(&self) -> Vec<(String, Vec<[u8; 6]>, Vec<u16>)> {
+        use packetframe_common::config::VppV6Divert;
+        self.steering_ports()
+            .into_iter()
+            .filter(|p| !self.waiting.contains(p))
+            .filter_map(|p| {
+                let shape = self.shapes.get(&p)?;
+                let vids = match self.cfg.v6_divert.iter().find(|(i, _)| *i == p) {
+                    Some((_, VppV6Divert::Vlans(v))) => v
+                        .iter()
+                        .copied()
+                        .filter(|v| shape.tagged.contains(v))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Some((p, shape.macs.clone(), vids))
+            })
+            .collect()
     }
 
     /// The ports waiting now, in name order.
@@ -203,13 +313,60 @@ impl PortWatch {
     /// flags cannot be read keeps the state it had: one failed read must
     /// not take a port in or out.
     pub fn tick(&mut self, now: Instant) -> Vec<Change> {
-        if self
+        let mut changes = if self
             .last_check
             .is_some_and(|t| now.saturating_duration_since(t) < CHECK_EVERY)
         {
-            return Vec::new();
+            Vec::new()
+        } else {
+            self.check(now)
+        };
+        if self
+            .last_shape_check
+            .is_none_or(|t| now.saturating_duration_since(t) >= SHAPE_EVERY)
+        {
+            changes.extend(self.check_shapes(now));
         }
-        self.check(now)
+        changes
+    }
+
+    /// Read every steering port's bridge shape, and owe a plan for any
+    /// that changed. A port's first successful read is its baseline, and
+    /// an unreadable shape keeps the last one.
+    pub fn check_shapes(&mut self, now: Instant) -> Vec<Change> {
+        self.last_shape_check = Some(now);
+        let mut changes = Vec::new();
+        for port in self.steering_ports() {
+            let Some(shape) = self.service.shape(&port) else {
+                continue;
+            };
+            match self.shapes.get(&port) {
+                Some(old) if *old == shape => {}
+                None => {
+                    self.shapes.insert(port, shape);
+                }
+                Some(old) => {
+                    tracing::info!(
+                        port = %port,
+                        master_before = ?old.master,
+                        master = ?shape.master,
+                        vlans_before = ?old.tagged,
+                        vlans = ?shape.tagged,
+                        macs_before = old.macs.len(),
+                        macs = shape.macs.len(),
+                        "vpp-offload: a steering port's bridge changed under it; planning \
+                         its steering again once VPP holds the new VLANs and MACs"
+                    );
+                    self.shapes.insert(port.clone(), shape);
+                    if !self.waiting.contains(&port) {
+                        self.replan_at = Some(self.replan_at.map_or(now, |t| t.min(now)));
+                        self.replan_failing = None;
+                    }
+                    changes.push(Change::Reshaped(port));
+                }
+            }
+        }
+        changes
     }
 
     /// Read the admin state now, whatever the pace: before the loop
@@ -260,6 +417,8 @@ impl PortWatch {
                     self.replan_at = Some(now);
                     self.replan_failing = None;
                 }
+                // Only `check_shapes` reports these.
+                Change::Reshaped(_) => {}
             }
         }
         changes
@@ -289,7 +448,7 @@ impl PortWatch {
         if self.replan_at.take().is_some() {
             tracing::info!(
                 waiting = ?self.waiting,
-                "vpp-offload: steering re-planned with the ports that came up"
+                "vpp-offload: steering re-planned with the ports that came up or changed"
             );
         }
         self.replan_failing = None;
@@ -302,11 +461,25 @@ impl PortWatch {
             tracing::warn!(
                 reason = %why,
                 retry_secs = REPLAN_EVERY.as_secs(),
-                "vpp-offload: steering not yet re-planned for a port that came up"
+                "vpp-offload: steering not yet re-planned for a port that came up or changed"
             );
             self.replan_failing = Some(why);
         }
         self.replan_at = Some(now + REPLAN_EVERY);
+    }
+
+    /// VPP is not ready for the plan yet (a VF that does not accept a
+    /// receive MAC, a diverted VLAN with no subinterface): tried again
+    /// after [`SOON`], not [`REPLAN_EVERY`].
+    pub fn replan_soon(&mut self, now: Instant, why: String) {
+        if self.replan_failing.as_deref() != Some(why.as_str()) {
+            tracing::info!(
+                reason = %why,
+                "vpp-offload: steering re-plan waits for VPP to follow the bridge"
+            );
+            self.replan_failing = Some(why);
+        }
+        self.replan_at = Some(now + SOON);
     }
 
     /// Why the last plan for a port that came up did not land, if one
@@ -421,6 +594,8 @@ mod tests {
         capacity: Vec<String>,
         plans: Vec<BTreeSet<String>>,
         plan_error: Option<String>,
+        /// A port missing here reads as unreadable.
+        shapes: Vec<(String, PortShape)>,
     }
 
     struct Fake(Rc<RefCell<World>>);
@@ -437,6 +612,14 @@ mod tests {
         }
         fn ensure_capacity(&self, _cfg: &crate::VppOffloadConfig, port: &str) {
             self.0.borrow_mut().capacity.push(port.to_string());
+        }
+        fn shape(&self, port: &str) -> Option<PortShape> {
+            self.0
+                .borrow()
+                .shapes
+                .iter()
+                .find(|(p, _)| p == port)
+                .map(|(_, s)| s.clone())
         }
         fn plan(
             &self,
@@ -465,6 +648,140 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    const OWN: [u8; 6] = [0x02, 0, 0, 0, 0, 0x04];
+    const BRIDGE: [u8; 6] = [0x02, 0, 0, 0, 0xb0, 0x01];
+
+    fn set_shape(w: &Rc<RefCell<World>>, port: &str, shape: Option<PortShape>) {
+        let mut w = w.borrow_mut();
+        w.shapes.retain(|(p, _)| p != port);
+        if let Some(s) = shape {
+            w.shapes.push((port.to_string(), s));
+        }
+    }
+
+    /// An HA standby's trunk: eth4 `steer on`, `vlans all`, IPv6 diverted
+    /// on vlan 1337; eth2 a plain `steer on` port.
+    fn trunk_cfg() -> crate::VppOffloadConfig {
+        crate::VppOffloadConfig {
+            ports: [("eth2", true), ("eth4", true)]
+                .iter()
+                .map(|(p, s)| (p.to_string(), 1, *s, Vec::new(), None))
+                .collect(),
+            trunk_ports: vec!["eth4".into()],
+            v6_divert: vec![(
+                "eth4".into(),
+                packetframe_common::config::VppV6Divert::Vlans(vec![1337]),
+            )],
+            ..Default::default()
+        }
+    }
+
+    /// The takeover, as the watch sees it: the trunk joins the bridge,
+    /// carries the diverted VLAN and receives the bridge's MAC. A plan is
+    /// owed, and what VPP must hold first follows the new shape.
+    #[test]
+    fn a_steering_port_that_joins_the_bridge_is_planned_again() {
+        let world = Rc::new(RefCell::new(World::default()));
+        let passive = PortShape {
+            master: None,
+            tagged: vec![],
+            macs: vec![OWN],
+        };
+        set_shape(&world, "eth4", Some(passive.clone()));
+        let mut watch = PortWatch::new(
+            Box::new(Fake(world.clone())),
+            trunk_cfg(),
+            vec!["eth2".into(), "eth4".into()],
+            &[],
+        );
+        let t0 = Instant::now();
+        // The shape attach planned from is the baseline: nothing owed.
+        assert!(watch.tick(t0).is_empty());
+        assert!(!watch.replan_due(t0));
+        assert_eq!(watch.v6_waiting(), vec!["eth4 vlan 1337".to_string()]);
+        assert_eq!(watch.needs(), vec![("eth4".to_string(), vec![OWN], vec![])]);
+
+        // Unreadable: not a change.
+        set_shape(&world, "eth4", None);
+        assert!(watch.tick(t0 + SHAPE_EVERY).is_empty());
+        assert!(!watch.replan_due(t0 + SHAPE_EVERY));
+
+        // Joined the bridge.
+        set_shape(
+            &world,
+            "eth4",
+            Some(PortShape {
+                master: Some("switch0".into()),
+                tagged: vec![1, 1337],
+                macs: vec![BRIDGE],
+            }),
+        );
+        // Paced by SHAPE_EVERY.
+        let early = t0 + SHAPE_EVERY + Duration::from_millis(10);
+        assert!(watch.tick(early).is_empty());
+        let t1 = t0 + 2 * SHAPE_EVERY;
+        assert_eq!(watch.tick(t1), vec![Change::Reshaped("eth4".into())]);
+        assert!(watch.replan_due(t1));
+        assert!(watch.v6_waiting().is_empty());
+        assert_eq!(
+            watch.needs(),
+            vec![("eth4".to_string(), vec![BRIDGE], vec![1337])]
+        );
+
+        // VPP not there yet: tried again soon, not in REPLAN_EVERY.
+        watch.replan_soon(t1, "no subif yet".into());
+        assert!(!watch.replan_due(t1));
+        assert!(watch.replan_due(t1 + SOON));
+        assert_eq!(watch.replan_pending(), Some("no subif yet"));
+        assert!(watch.plan(t1 + SOON).is_some());
+        watch.replanned();
+        assert!(!watch.replan_due(t1 + SOON));
+
+        // Unchanged since: nothing more.
+        assert!(watch.tick(t1 + 2 * SHAPE_EVERY).is_empty());
+    }
+
+    /// A port that is waiting (admin-down) has its shape followed but no
+    /// plan owed for it: it is planned when it comes up.
+    #[test]
+    fn a_waiting_port_reshaped_owes_no_plan() {
+        let world = Rc::new(RefCell::new(World::default()));
+        set(&world, "eth4", Ok(false));
+        set_shape(
+            &world,
+            "eth4",
+            Some(PortShape {
+                master: None,
+                tagged: vec![],
+                macs: vec![OWN],
+            }),
+        );
+        let mut watch = PortWatch::new(
+            Box::new(Fake(world.clone())),
+            trunk_cfg(),
+            vec!["eth2".into(), "eth4".into()],
+            &["eth4".into()],
+        );
+        let t0 = Instant::now();
+        assert!(watch.tick(t0).is_empty());
+        set_shape(
+            &world,
+            "eth4",
+            Some(PortShape {
+                master: Some("switch0".into()),
+                tagged: vec![1337],
+                macs: vec![BRIDGE],
+            }),
+        );
+        let t1 = t0 + SHAPE_EVERY;
+        assert_eq!(watch.tick(t1), vec![Change::Reshaped("eth4".into())]);
+        assert!(!watch.replan_due(t1), "it is waiting");
+        assert!(
+            watch.needs().is_empty(),
+            "a waiting port asks nothing of VPP"
+        );
     }
 
     fn set(w: &Rc<RefCell<World>>, port: &str, state: Result<bool, String>) {

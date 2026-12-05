@@ -43,11 +43,12 @@ use packetframe_vpp_offload::vpp_api::generated::{
     IpRouteAddDelReply, IpRouteDetails, IpRouteLookup, IpRouteLookupReply, L2FibTableDetails,
     L2InterfaceVlanTagRewrite, L2InterfaceVlanTagRewriteReply, L2fibAddDel, L2fibAddDelReply,
     MessageTableEntry, Prefix, SockclntCreateReply, SwInterfaceAddDelAddressReply,
-    SwInterfaceAddDelMacAddressReply, SwInterfaceDetails, SwInterfaceSetFlagsReply,
-    SwInterfaceSetL2Bridge, SwInterfaceSetL2BridgeReply, SwInterfaceSetMacAddressReply,
-    SwInterfaceSetMtu, SwInterfaceSetMtuReply, SwInterfaceSetPromiscReply,
-    SwInterfaceSetRxPlacement, SwInterfaceSetRxPlacementReply, SwInterfaceSetUnnumberedReply,
-    ADDRESS_IP4, ADDRESS_IP6, FIB_API_PATH_NH_PROTO_IP4, FIB_API_PATH_TYPE_NORMAL, MESSAGE_META,
+    SwInterfaceAddDelMacAddress, SwInterfaceAddDelMacAddressReply, SwInterfaceDetails,
+    SwInterfaceSetFlagsReply, SwInterfaceSetL2Bridge, SwInterfaceSetL2BridgeReply,
+    SwInterfaceSetMacAddressReply, SwInterfaceSetMtu, SwInterfaceSetMtuReply,
+    SwInterfaceSetPromiscReply, SwInterfaceSetRxPlacement, SwInterfaceSetRxPlacementReply,
+    SwInterfaceSetUnnumberedReply, ADDRESS_IP4, ADDRESS_IP6, FIB_API_PATH_NH_PROTO_IP4,
+    FIB_API_PATH_TYPE_NORMAL, MESSAGE_META,
 };
 use packetframe_vpp_offload::vpp_api::generated::{
     AfPacketCreateV3, AfPacketCreateV3Reply, AfPacketDelete, AfPacketDeleteReply, AfPacketDetails,
@@ -703,6 +704,20 @@ fn serve(
                 .encode(&mut out);
             }
             "sw_interface_add_del_mac_address" => {
+                let mut d = Decoder::new(&req);
+                let r = SwInterfaceAddDelMacAddress::decode(&mut d)
+                    .expect("decodes as a secondary MAC op");
+                // Which MAC on which interface, beside the generic name.
+                let _ = tx.send(Event::Msg(format!(
+                    "secondary mac if={} mac={} add={}",
+                    r.sw_if_index,
+                    r.addr
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                    r.is_add
+                )));
                 out = reply_head("sw_interface_add_del_mac_address_reply");
                 SwInterfaceAddDelMacAddressReply {
                     context: ctx,

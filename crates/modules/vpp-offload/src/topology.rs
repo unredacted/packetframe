@@ -272,6 +272,12 @@ pub trait Topology {
     fn port_vlans(&self) -> Result<PortVlans, String>;
     /// The bridge `port` is enslaved to, if any.
     fn master_of(&self, port: &str) -> Option<String>;
+    /// The MAC of `port`'s bridge master, when it has one: frames to the
+    /// router arrive with it, so the port's VF must accept it
+    /// ([`crate::engine::ConvergenceEngine`] follows it at runtime).
+    fn master_mac(&self, _port: &str) -> Option<[u8; 6]> {
+        None
+    }
     /// The kernel's L3 device for `bridge`/`vid`, if the router has one —
     /// a VLAN with no L3 device on the router has no neighbours to reach.
     fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3>;
@@ -557,6 +563,12 @@ impl Topology for KernelTopology {
     fn master_of(&self, port: &str) -> Option<String> {
         let link = std::fs::read_link(format!("/sys/class/net/{port}/master")).ok()?;
         Some(link.file_name()?.to_str()?.to_string())
+    }
+
+    fn master_mac(&self, port: &str) -> Option<[u8; 6]> {
+        packetframe_common::topology::parse_mac(
+            &std::fs::read_to_string(format!("/sys/class/net/{port}/master/address")).ok()?,
+        )
     }
 
     fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3> {

@@ -1208,6 +1208,9 @@ pub struct ConvergenceEngine {
     /// about it: `vlans all` stops following new VLANs and untagged
     /// changes while it stands, and health says so.
     vlans_error: Option<String>,
+    /// What VPP refused at the last placement pass's VLAN follow, if it
+    /// refused anything ([`Self::refresh_placement`]).
+    reconcile_error: Option<String>,
     /// Old adjacencies of moved neighbours, `(sw_if_index, nexthop)`,
     /// removed only once the routes naming them have been re-programmed
     /// ([`Self::settle_moves`]). Deleting first would leave every route
@@ -1432,6 +1435,7 @@ impl ConvergenceEngine {
             fdb: crate::topology::FdbSnapshot::default(),
             fdb_error: None,
             vlans_error: None,
+            reconcile_error: None,
             moved_from: Vec::new(),
             trunk_ports: Vec::new(),
             l2fib: std::collections::HashMap::new(),
@@ -1779,6 +1783,9 @@ impl ConvergenceEngine {
     /// the next restart, which costs nothing — nothing can be placed on a
     /// VLAN the FDB no longer has.
     fn reconcile_vlans(&mut self) -> Result<(), EngineError> {
+        // A member that joined the bridge since attach: its VF accepts the
+        // bridge's MAC before any plan diverts frames addressed to it.
+        self.ensure_accept_macs()?;
         // An unreadable bridge or no loopback yet stops the topology work,
         // not the clamps: a reload's clamp change is applied against the
         // interfaces already known.
@@ -2796,14 +2803,91 @@ impl ConvergenceEngine {
     }
 
     /// Why the bridge tables — the FDB, or the port VLANs — cannot be
-    /// read right now, if they cannot.
+    /// read right now, if they cannot; or why VPP refused following them
+    /// at the last pass.
     pub fn fdb_unreadable(&self) -> Option<String> {
-        match (&self.fdb_error, &self.vlans_error) {
-            (None, None) => None,
-            (Some(f), None) => Some(f.clone()),
-            (None, Some(v)) => Some(format!("port VLANs: {v}")),
-            (Some(f), Some(v)) => Some(format!("{f}; port VLANs: {v}")),
+        let mut parts = Vec::new();
+        if let Some(f) = &self.fdb_error {
+            parts.push(f.clone());
         }
+        if let Some(v) = &self.vlans_error {
+            parts.push(format!("port VLANs: {v}"));
+        }
+        if let Some(r) = &self.reconcile_error {
+            parts.push(format!(
+                "VPP refused following the bridge (retried each pass): {r}"
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Have each member's VF accept its bridge master's MAC, for a port
+    /// that joined the bridge since attach. Recorded on the port so every
+    /// later attach (a respawned VPP) adds it too. A MAC already held, or
+    /// the port's own, sends nothing; a port without a VF yet waits.
+    fn ensure_accept_macs(&mut self) -> Result<(), EngineError> {
+        for i in 0..self.ports.len() {
+            let port = self.ports[i].port.clone();
+            let Some(mac) = self.topology.master_mac(&port) else {
+                continue;
+            };
+            if mac == self.ports[i].pf_mac || self.ports[i].accept_macs.contains(&mac) {
+                continue;
+            }
+            let Some(vf) = self
+                .port_index
+                .get(&crate::sink::NexthopTarget::Vf { port: port.clone() })
+            else {
+                continue;
+            };
+            let t = self.transport.as_mut().ok_or(EngineError::NotConnected)?;
+            if let Err(e) = crate::attach::add_accept_mac(t, &port, vf, mac) {
+                if matches!(e, AttachError::Transport(_)) {
+                    self.disconnect();
+                }
+                return Err(e.into());
+            }
+            self.ports[i].accept_macs.push(mac);
+            tracing::info!(
+                port = %port,
+                bridge_mac = %crate::attach::hex_mac(&mac),
+                "member joined the bridge; its VF now accepts the bridge's MAC as a secondary \
+                 address, before any steering diverts frames addressed to it"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether VPP can take what a plan for `port` diverts: its VF accepts
+    /// every receive MAC (its own, or one added as a secondary), and each
+    /// of `vlans` has its subinterface. `Err` says what is missing.
+    pub fn vpp_holds(&self, port: &str, macs: &[[u8; 6]], vlans: &[u16]) -> Result<(), String> {
+        if self.transport.is_none() {
+            return Err("VPP is not connected".into());
+        }
+        let Some(p) = self.ports.iter().find(|p| p.port == port) else {
+            return Ok(());
+        };
+        if let Some(mac) = macs
+            .iter()
+            .find(|m| **m != p.pf_mac && !p.accept_macs.contains(m))
+        {
+            return Err(format!(
+                "{port}'s VF does not accept {} yet",
+                crate::attach::hex_mac(mac)
+            ));
+        }
+        if let Some(v) = vlans.iter().find(|v| {
+            self.port_index
+                .get(&crate::sink::NexthopTarget::Subif {
+                    port: port.to_string(),
+                    vlan: **v,
+                })
+                .is_none()
+        }) {
+            return Err(format!("VPP has no subinterface for {port} vlan {v} yet"));
+        }
+        Ok(())
     }
 
     /// Where the FDB puts `(dev, mac)`, for a `BridgeVlan` device — or
@@ -2866,7 +2950,27 @@ impl ConvergenceEngine {
             return Ok(0);
         }
         self.read_fdb();
-        self.reconcile_vlans()?;
+        // A refusal VPP answered is retried at the next pass, in every
+        // state: a VLAN or MAC that arrives mid-resync (an HA standby
+        // taking over while it loads) must not turn into a convergence
+        // failure that tears down the VPP and loads it again. A lost API
+        // still fails the step.
+        match self.reconcile_vlans() {
+            Ok(()) => self.reconcile_error = None,
+            Err(e) if e.api_lost() || self.transport.is_none() => return Err(e),
+            Err(e) => {
+                let e = e.to_string();
+                if self.reconcile_error.as_deref() != Some(e.as_str()) {
+                    tracing::warn!(
+                        error = %e,
+                        "VPP refused following a bridge change (a VLAN's interface, a \
+                         bridge domain, an attached route or the bridge MAC); retried at \
+                         the next placement pass"
+                    );
+                }
+                self.reconcile_error = Some(e);
+            }
+        }
         let mut changed = Vec::new();
         for (ip, dev, mac) in self.carried_neighbours(src) {
             // Retries a classification an earlier read could not make.
@@ -3582,6 +3686,15 @@ impl ConvergenceEngine {
             .collect()
     }
 
+    /// Re-judge each scanned interface's `in_use` from the egress set as
+    /// the scan just recorded in `last_dead_scan` decides it.
+    fn rejudge_in_use(&self, scan: &mut [crate::verify::DeadInterface]) {
+        let active = self.active_egress_indices();
+        for d in scan.iter_mut() {
+            d.in_use = active.contains(&d.sw_if_index);
+        }
+    }
+
     /// The freshest dark-interface observation available. Both the steer
     /// gate's scan and every completed verify (a re-run included) write the
     /// cache, so it is whichever looked last: a port restored between the
@@ -3791,6 +3904,14 @@ impl ConvergenceEngine {
         for p in &mut ports {
             if let Some(mtu) = self.topology.mtu(&p.port) {
                 p.mtu = Some(mtu);
+            }
+            // Likewise the bridge MAC: a port that joined the bridge after
+            // bring-up (an HA standby's trunk at the takeover) has its VF
+            // accept the bridge's MAC on every later attach too.
+            if let Some(mac) = self.topology.master_mac(&p.port) {
+                if mac != p.pf_mac && !p.accept_macs.contains(&mac) {
+                    p.accept_macs.push(mac);
+                }
             }
         }
         let known = std::mem::take(&mut self.recorded_indices);
@@ -5508,6 +5629,12 @@ impl ConvergenceEngine {
             self.drainer.families(),
         ) {
             Ok(mut outcome) => {
+                // `in_use` judged against the links this pass just read,
+                // as the steer gate's own scan does ([`Self::dead_members`]).
+                self.last_dead_scan = Some(outcome.dead_interfaces.clone());
+                let mut dead = std::mem::take(&mut outcome.dead_interfaces);
+                self.rejudge_in_use(&mut dead);
+                outcome.dead_interfaces = dead;
                 let counts = self.counts();
                 outcome.unexempted_local = counts.unexempted_local;
                 // The pass read the ledger's count, which holds the routes
@@ -5559,12 +5686,17 @@ impl ConvergenceEngine {
         let Some(t) = self.transport.as_mut() else {
             return Err(EngineError::NotConnected);
         };
-        let scan = crate::verify::dead_interface_scan(t, &self.port_index.indices(), &active)
+        let mut scan = crate::verify::dead_interface_scan(t, &self.port_index.indices(), &active)
             .map_err(EngineError::Transport)?;
         // Kept for the health surface. A FAILED scan deliberately leaves
         // the previous one standing rather than clearing it: "we could
         // not look" is not evidence a dark port came back, and the
         // steer gate refuses on that error anyway.
+        self.last_dead_scan = Some(scan.clone());
+        // `in_use` again against THIS scan's links: a flooding
+        // neighbour's domain counts only when all its members are dark,
+        // which the set computed before the scan judged from an older one.
+        self.rejudge_in_use(&mut scan);
         self.last_dead_scan = Some(scan.clone());
         Ok(scan)
     }
@@ -5580,6 +5712,14 @@ impl ConvergenceEngine {
     /// neighbour's L2FIB entry pins — or, for one that floods, every
     /// member. Those are what the link gate must see as in use; the BVI
     /// alone would let a steer start over a dark trunk (review finding).
+    ///
+    /// Except that a flooding neighbour is reached through any live member
+    /// of the domain: VPP floods every member, so a dark one only drops
+    /// its own copy. Its members count as in use only when none of them
+    /// is live, by the freshest link observation ([`Self::latest_dead`]).
+    /// Otherwise a just-promoted HA standby, whose FDB is cold and whose
+    /// neighbours all flood, could not steer while one trunk is dark,
+    /// until every bridged host had been heard on a live one.
     ///
     /// **IPv4's gate, under `v6 on`.** Only adjacencies an IPv4 route can
     /// use count: every v4 neighbour, plus any v6 neighbour an installed
@@ -5618,13 +5758,30 @@ impl ConvergenceEngine {
             .filter(|(_, nh)| admit(nh))
             .collect();
         let mut active: std::collections::HashSet<u32> = on.iter().map(|(i, _)| *i).collect();
+        let dead: std::collections::HashSet<u32> = self
+            .latest_dead()
+            .iter()
+            .filter(|d| !(d.admin_up && d.link_up))
+            .map(|d| d.sw_if_index)
+            .collect();
         for (vid, bvi) in self.port_index.bvis() {
             for (_, nh) in on.iter().filter(|(i, _)| *i == bvi) {
                 match self.l2fib_of.get(nh).and_then(|k| self.l2fib.get(k)) {
                     Some((member, _)) => {
                         active.insert(*member);
                     }
-                    None => active.extend(self.bd_members.get(&vid).into_iter().flatten()),
+                    None => {
+                        let members = self.bd_members.get(&vid).into_iter().flatten();
+                        let all_dark = self
+                            .bd_members
+                            .get(&vid)
+                            .into_iter()
+                            .flatten()
+                            .all(|m| dead.contains(m));
+                        if all_dark {
+                            active.extend(members);
+                        }
+                    }
                 }
             }
         }
@@ -6649,6 +6806,67 @@ mod tests {
         }]);
         e.dead_members().expect("scan");
         assert!(!e.port_links()[0].link_up);
+    }
+
+    /// A flooding neighbour on a BVI makes its domain's members in use
+    /// only when every member is dark: through any live member VPP's
+    /// flood reaches it. A neighbour the L2FIB pins still makes exactly
+    /// its member in use, dark or not.
+    #[test]
+    fn a_flooding_neighbour_holds_dark_members_only_when_none_is_live() {
+        use crate::verify::DeadInterface;
+        let mut e = engine();
+        const BVI: u32 = 200;
+        const A: u32 = 100;
+        const B: u32 = 101;
+        e.port_index.insert("eth4", Some(3998), A);
+        e.port_index.insert("eth5", Some(3998), B);
+        e.port_index.insert_bvi(3998, BVI);
+        e.bd_members.insert(3998, [A, B].into_iter().collect());
+        let ghost = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 6));
+        e.neighbours_installed
+            .insert((BVI, ghost), [0x02, 0, 0, 0, 0, 0x66]);
+        let dark = |idx: u32| DeadInterface {
+            sw_if_index: idx,
+            name: format!("idx{idx}"),
+            admin_up: true,
+            link_up: false,
+            in_use: false,
+        };
+
+        // A dark, B live: the flood reaches the ghost through B.
+        e.last_dead_scan = Some(vec![dark(A)]);
+        let active = e.active_egress_indices();
+        assert!(
+            !active.contains(&A),
+            "a dark member is not held by a flood a live one carries"
+        );
+        assert!(!active.contains(&B));
+
+        // Both dark: nothing reaches it, and both are in use.
+        e.last_dead_scan = Some(vec![dark(A), dark(B)]);
+        let active = e.active_egress_indices();
+        assert!(active.contains(&A) && active.contains(&B));
+
+        // Pinned behind A: A is in use whatever B does.
+        let mac = [0x02, 0, 0, 0, 0, 0x66];
+        e.l2fib
+            .insert((3998, mac), (A, [ghost].into_iter().collect()));
+        e.l2fib_of.insert(ghost, (3998, mac));
+        e.last_dead_scan = Some(vec![dark(A)]);
+        let active = e.active_egress_indices();
+        assert!(active.contains(&A) && !active.contains(&B));
+
+        // `rejudge_in_use` marks a scan against itself.
+        let mut scan = vec![dark(A), dark(B)];
+        e.l2fib.clear();
+        e.l2fib_of.clear();
+        e.last_dead_scan = Some(vec![dark(A)]);
+        e.rejudge_in_use(&mut scan);
+        assert!(
+            scan.iter().all(|d| !d.in_use),
+            "judged by the recorded scan: B live"
+        );
     }
 
     /// A scan that FAILED leaves the previous observation standing.

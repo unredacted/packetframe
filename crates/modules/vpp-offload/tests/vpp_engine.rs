@@ -2802,14 +2802,26 @@ fn a_refused_attached_route_move_is_retried() {
 
     set_untagged(&vlans, true);
     let none = Mirror { routes: vec![] };
+    // A refusal VPP answered fails nothing: it is reported, and the next
+    // pass retries it (a convergence failure here would tear down a VPP
+    // over one route).
+    e.refresh_placement(&none)
+        .expect("a refusal is retried, not a failed pass");
     assert!(
-        e.refresh_placement(&none).is_err(),
-        "the refusal is reported"
+        e.fdb_unreadable()
+            .is_some_and(|w| w.contains("VPP refused following the bridge")),
+        "the refusal is reported: {:?}",
+        e.fdb_unreadable()
     );
     assert_eq!(attached_paths_v4(&fake), vec![SUBIF_BASE], "VPP refused it");
     fake.drain_events();
 
     e.refresh_placement(&none).expect("retry");
+    assert_eq!(
+        e.fdb_unreadable(),
+        None,
+        "cleared by the pass that succeeded"
+    );
     assert_eq!(
         route_ops(&fake.drain_events()),
         vec![(true, false, vec![ASSIGNED_INDEX])]
@@ -3562,7 +3574,13 @@ fn a_refused_first_install_of_a_waiting_local_route_keeps_the_hold() {
     fake.drain_events();
 
     *vlans.lock().unwrap() = PortVlans::from_entries([("eth4".to_string(), 210, false)]);
-    assert!(e.refresh_placement(&m).is_err(), "the refusal is reported");
+    e.refresh_placement(&m)
+        .expect("a refusal is retried, not a failed pass");
+    assert!(
+        e.fdb_unreadable()
+            .is_some_and(|w| w.contains("VPP refused following the bridge")),
+        "the refusal is reported"
+    );
     assert_eq!(
         e.counts().attached_waiting,
         1,
@@ -3578,6 +3596,140 @@ fn a_refused_first_install_of_a_waiting_local_route_keeps_the_hold() {
         "acknowledged: the hold goes"
     );
     assert!(!e.counts().blocks_first_steer());
+}
+
+/// A kernel whose port joins the bridge after attach: [`Kernel`] plus a
+/// master MAC the test sets, as an HA standby's trunk gains one at the
+/// takeover.
+struct Joining {
+    inner: Kernel,
+    master_mac: std::sync::Arc<std::sync::Mutex<Option<[u8; 6]>>>,
+}
+
+impl Topology for Joining {
+    fn classify(&self, dev: &str) -> Result<Option<DevKind>, String> {
+        self.inner.classify(dev)
+    }
+    fn fdb(&self) -> Result<FdbSnapshot, String> {
+        self.inner.fdb()
+    }
+    fn port_vlans(&self) -> Result<PortVlans, String> {
+        self.inner.port_vlans()
+    }
+    fn master_of(&self, port: &str) -> Option<String> {
+        self.inner.master_of(port)
+    }
+    fn master_mac(&self, _port: &str) -> Option<[u8; 6]> {
+        *self.master_mac.lock().unwrap()
+    }
+    fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3> {
+        self.inner.bridge_l3(bridge, vid)
+    }
+}
+
+/// A member that joins the bridge after attach gets its VF to accept the
+/// bridge's MAC at the next placement pass, once, and `vpp_holds` reads
+/// the MAC as accepted only from then; a fresh attach afterwards (a
+/// respawned VPP) adds it with the rest of the port's setup.
+#[test]
+fn a_port_joining_the_bridge_has_its_vf_accept_the_bridge_mac() {
+    let vlans = std::sync::Arc::new(std::sync::Mutex::new(PortVlans::default()));
+    let master_mac = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let fake = Fake::start("join-bridge-mac");
+    let mut e = ConvergenceEngine::new(
+        &fake.path,
+        vec![PortAttach {
+            port: "eth4".into(),
+            pci_addr: "0002:07:00.1".into(),
+            port_id: 0,
+            num_rx_queues: 1,
+            pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            accept_macs: vec![],
+            mtu: None,
+            vlans: vec![],
+        }],
+        vec!["eth4".into()],
+        1_000_000,
+        FamilyPolicy::V4Only,
+        packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
+            prefix_len: 32,
+        },
+    )
+    .with_trunk_ports(vec!["eth4".into()])
+    .with_topology(Box::new(Joining {
+        inner: Kernel {
+            kinds: vec![],
+            fdb: std::sync::Arc::new(std::sync::Mutex::new(Ok(fdb_with(&[])))),
+            vlans: vlans.clone(),
+            masters: vec![],
+            l3: vec![],
+        },
+        master_mac: master_mac.clone(),
+    }));
+    let secondaries = |events: Vec<Event>| -> Vec<String> {
+        events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Event::Msg(m) if m.starts_with("secondary mac") => Some(m),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("attach");
+    assert!(
+        secondaries(fake.drain_events()).is_empty(),
+        "outside the bridge: no secondary"
+    );
+    let m = Mirror { routes: vec![] };
+    e.refresh_placement(&m).expect("refresh");
+    assert!(secondaries(fake.drain_events()).is_empty());
+    assert!(
+        e.vpp_holds("eth4", &[[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]], &[])
+            .is_ok(),
+        "its own MAC"
+    );
+    assert!(
+        e.vpp_holds("eth4", &[BRIDGE_MAC], &[]).is_err(),
+        "not the bridge's yet"
+    );
+
+    // The takeover: the trunk joins the bridge.
+    *master_mac.lock().unwrap() = Some(BRIDGE_MAC);
+    e.refresh_placement(&m).expect("refresh");
+    assert_eq!(
+        secondaries(fake.drain_events()),
+        vec![format!(
+            "secondary mac if={ASSIGNED_INDEX} mac=02:00:00:00:b0:01 add=1"
+        )],
+        "the VF accepts the bridge MAC"
+    );
+    assert!(e.vpp_holds("eth4", &[BRIDGE_MAC], &[]).is_ok());
+    e.refresh_placement(&m).expect("refresh");
+    assert!(
+        secondaries(fake.drain_events()).is_empty(),
+        "added once, not every pass"
+    );
+    assert!(
+        e.vpp_holds("eth4", &[BRIDGE_MAC], &[210]).is_err(),
+        "and a diverted VLAN needs its subif"
+    );
+    *vlans.lock().unwrap() = PortVlans::from_entries([("eth4".to_string(), 210, false)]);
+    e.refresh_placement(&m).expect("refresh");
+    assert!(e.vpp_holds("eth4", &[BRIDGE_MAC], &[210]).is_ok());
+
+    // A respawned VPP: attach adds it with the port's setup.
+    e.on_process_gone();
+    let _ = fake.drain_events();
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("re-attach");
+    assert!(
+        secondaries(fake.drain_events())
+            .iter()
+            .any(|s| s.contains("mac=02:00:00:00:b0:01")),
+        "a fresh attach accepts the bridge MAC too"
+    );
 }
 
 /// A neighbour on the port's UNTAGGED VLAN (br0 over switch0.1 on a UniFi

@@ -690,6 +690,25 @@ impl VppOffloadConfig {
         out
     }
 
+    /// The `v6-divert` VIDs of a `vlans all` trunk that the kernel
+    /// bridge does not carry tagged on it now (`carried`): left out of
+    /// its plan until it does ([`Self::v6_steering`]). Empty for a port
+    /// with a declared VLAN list, which config holds to its VIDs.
+    pub fn v6_divert_waiting(&self, iface: &str, carried: &[u16]) -> Vec<u16> {
+        use packetframe_common::config::VppV6Divert;
+        if !self.trunk_ports.iter().any(|t| t == iface) {
+            return Vec::new();
+        }
+        match self.v6_divert.iter().find(|(i, _)| i == iface) {
+            Some((_, VppV6Divert::Vlans(vids))) => vids
+                .iter()
+                .copied()
+                .filter(|v| !carried.contains(v))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The v6 half of `iface`'s plan: its `v6-divert` VLANs and the
     /// section's keeps. Empty when the port diverts no v6.
     ///
@@ -697,9 +716,14 @@ impl VppOffloadConfig {
     /// bridge carries TAGGED on it (`tagged_vlans`), because that is the
     /// set VPP's subinterfaces follow: a VID outside it has no subif, and
     /// every frame diverted on it would be punted at ethernet-input (the
-    /// w20 blackhole). An explicit `vlans` list was already held to the
-    /// same rule by config validation. Unreadable bridge VLANs refuse the
-    /// plan rather than guess.
+    /// w20 blackhole). A VID the bridge does not carry yet is left out of
+    /// the plan and WAITS ([`Self::v6_divert_waiting`]): an HA standby's
+    /// trunks sit outside the bridge until it takes over and carry no
+    /// VLAN at all, and nothing is diverted on a VLAN the port does not
+    /// carry. The port watch plans again when the bridge's VLANs on the
+    /// port change ([`crate::port_wait`]). An explicit `vlans` list was
+    /// already held to the same rule by config validation. Unreadable
+    /// bridge VLANs refuse the plan rather than guess.
     pub(crate) fn v6_steering(
         &self,
         iface: &str,
@@ -721,17 +745,14 @@ impl VppOffloadConfig {
                              on it would be dropped, so nothing is planned"
                         )
                     })?;
-                    if let Some(missing) = vids.iter().find(|v| !carried.contains(v)) {
-                        return Err(format!(
-                            "`port {iface}` diverts IPv6 on vlan {missing} (`v6-divert`), \
-                             but the kernel bridge does not carry it tagged on {iface} \
-                             (carries {carried:?}), so VPP has no subinterface for it and \
-                             every diverted frame would be punted and dropped. Drop it from \
-                             `v6-divert`, or add the VLAN to the bridge port first"
-                        ));
-                    }
+                    vids.iter()
+                        .copied()
+                        .filter(|v| carried.contains(v))
+                        .map(Some)
+                        .collect()
+                } else {
+                    vids.iter().copied().map(Some).collect()
                 }
-                vids.iter().copied().map(Some).collect()
             }
         };
         Ok(steer::V6Steering {
@@ -1391,6 +1412,23 @@ pub struct LivePorts {
 impl port_wait::PortService for LivePorts {
     fn admin_up(&self, port: &str) -> Result<bool, String> {
         self.sysfs.admin_up(port)
+    }
+
+    fn shape(&self, port: &str) -> Option<port_wait::PortShape> {
+        let master = std::fs::read_link(self.sysfs.0.join(port).join("master"))
+            .ok()
+            .and_then(|l| l.file_name().and_then(|n| n.to_str()).map(str::to_string));
+        let tagged = topology::kernel_tagged_vlans(port).ok()?;
+        let macs = topology::kernel_receive_macs(port);
+        // An unreadable VLAN table reads as no MACs: not an observation.
+        if macs.is_empty() {
+            return None;
+        }
+        Some(port_wait::PortShape {
+            master,
+            tagged,
+            macs,
+        })
     }
 
     fn ensure_capacity(&self, cfg: &VppOffloadConfig, port: &str) {
@@ -4728,11 +4766,21 @@ mod tests {
             assert_eq!(bgp, 2, "{iface}: `both` is dst + src");
         }
 
-        let e = steering_target(&c, &doc4(), ntuple::rule_table, &test_macs, &no_vlans)
-            .expect_err("the trunk no longer carries 200");
+        // A trunk that does not carry the VID (an HA standby's, outside
+        // the bridge until it takes over) plans without it: nothing is
+        // diverted on it, and the VID waits for the bridge to carry it.
+        let t = steering_target(&c, &doc4(), ntuple::rule_table, &test_macs, &no_vlans)
+            .expect("a VID not carried yet waits; it does not refuse the plan");
+        let plan = &t.targets.iter().find(|(i, _, _)| i == "eth4").unwrap().2;
         assert!(
-            e.contains("vlan 200") && e.contains("does not carry"),
-            "{e}"
+            plan.v6_divert_vlans().is_empty(),
+            "nothing diverted on vlan 200"
+        );
+        assert_eq!(c.v6_divert_waiting("eth4", &[]), vec![200]);
+        assert!(c.v6_divert_waiting("eth4", &[200]).is_empty());
+        assert!(
+            c.v6_divert_waiting("eth3", &[]).is_empty(),
+            "a declared list never waits"
         );
         let e = steering_target(&c, &doc4(), ntuple::rule_table, &test_macs, &|_: &str| {
             Err("netlink said no".to_string())
