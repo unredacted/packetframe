@@ -1084,6 +1084,14 @@ pub struct ConvergenceEngine {
     /// process. What [`Self::rehome_attached_routes`] compares against the
     /// interface the route belongs on now.
     attached_at: std::collections::HashMap<IpPrefix, Option<u32>>,
+    /// Local routes on a `vlans all` port whose VLAN the port does not
+    /// carry yet, keyed by the prefix as sent: attach had nowhere to put
+    /// them. An HA standby's trunks sit outside the kernel bridge until
+    /// it takes over, so they carry no VLAN at all then. Installed by
+    /// [`Self::rehome_attached_routes`] once a VLAN refresh gives the
+    /// VLAN its interface; until then each holds the first steer
+    /// ([`SinkCounts::attached_waiting`]). Cleared with the process.
+    attached_waiting: HashSet<IpPrefix>,
     /// Mirror prefixes currently suppressed by a `local-route` — kept
     /// as a set so health can report a count that means "routes the
     /// mirror carries that VPP deliberately does not", not a
@@ -1393,6 +1401,7 @@ impl ConvergenceEngine {
             ports,
             local_routes: Vec::new(),
             attached_at: std::collections::HashMap::new(),
+            attached_waiting: HashSet::new(),
             shadowed: HashSet::new(),
             self_addrs: HashSet::new(),
             self_nets: Vec::new(),
@@ -1743,6 +1752,16 @@ impl ConvergenceEngine {
     pub fn with_trunk_ports(mut self, ports: Vec<String>) -> Self {
         self.trunk_ports = ports;
         self
+    }
+
+    /// The local routes waiting for their VLAN
+    /// ([`Self::attached_waiting`]), in config order, one line each.
+    pub fn attached_routes_waiting(&self) -> Vec<String> {
+        self.local_routes
+            .iter()
+            .filter(|lr| self.attached_waiting.contains(&lr.prefix.network()))
+            .map(|lr| format!("{} on {} vlan {}", lr.prefix, lr.port, lr.vlan))
+            .collect()
     }
 
     /// Declare `loopback-address6`
@@ -3421,6 +3440,7 @@ impl ConvergenceEngine {
         c.unresolvable = c.unresolvable.saturating_sub(c.ix_waiting);
         c.unexempted_local = self.unexempted_local().len() as u64;
         c.mss_clamps_missing = self.mss_clamp_status().missing.len() as u64;
+        c.attached_waiting = self.attached_waiting.len() as u64;
         if self.drainer.families().carries_v6() {
             let mut v6 = self.ledger.v6_counts();
             v6.unresolvable_accepted = self.accepted_unresolvable().len() as u64;
@@ -4007,16 +4027,36 @@ impl ConvergenceEngine {
     fn install_attached_routes(&mut self) -> Result<(), EngineError> {
         for lr in self.local_routes.clone() {
             let Some(sw_if_index) = self.attached_target(&lr) else {
-                // Config guarantees the port declares this vlan (or
-                // carries it, for `vlans all`), and attach just created
-                // every subif — a miss here is an ordering bug, not an
-                // operator error, and installing onto index 0 would
-                // route the prefix to local0.
+                // A `vlans all` port carries what the kernel bridge gives
+                // it, which may not include this VLAN yet: an HA
+                // standby's trunks are outside the bridge until it takes
+                // over. The route waits for the VLAN refresh that brings
+                // the VLAN ([`Self::rehome_attached_routes`]), and holds
+                // the first steer meanwhile, since steered traffic for
+                // the prefix would follow a less specific route.
+                if self.trunk_ports.contains(&lr.port) {
+                    if self.attached_waiting.insert(lr.prefix.network()) {
+                        tracing::warn!(
+                            prefix = %lr.prefix,
+                            port = %lr.port,
+                            vlan = lr.vlan,
+                            "local-route waits: the port does not carry its VLAN yet; installed \
+                             when a VLAN refresh brings it, and the first steer waits for it"
+                        );
+                    }
+                    continue;
+                }
+                // A port with declared VLANs: config guarantees the port
+                // declares this vlan, and attach just created every
+                // subif — a miss here is an ordering bug, not an operator
+                // error, and installing onto index 0 would route the
+                // prefix to local0.
                 return Err(EngineError::AttachedRouteFailed {
                     prefix: lr.prefix.to_string(),
                     detail: format!("no subif index for {}.{}", lr.port, lr.vlan),
                 });
             };
+            self.attached_waiting.remove(&lr.prefix.network());
             // A REPLACE: whatever this prefix held — an adopted VPP's
             // route on an interface it no longer belongs on — leaves as
             // the one path lands, in one message.
@@ -4091,10 +4131,32 @@ impl ConvergenceEngine {
     /// where it belongs, one attach has not installed on this VPP yet
     /// (attach owns the first install), or one whose right interface does
     /// not exist.
+    ///
+    /// Except a route attach left waiting for its VLAN
+    /// ([`Self::attached_waiting`]): its first install is made here, by
+    /// the refresh that gave the VLAN its interface.
     fn rehome_attached_routes(&mut self) -> Result<(), EngineError> {
         for lr in self.local_routes.clone() {
             let prefix = lr.prefix.network();
             let Some(&from) = self.attached_at.get(&prefix) else {
+                if !self.attached_waiting.contains(&prefix) {
+                    continue;
+                }
+                let Some(to) = self.attached_target(&lr) else {
+                    continue;
+                };
+                // Out of the waiting set before the send: a failed send
+                // leaves it in `attached_at` as unconfirmed, which the
+                // next refresh sends again like any other.
+                self.attached_waiting.remove(&prefix);
+                self.send_attached(&lr, to)?;
+                tracing::info!(
+                    prefix = %lr.prefix,
+                    port = %lr.port,
+                    vlan = lr.vlan,
+                    sw_if_index = to,
+                    "attached route installed now that the port carries its VLAN"
+                );
                 continue;
             };
             let Some(to) = self.attached_target(&lr) else {
@@ -5606,8 +5668,10 @@ impl ConvergenceEngine {
         self.loop_index = None;
         // And the address read back on it.
         self.icmp6_source = None;
-        // The attached routes died with the FIB they sat in.
+        // The attached routes died with the FIB they sat in, and the next
+        // attach decides afresh which wait.
         self.attached_at.clear();
+        self.attached_waiting.clear();
         // The neighbour ledger describes the dead instance's table.
         self.neighbours_installed.clear();
         self.moved_from.clear();

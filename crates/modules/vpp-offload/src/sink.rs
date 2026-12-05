@@ -351,6 +351,12 @@ pub struct SinkCounts {
     /// leave unclamped, the fast path's clamp being out of its reach. The
     /// engine fills it in.
     pub mss_clamps_missing: u64,
+    /// `local-route` lines on a `vlans all` port that does not carry
+    /// their VLAN yet, so VPP has no attached route for them
+    /// ([`crate::engine::ConvergenceEngine::attached_routes_waiting`]): a
+    /// steered packet for the prefix would follow a less specific route.
+    /// The engine fills it in.
+    pub attached_waiting: u64,
     /// IPv6's counts, when VPP carries the family (`v6 on`); `None`
     /// under [`crate::fib_sync::FamilyPolicy::V4Only`], which is how
     /// every surface tells "v6 is not loaded" from "v6 is loaded and
@@ -455,6 +461,10 @@ impl SinkCounts {
     /// (`mss_clamps_missing`): config validation let the steer through
     /// because VPP was to clamp that VLAN.
     ///
+    /// And a `local-route` still waiting for its VLAN
+    /// (`attached_waiting`): VPP would send its prefix's steered traffic
+    /// along a less specific route instead of delivering it.
+    ///
     /// Not an unresolvable route that waits on an exchange member
     /// ([`Self::ix_waiting`]): its steered traffic follows VPP's default
     /// route out of the box rather than dying in VPP, which is the state
@@ -470,6 +480,7 @@ impl SinkCounts {
             || self.withheld > 0
             || self.unexempted_local > 0
             || self.mss_clamps_missing > 0
+            || self.attached_waiting > 0
             || self.installing > 0
             || self.installed == 0
     }
