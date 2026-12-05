@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- An HA standby keeps VPP up while passive and follows the takeover without a restart. A `v6-divert` VLAN its trunk does not carry yet waits, out of the plan, instead of refusing vpp-offload's start. A steering port whose bridge membership, VLANs or receive MACs change is planned again once VPP holds what the plan diverts (event `port_reshaped`). Its VF accepts the bridge's MAC from the next placement pass. A VPP refusal while following the bridge is retried instead of tearing VPP down mid-load. A flooding neighbour no longer holds a dark trunk in use while its bridge domain has a live member. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+- An HA standby keeps VPP up while passive and follows the takeover without a restart. A `v6-divert` VLAN its trunk does not carry yet waits, out of the plan, instead of refusing vpp-offload's start. A steering port whose bridge membership, VLANs or receive MACs change is planned again once VPP holds what the plan diverts (event `port_reshaped`). Its VF accepts the bridge's MAC from the next placement pass. A VPP refusal while following the bridge is retried instead of tearing VPP down mid-load. A flooding neighbour no longer holds a dark trunk in use while its bridge domain has a live member. [#468](https://github.com/unredacted/packetframe/pull/468)
 
 ## [0.6.9] - 2026-12-05
 
