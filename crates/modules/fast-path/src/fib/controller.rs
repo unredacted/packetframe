@@ -364,6 +364,9 @@ pub struct RouteFeed {
     /// Where the programmer publishes each prefix's origin AS, when flow
     /// export needs AS numbers.
     pub asn_table: Option<std::sync::Arc<packetframe_common::fib::asn::AsnTable>>,
+    /// `ecmp-max-local-pref`: above it a prefix installs one path, not an
+    /// ECMP group. `None` when the directive is absent.
+    pub ecmp_max_local_pref: Option<u32>,
 }
 
 /// The operator's instructions to the neighbour resolver: which
@@ -427,6 +430,7 @@ impl RouteController {
             source: route_source,
             integrity_authority,
             asn_table,
+            ecmp_max_local_pref,
         } = feed;
         let ResolverPolicy {
             local_prefixes,
@@ -494,6 +498,15 @@ impl RouteController {
         }
         if let Some(watch) = one_way {
             programmer.set_one_way_watch(watch);
+        }
+        // Before the seed is applied, so seeded and live prefixes are
+        // computed under the same rule.
+        programmer.set_ecmp_max_local_pref(ecmp_max_local_pref);
+        if let Some(cap) = ecmp_max_local_pref {
+            info!(
+                cap,
+                "ecmp-max-local-pref: prefixes whose top tier is above it install one path"
+            );
         }
         // The seed, likewise before the programmer runs: it is applied
         // ahead of every route event, so the route source spawned below

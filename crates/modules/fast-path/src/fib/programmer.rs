@@ -1185,6 +1185,56 @@ struct Advertisement {
 /// not supply a value (non-BGP sources, malformed UPDATEs, etc.).
 const DEFAULT_LOCAL_PREF: u32 = 100;
 
+/// The nexthops a prefix installs, sorted and deduplicated, and its
+/// origin AS, from its advertisements and `ecmp-max-local-pref` (`cap`).
+///
+/// Only the maximum local-pref tier counts. This preserves
+/// operator-encoded BGP preferences (e.g., IX peers at LP 150 vs transit
+/// at LP 100) under ADD-PATH aggregation: ECMP forms within a tier, not
+/// across tiers, and a lower tier is promoted only when the top one is
+/// withdrawn. Advertisements with no `local_pref` are normalized to
+/// DEFAULT_LOCAL_PREF (RFC 4271 §5.1.5).
+///
+/// At or below `cap` (or with no `cap`) the whole tier is the set. Above
+/// it the set is the tier's **lowest nexthop address** alone. Lowest
+/// address, not lowest `(peer, path id)`, because it is a function of
+/// the tier's nexthops only: ADD-PATH path ids are the sender's per-prefix
+/// numbering, reassigned when its session or daemon restarts, so a choice
+/// keyed on them could move on a reconnect with no routing change, and a
+/// seed or a standby's replica (which keep nexthops and local-pref) would
+/// not be guaranteed to land where the live session puts it. Lower tiers,
+/// other prefixes and arrival order cannot move it; it changes only when
+/// the chosen nexthop leaves the top tier or a lower address joins it.
+///
+/// The origin AS comes from the same selection: the first advertisement,
+/// in (peer, path) order, that names one, among those carrying the chosen
+/// nexthop when there is one path, else in the tier.
+fn select_nexthops(
+    advertisements: &BTreeMap<(PeerId, Option<u32>), Advertisement>,
+    cap: Option<u32>,
+) -> (Vec<IpAddr>, Option<u32>) {
+    let lp = |adv: &Advertisement| adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF);
+    let Some(max_lp) = advertisements.values().map(lp).max() else {
+        return (Vec::new(), None);
+    };
+    let tier = || advertisements.values().filter(move |a| lp(a) == max_lp);
+    let tier_origin = || tier().find_map(|a| a.origin_asn);
+    if cap.is_some_and(|cap| max_lp > cap) {
+        let Some(chosen) = tier().flat_map(|a| a.nexthops.iter().copied()).min() else {
+            return (Vec::new(), None);
+        };
+        let origin = tier()
+            .filter(|a| a.nexthops.contains(&chosen))
+            .find_map(|a| a.origin_asn)
+            .or_else(tier_origin);
+        return (vec![chosen], origin);
+    }
+    let mut set: Vec<IpAddr> = tier().flat_map(|a| a.nexthops.iter().copied()).collect();
+    set.sort_unstable();
+    set.dedup();
+    (set, tier_origin())
+}
+
 /// Per-ECMP-group state. Refcount lets many prefixes share one
 /// group. The `id` is always the HashMap key we found this record
 /// under; no separate `id` field since we only ever look it up by
@@ -1260,6 +1310,11 @@ pub struct FibProgrammer {
     /// than the enum wrapper.
     routes_v4: HashMap<([u8; 4], u8), RouteRecord>,
     routes_v6: HashMap<([u8; 16], u8), RouteRecord>,
+    /// `ecmp-max-local-pref`: above this LOCAL_PREF a prefix's top tier
+    /// installs one nexthop instead of an ECMP group ([`select_nexthops`]).
+    /// `None` (the directive absent) forms ECMP at every tier. Fixed for
+    /// the process's life ([`Self::set_ecmp_max_local_pref`]).
+    ecmp_max_local_pref: Option<u32>,
     /// Per-peer index for O(1) PeerDown traversal. Values are keys
     /// into `routes_v4` / `routes_v6`, the bool discriminates.
     /// `true` = v4, `false` = v6.
@@ -1727,6 +1782,7 @@ impl FibProgrammer {
                 next_id: 0,
                 routes_v4: HashMap::new(),
                 routes_v6: HashMap::new(),
+                ecmp_max_local_pref: None,
                 routes_by_peer: HashMap::new(),
                 route_budgets,
                 replay: ReplayState::Complete,
@@ -2041,6 +2097,15 @@ impl FibProgrammer {
     /// minute ([`Self::check_one_way`]).
     pub fn set_one_way_watch(&mut self, watch: crate::fib::one_way::SharedOneWay) {
         self.one_way = Some(watch);
+    }
+
+    /// Install one nexthop, not an ECMP group, for every prefix whose top
+    /// local-pref tier is above `cap` (`ecmp-max-local-pref`). Before
+    /// `run`, like the seed: every prefix is computed under one rule, and
+    /// no walk exists to move installed ones onto another, which is why
+    /// the directive is restart-only.
+    pub fn set_ecmp_max_local_pref(&mut self, cap: Option<u32>) {
+        self.ecmp_max_local_pref = cap;
     }
 
     /// How long a nexthop may stay unresolved before it is reported as
@@ -4466,37 +4531,11 @@ impl FibProgrammer {
     /// [`Self::recompute_finish`], so a seed can batch the writes of many
     /// prefixes between the two.
     fn recompute_prepare(&mut self, prefix: IpPrefix) -> Prepared {
-        // 1. Compute the desired sorted, deduplicated NH set, restricted
-        // to advertisements at the maximum local-pref tier present on
-        // this prefix. This preserves operator-encoded BGP preferences
-        // (e.g., IX peers at LP 150 vs transit at LP 100) under ADD-PATH
-        // aggregation: ECMP forms within a tier, not across tiers.
-        // Advertisements with no `local_pref` are normalized to
-        // DEFAULT_LOCAL_PREF (RFC 4271 §5.1.5).
-        //
-        // The prefix's origin AS comes from the same tier: the first
-        // advertisement in it, in (peer, path) order, that names one.
+        // 1. The desired sorted, deduplicated NH set and the origin AS:
+        // the prefix's top local-pref tier, whole or narrowed to one path
+        // by `ecmp-max-local-pref` ([`select_nexthops`]).
         let (desired_nhs, origin): (Vec<IpAddr>, Option<u32>) = match self.lookup_mirror(&prefix) {
-            Some(rec) => {
-                let max_lp = rec
-                    .advertisements
-                    .values()
-                    .map(|adv| adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF))
-                    .max()
-                    .unwrap_or(DEFAULT_LOCAL_PREF);
-                let mut set: Vec<IpAddr> = Vec::new();
-                let mut origin = None;
-                for adv in rec.advertisements.values() {
-                    if adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF) != max_lp {
-                        continue;
-                    }
-                    set.extend_from_slice(&adv.nexthops);
-                    origin = origin.or(adv.origin_asn);
-                }
-                set.sort_unstable();
-                set.dedup();
-                (set, origin)
-            }
+            Some(rec) => select_nexthops(&rec.advertisements, self.ecmp_max_local_pref),
             None => (Vec::new(), None),
         };
         // Published whatever becomes of the FIB write below: it is a fact
@@ -5197,6 +5236,122 @@ mod tests {
 
     fn v4(a: [u8; 4]) -> IpAddr {
         IpAddr::V4(Ipv4Addr::from(a))
+    }
+
+    /// Advertisements keyed as the mirror keys them: `(peer, path id,
+    /// nexthop last octet, local-pref, origin)`.
+    fn advs(
+        list: &[(u32, u32, u8, u32, Option<u32>)],
+    ) -> BTreeMap<(PeerId, Option<u32>), Advertisement> {
+        list.iter()
+            .map(|&(peer, path, nh, lp, origin_asn)| {
+                (
+                    (PeerId(u64::from(peer)), Some(path)),
+                    Advertisement {
+                        nexthops: vec![v4([192, 0, 2, nh])],
+                        local_pref: Some(lp),
+                        origin_asn,
+                        seen_this_session: true,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The reference shape: transits at 100, exchange members at 150.
+    const TRANSITS: [(u32, u32, u8, u32, Option<u32>); 2] =
+        [(1, 1, 20, 100, Some(64510)), (1, 2, 21, 100, Some(64511))];
+
+    #[test]
+    fn without_a_cap_every_tier_forms_ecmp() {
+        let mut list = TRANSITS.to_vec();
+        list.extend([(1, 3, 12, 150, None), (1, 4, 11, 150, Some(64500))]);
+        assert_eq!(
+            select_nexthops(&advs(&list), None),
+            (vec![v4([192, 0, 2, 11]), v4([192, 0, 2, 12])], Some(64500)),
+            "the top tier whole, as before the directive"
+        );
+        assert_eq!(
+            select_nexthops(&advs(&TRANSITS), None),
+            (vec![v4([192, 0, 2, 20]), v4([192, 0, 2, 21])], Some(64510))
+        );
+    }
+
+    #[test]
+    fn at_or_below_the_cap_the_tier_forms_ecmp() {
+        for cap in [100, 140, u32::MAX] {
+            assert_eq!(
+                select_nexthops(&advs(&TRANSITS), Some(cap)).0,
+                vec![v4([192, 0, 2, 20]), v4([192, 0, 2, 21])],
+                "cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn above_the_cap_the_lowest_address_is_the_one_path() {
+        let mut list = TRANSITS.to_vec();
+        // Two exchange members tie at 150; the lower address is on the
+        // higher (peer, path) key, so this tells the two rules apart.
+        list.extend([(1, 3, 12, 150, Some(64502)), (1, 9, 11, 150, Some(64501))]);
+        assert_eq!(
+            select_nexthops(&advs(&list), Some(100)),
+            (vec![v4([192, 0, 2, 11])], Some(64501)),
+            "the lowest address, with its own origin"
+        );
+        // A cap just under the top tier still single-paths it.
+        assert_eq!(select_nexthops(&advs(&list), Some(149)).0.len(), 1);
+        // A cap at the top tier lets it form ECMP.
+        assert_eq!(select_nexthops(&advs(&list), Some(150)).0.len(), 2);
+    }
+
+    #[test]
+    fn the_choice_holds_while_unrelated_advertisements_change() {
+        let base = [(1, 3, 12, 150, None), (1, 4, 11, 150, None)];
+        let chosen = vec![v4([192, 0, 2, 11])];
+        let mut list = base.to_vec();
+        assert_eq!(select_nexthops(&advs(&list), Some(100)).0, chosen);
+        // Lower-tier churn, a higher address joining the tier, and the
+        // sender renumbering its path ids leave it where it is.
+        list.extend(TRANSITS);
+        list.push((1, 5, 30, 120, None));
+        list.push((1, 6, 13, 150, None));
+        assert_eq!(select_nexthops(&advs(&list), Some(100)).0, chosen);
+        let renumbered: Vec<_> = list
+            .iter()
+            .map(|&(peer, path, nh, lp, o)| (peer, 100 - path, nh, lp, o))
+            .collect();
+        assert_eq!(select_nexthops(&advs(&renumbered), Some(100)).0, chosen);
+    }
+
+    #[test]
+    fn withdrawing_the_chosen_path_promotes_within_the_tier_then_below() {
+        let mut list = TRANSITS.to_vec();
+        list.extend([(1, 3, 12, 150, None), (1, 4, 11, 150, None)]);
+        list.retain(|a| a.2 != 11);
+        assert_eq!(
+            select_nexthops(&advs(&list), Some(100)).0,
+            vec![v4([192, 0, 2, 12])],
+            "the tier's next-lowest address"
+        );
+        list.retain(|a| a.2 != 12);
+        assert_eq!(
+            select_nexthops(&advs(&list), Some(100)).0,
+            vec![v4([192, 0, 2, 20]), v4([192, 0, 2, 21])],
+            "the transit tier, at the cap, as an ECMP group"
+        );
+        list.clear();
+        assert_eq!(select_nexthops(&advs(&list), Some(100)), (Vec::new(), None));
+    }
+
+    #[test]
+    fn an_absent_local_pref_counts_as_100_against_the_cap() {
+        let mut a = advs(&[(1, 1, 20, 100, None), (1, 2, 21, 100, None)]);
+        for adv in a.values_mut() {
+            adv.local_pref = None;
+        }
+        assert_eq!(select_nexthops(&a, Some(100)).0.len(), 2);
+        assert_eq!(select_nexthops(&a, Some(99)).0, vec![v4([192, 0, 2, 20])]);
     }
 
     #[test]
