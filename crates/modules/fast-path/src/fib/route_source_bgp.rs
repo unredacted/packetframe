@@ -35,13 +35,11 @@
 //! - ADD-PATH (RFC 7911) with Receive direction (Send/Receive
 //!   value 1) for both IPv4 unicast and IPv6 unicast. Peer-side
 //!   capability negotiation is decoded by
-//!   [`walk_open_capabilities`]; mutual negotiation flips the
-//!   per-message `add_path` flag in [`parse_bgp_message`] for the
-//!   session. ADD-PATH is treated all-or-nothing across the two
-//!   AFIs because `bgpkit_parser::parse_bgp_message` takes one
-//!   per-message `add_path: bool` rather than a per-AFI flag; an
-//!   asymmetric advertisement falls back to non-ADD-PATH decoding
-//!   for both AFIs.
+//!   [`walk_open_capabilities`] into an [`AddPath`], one flag per
+//!   family as RFC 7911 negotiates it: a peer that sends ADD-PATH in
+//!   IPv4 only has its IPv4 NLRI decoded with path ids and its IPv6
+//!   NLRI without. [`parse_frame`] gives each NLRI field of an UPDATE
+//!   the flag of the family it carries.
 //! - Graceful Restart (RFC 4724) as a receiving speaker only: no
 //!   address families, since we keep no forwarding state of our own
 //!   across a restart. It is advertised for End-of-RIB: FRR (10.1,
@@ -92,7 +90,7 @@ use bgpkit_parser::models::{
     Afi, Asn, AsnLength, BgpMessage, BgpNotificationMessage, BgpUpdateMessage, ElemType,
     NetworkPrefix, Safi,
 };
-use bgpkit_parser::parser::bgp::messages::parse_bgp_message;
+use bgpkit_parser::parser::bgp::messages::{parse_bgp_message, parse_bgp_update_message};
 use bgpkit_parser::Elementor;
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
@@ -971,12 +969,15 @@ impl BgpListener {
         debug!("sent OPEN");
 
         // Step 2: read peer's OPEN within OPEN_TIMEOUT and validate.
-        // OPEN itself is always decoded with add_path=false; capability
-        // 69 negotiation completes only after OPEN parsing succeeds.
-        let peer_open = tokio::time::timeout(OPEN_TIMEOUT, read_one_message(&mut stream, false))
-            .await
-            .map_err(|_| RouteSourceError::recoverable("peer OPEN timeout".to_string()))?
-            .map_err(|e| RouteSourceError::recoverable(format!("read peer OPEN: {e}")))?;
+        // OPEN itself carries no NLRI; capability 69 negotiation
+        // completes only after OPEN parsing succeeds.
+        let peer_open = tokio::time::timeout(
+            OPEN_TIMEOUT,
+            read_one_message(&mut stream, AddPath::default()),
+        )
+        .await
+        .map_err(|_| RouteSourceError::recoverable("peer OPEN timeout".to_string()))?
+        .map_err(|e| RouteSourceError::recoverable(format!("read peer OPEN: {e}")))?;
         let (effective_hold, peer_asn_observed, negotiated) = match peer_open.parsed {
             BgpMessage::Open(o) => {
                 if o.version != 4 {
@@ -1004,12 +1005,10 @@ impl BgpListener {
                     )));
                 }
                 let effective_hold = self.cfg.hold_time.min(o.hold_time).max(3);
-                let add_path_in_effect = negotiated.add_path_in_effect();
                 info!(
                     peer_asn = effective_peer_asn,
                     peer_router_id = %o.bgp_identifier,
                     effective_hold,
-                    add_path_in_effect,
                     add_path_v4 = negotiated.add_path_v4_recv,
                     add_path_v6 = negotiated.add_path_v6_recv,
                     graceful_restart = negotiated.graceful_restart,
@@ -1084,7 +1083,7 @@ impl BgpListener {
         let mut reader = SessionTask(tokio::spawn(reader_task(
             stream,
             frame_tx,
-            negotiated.add_path_in_effect(),
+            negotiated.add_path(),
             hold,
             quiet_after,
             self.read_hold.clone(),
@@ -1937,15 +1936,16 @@ impl ReadHold {
 /// cancel-safety pattern as `BmpStation::reader_task`.
 ///
 /// `add_path` carries the result of OPEN-time RFC 7911 capability
-/// negotiation (computed by [`walk_open_capabilities`]). It controls
-/// the per-message NLRI decode in [`read_one_message`]: when true,
-/// every prefix in MP_REACH / MP_UNREACH / legacy NLRI is prefixed
-/// by a 4-byte path_id. `quiet_after` is the quiescence window, per
+/// negotiation (computed by [`walk_open_capabilities`]), per family.
+/// It controls the NLRI decode in [`read_one_message`]: a prefix of a
+/// family with ADD-PATH, in MP_REACH / MP_UNREACH or (IPv4) in the
+/// UPDATE's own withdrawn-routes and NLRI fields, is prefixed by a
+/// 4-byte path_id. `quiet_after` is the quiescence window, per
 /// session because it depends on whether the peer sends End-of-RIB.
 async fn reader_task<R>(
     mut stream: R,
     tx: mpsc::Sender<Frame>,
-    add_path: bool,
+    add_path: AddPath,
     hold: Duration,
     quiet_after: Duration,
     mut read_hold: ReadHold,
@@ -2062,15 +2062,15 @@ where
 /// bgpkit-parser. Filters ROUTE-REFRESH (type 5) before parsing
 /// because bgpkit-parser doesn't model it.
 ///
-/// `add_path` selects RFC 7911 NLRI decoding for this message. The
-/// flag must reflect what was negotiated in OPEN: the BGP wire format
-/// for NLRI differs depending on whether path_id is present, so a
-/// mismatch desynchronizes the parser and corrupts every subsequent
-/// prefix in the UPDATE. The OPEN itself is always read with
-/// `add_path = false` (negotiation cannot have completed yet);
-/// post-OPEN messages use the value computed by
-/// [`walk_open_capabilities`].
-async fn read_one_message<R>(stream: &mut R, add_path: bool) -> std::io::Result<Message>
+/// `add_path` selects RFC 7911 NLRI decoding per family (see
+/// [`parse_frame`]). It must reflect what was negotiated in OPEN: the
+/// BGP wire format for NLRI differs depending on whether path_id is
+/// present, so a mismatch desynchronizes the parser and corrupts every
+/// subsequent prefix in the field, withdrawals as much as
+/// announcements. The OPEN itself is read with no ADD-PATH
+/// (negotiation cannot have completed yet); post-OPEN messages use the
+/// value computed by [`walk_open_capabilities`].
+async fn read_one_message<R>(stream: &mut R, add_path: AddPath) -> std::io::Result<Message>
 where
     R: AsyncReadExt + Unpin,
 {
@@ -2115,11 +2115,169 @@ where
     let mut full = BytesMut::with_capacity(length);
     full.extend_from_slice(&header);
     full.extend_from_slice(&body);
-    let mut bytes: Bytes = full.freeze();
 
-    let parsed = parse_bgp_message(&mut bytes, add_path, &AsnLength::Bits32)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e}")))?;
+    let parsed = parse_frame(full.freeze(), add_path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(Message { parsed, end_of_rib })
+}
+
+/// RFC 7911 ADD-PATH receive state, per unicast family: whether the
+/// peer puts a 4-byte Path Identifier ahead of each IPv4 / IPv6 NLRI it
+/// sends. Negotiated per AFI/SAFI (RFC 7911 §4), so a session can have
+/// it in one family and not the other.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AddPath {
+    v4: bool,
+    v6: bool,
+}
+
+impl AddPath {
+    /// Whether NLRI of the wire `afi`/`safi` carry path ids. Our OPEN
+    /// offers ADD-PATH for unicast alone, so no other family has it.
+    fn for_family(self, afi: u16, safi: u8) -> bool {
+        match (afi, safi) {
+            (1, 1) => self.v4,
+            (2, 1) => self.v6,
+            _ => false,
+        }
+    }
+}
+
+/// Parse one framed BGP message (the 19-byte header and the body),
+/// decoding each NLRI field of an UPDATE with or without RFC 7911 path
+/// ids according to its own family.
+///
+/// bgpkit-parser (0.17, `parse_bgp_update_message`) takes one
+/// `add_path` flag for a whole UPDATE: the withdrawn-routes and NLRI
+/// fields and both MP attributes. RFC 7911 negotiates it per AFI/SAFI,
+/// and FRR applies it that way, so with ADD-PATH in one family only, a
+/// single flag misreads one family's prefixes, withdrawals as much as
+/// announcements. (With the flag off, bgpkit also guesses ADD-PATH for
+/// an entry whose first byte is zero, in `parse_nlri_list`, which hides
+/// the wrong flag for path ids under 2^24, FRR's among them, and only
+/// for those.) When the two families agree there is nothing to
+/// choose. Otherwise each field takes its family's
+/// flag: the withdrawn-routes and NLRI fields are IPv4's, and each
+/// MP_REACH_NLRI / MP_UNREACH_NLRI says its own AFI and SAFI. An UPDATE
+/// whose fields all want one flag, which is every UPDATE FRR or BIRD
+/// sends (each builds its UPDATEs per family), parses whole with it.
+/// One whose fields disagree parses in two passes: the MP attributes
+/// that want the other flag are cut out into an UPDATE of their own,
+/// parsed with that flag, and moved into the first pass's result.
+fn parse_frame(frame: Bytes, add_path: AddPath) -> Result<BgpMessage, String> {
+    let parse_whole = |mut frame: Bytes, flag: bool| {
+        parse_bgp_message(&mut frame, flag, &AsnLength::Bits32).map_err(|e| e.to_string())
+    };
+    if add_path.v4 == add_path.v6 || frame.get(18) != Some(&MSG_TYPE_UPDATE) {
+        return parse_whole(frame, add_path.v4);
+    }
+    let layout = UpdateLayout::read(&frame[BGP_HEADER_LEN..], add_path)?;
+    let classic = !(layout.withdrawn.is_empty() && layout.nlri.is_empty());
+    // The first pass takes the IPv4 fields' flag when they carry routes,
+    // else the first MP attribute's.
+    let flag = if classic {
+        add_path.v4
+    } else {
+        layout
+            .attrs
+            .iter()
+            .find_map(|a| a.path_id)
+            .unwrap_or(add_path.v4)
+    };
+    let (other, kept): (Vec<&RawAttr>, Vec<&RawAttr>) =
+        layout.attrs.iter().partition(|a| a.path_id == Some(!flag));
+    if other.is_empty() {
+        return parse_whole(frame, flag);
+    }
+    let parse_update = |withdrawn: &[u8], attrs: &[&RawAttr], nlri: &[u8], flag: bool| {
+        let attrs_len: usize = attrs.iter().map(|a| a.bytes.len()).sum();
+        let mut body = BytesMut::with_capacity(4 + withdrawn.len() + attrs_len + nlri.len());
+        // Both lengths fit: each part is no longer than in the frame.
+        body.extend_from_slice(&(withdrawn.len() as u16).to_be_bytes());
+        body.extend_from_slice(withdrawn);
+        body.extend_from_slice(&(attrs_len as u16).to_be_bytes());
+        for a in attrs {
+            body.extend_from_slice(a.bytes);
+        }
+        body.extend_from_slice(nlri);
+        parse_bgp_update_message(body.freeze(), flag, &AsnLength::Bits32).map_err(|e| e.to_string())
+    };
+    let mut update = parse_update(layout.withdrawn, &kept, layout.nlri, flag)?;
+    let moved = parse_update(&[], &other, &[], !flag)?;
+    update
+        .attributes
+        .extend(moved.attributes.into_attributes_iter());
+    Ok(BgpMessage::Update(update))
+}
+
+/// An UPDATE body cut at its field boundaries (RFC 4271 §4.3), with
+/// each path attribute kept whole, so that [`parse_frame`] can
+/// reassemble a subset.
+struct UpdateLayout<'a> {
+    withdrawn: &'a [u8],
+    attrs: Vec<RawAttr<'a>>,
+    nlri: &'a [u8],
+}
+
+/// One path attribute as it came on the wire: flags, type, length and
+/// value.
+struct RawAttr<'a> {
+    bytes: &'a [u8],
+    /// For an MP_REACH_NLRI or MP_UNREACH_NLRI, whether its family has
+    /// ADD-PATH; `None` for every other attribute.
+    path_id: Option<bool>,
+}
+
+impl<'a> UpdateLayout<'a> {
+    fn read(body: &'a [u8], add_path: AddPath) -> Result<Self, String> {
+        const MP_REACH_NLRI: u8 = 14;
+        const MP_UNREACH_NLRI: u8 = 15;
+        const EXTENDED_LENGTH: u8 = 0x10;
+        fn take<'b>(buf: &mut &'b [u8], n: usize, what: &str) -> Result<&'b [u8], String> {
+            if buf.len() < n {
+                return Err(format!("UPDATE {what} runs past the message"));
+            }
+            let (head, rest) = buf.split_at(n);
+            *buf = rest;
+            Ok(head)
+        }
+        fn take_u16(buf: &mut &[u8], what: &str) -> Result<usize, String> {
+            let b = take(buf, 2, what)?;
+            Ok(u16::from_be_bytes([b[0], b[1]]) as usize)
+        }
+        let mut rest = body;
+        let len = take_u16(&mut rest, "withdrawn routes length")?;
+        let withdrawn = take(&mut rest, len, "withdrawn routes")?;
+        let len = take_u16(&mut rest, "path attribute length")?;
+        let mut section = take(&mut rest, len, "path attributes")?;
+        let mut attrs = Vec::new();
+        while !section.is_empty() {
+            let start = section;
+            let head = take(&mut section, 2, "attribute header")?;
+            let (flags, ty) = (head[0], head[1]);
+            let len = if flags & EXTENDED_LENGTH != 0 {
+                take_u16(&mut section, "attribute length")?
+            } else {
+                take(&mut section, 1, "attribute length")?[0] as usize
+            };
+            let value = take(&mut section, len, "attribute")?;
+            let path_id = match (ty, value) {
+                (MP_REACH_NLRI | MP_UNREACH_NLRI, [a, b, safi, ..]) => {
+                    Some(add_path.for_family(u16::from_be_bytes([*a, *b]), *safi))
+                }
+                _ => None,
+            };
+            attrs.push(RawAttr {
+                bytes: &start[..start.len() - section.len()],
+                path_id,
+            });
+        }
+        Ok(UpdateLayout {
+            withdrawn,
+            attrs,
+            nlri: rest,
+        })
+    }
 }
 
 fn is_clean_eof(e: &std::io::Error) -> bool {
@@ -2387,16 +2545,13 @@ struct NegotiatedCapabilities {
 }
 
 impl NegotiatedCapabilities {
-    /// Whether ADD-PATH NLRI decoding is in effect for this session.
-    ///
-    /// All-or-nothing across IPv4 unicast + IPv6 unicast.
-    /// `bgpkit_parser::parse_bgp_message` takes a single per-message
-    /// `add_path: bool`, not a per-AFI flag; if the peer asymmetrically
-    /// advertised ADD-PATH for one AFI but not the other, the session
-    /// falls back to non-ADD-PATH decoding for both. Symmetric
-    /// negotiation is the common case in practice.
-    fn add_path_in_effect(&self) -> bool {
-        self.add_path_v4_recv && self.add_path_v6_recv
+    /// The session's ADD-PATH NLRI decoding, per family (RFC 7911
+    /// negotiates it per AFI/SAFI; see [`parse_frame`]).
+    fn add_path(&self) -> AddPath {
+        AddPath {
+            v4: self.add_path_v4_recv,
+            v6: self.add_path_v6_recv,
+        }
     }
 
     /// The unicast families the OPENs negotiated, which InitiationComplete
@@ -2853,11 +3008,11 @@ mod tests {
         let caps = walk_open_capabilities(&[op]);
         assert!(caps.add_path_v4_recv);
         assert!(caps.add_path_v6_recv);
-        assert!(caps.add_path_in_effect());
+        assert_eq!(caps.add_path(), AddPath { v4: true, v6: true });
     }
 
     #[test]
-    fn walk_open_capabilities_all_or_nothing_when_only_one_afi_negotiated() {
+    fn walk_open_capabilities_keeps_add_path_per_family() {
         use bgpkit_parser::models::capabilities::{AddPathAddressFamily, AddPathSendReceive};
         use bgpkit_parser::models::{Afi, Safi};
         let op = build_add_path_opt_param(vec![AddPathAddressFamily {
@@ -2868,10 +3023,17 @@ mod tests {
         let caps = walk_open_capabilities(&[op]);
         assert!(caps.add_path_v4_recv);
         assert!(!caps.add_path_v6_recv);
-        // bgpkit-parser 0.16's parse_bgp_message takes a single per-
-        // message add_path bool; symmetric all-or-nothing avoids the
-        // mixed-AFI decoder mismatch.
-        assert!(!caps.add_path_in_effect());
+        // RFC 7911 negotiates per AFI/SAFI and the peer encodes that
+        // way, so IPv4 decodes with path ids and IPv6 without; this
+        // used to fall back to no ADD-PATH for both, which misread
+        // every IPv4 prefix the peer sent with one.
+        assert_eq!(
+            caps.add_path(),
+            AddPath {
+                v4: true,
+                v6: false
+            }
+        );
     }
 
     #[test]
@@ -2896,7 +3058,7 @@ mod tests {
         let caps = walk_open_capabilities(&[op]);
         assert!(!caps.add_path_v4_recv);
         assert!(!caps.add_path_v6_recv);
-        assert!(!caps.add_path_in_effect());
+        assert_eq!(caps.add_path(), AddPath::default());
     }
 
     #[test]
@@ -2918,7 +3080,7 @@ mod tests {
         let caps = walk_open_capabilities(&[]);
         assert!(!caps.add_path_v4_recv);
         assert!(!caps.add_path_v6_recv);
-        assert!(!caps.add_path_in_effect());
+        assert_eq!(caps.add_path(), AddPath::default());
         assert_eq!(caps, NegotiatedCapabilities::default());
     }
 
@@ -2928,7 +3090,7 @@ mod tests {
         // never originate). If a hypothetical peer ever parsed our
         // OPEN and ran walk_open_capabilities on it, they would see
         // Receive-only on our side and conclude that WE will not Send
-        // multipath, so add_path_in_effect must be false. This guards
+        // multipath, so neither family has ADD-PATH. This guards
         // against accidentally flipping the encoded direction to Send.
         let bytes = encode_open(65551, 90, Ipv4Addr::new(1, 2, 3, 4));
         let mut b = Bytes::copy_from_slice(&bytes);
@@ -2944,7 +3106,7 @@ mod tests {
             "our own OPEN encodes Receive; walker must not treat it as peer-Send"
         );
         assert!(!caps.add_path_v6_recv);
-        assert!(!caps.add_path_in_effect());
+        assert_eq!(caps.add_path(), AddPath::default());
     }
 
     // --- ADD-PATH (RFC 7911) NLRI decoding --------------------------
@@ -3062,6 +3224,300 @@ mod tests {
             RouteEvent::Add { path_id, .. } => assert!(path_id.is_none()),
             other => panic!("expected Add, got {:?}", other),
         }
+    }
+
+    // --- ADD-PATH per family (RFC 7911 §4) ---------------------------
+
+    const V4_ANNOUNCED: &[(u8, &[u8])] = &[(24, &[192, 0, 2]), (25, &[203, 0, 113, 0])];
+    const V4_WITHDRAWN: &[(u8, &[u8])] = &[(24, &[198, 51, 100]), (32, &[203, 0, 113, 129])];
+    const V6_ANNOUNCED: &[(u8, &[u8])] = &[
+        (48, &[0x20, 0x01, 0x0d, 0xb8, 0, 1]),
+        (64, &[0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0]),
+    ];
+    const V6_WITHDRAWN: &[(u8, &[u8])] = &[
+        (48, &[0x20, 0x01, 0x0d, 0xb8, 0, 3]),
+        (56, &[0x20, 0x01, 0x0d, 0xb8, 0, 4, 0]),
+    ];
+    const V4_NH: [u8; 4] = [192, 0, 2, 1];
+    const V6_NH: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    /// ORIGIN IGP and an empty AS_PATH.
+    const ORIGIN_AS_PATH: [u8; 7] = [0x40, 1, 1, 0, 0x40, 2, 0];
+    /// Path ids start here. With the flag off, bgpkit 0.17 guesses
+    /// ADD-PATH for an NLRI entry whose first byte is zero (utils.rs,
+    /// `parse_nlri_list`), which reads a path id under 2^24 right under
+    /// the wrong flag; ids from 2^24 up show what the flag itself does.
+    const ID: u32 = 1 << 24;
+
+    /// The NLRI encoding of `prefixes`, the `i`th with path id
+    /// `base + i` when `base` is given.
+    fn nlri_field(prefixes: &[(u8, &[u8])], base: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, (len, addr)) in prefixes.iter().enumerate() {
+            if let Some(base) = base {
+                out.extend_from_slice(&(base + i as u32).to_be_bytes());
+            }
+            out.push(*len);
+            out.extend_from_slice(addr);
+        }
+        out
+    }
+
+    /// An MP attribute with its length in two bytes, as FRR sends them.
+    fn mp_attr(ty: u8, afi: u8, rest: &[u8]) -> Vec<u8> {
+        let mut a = vec![0x90, ty];
+        a.extend_from_slice(&(rest.len() as u16 + 3).to_be_bytes());
+        a.extend_from_slice(&[0, afi, 1]);
+        a.extend_from_slice(rest);
+        a
+    }
+
+    fn mp_reach(afi: u8, nh: &[u8], nlri: Vec<u8>) -> Vec<u8> {
+        let mut rest = vec![nh.len() as u8];
+        rest.extend_from_slice(nh);
+        rest.push(0);
+        rest.extend(nlri);
+        mp_attr(14, afi, &rest)
+    }
+
+    fn update_of(withdrawn: Vec<u8>, attrs: Vec<Vec<u8>>, nlri: Vec<u8>) -> Vec<u8> {
+        let mut w = (withdrawn.len() as u16).to_be_bytes().to_vec();
+        w.extend(withdrawn);
+        update_with(&w, &attrs.concat(), &nlri)
+    }
+
+    fn nlri_of(prefixes: &[(u8, &[u8])], path_ids: bool, base: u32) -> Vec<u8> {
+        nlri_field(prefixes, path_ids.then_some(base))
+    }
+
+    /// IPv4 in BGP-4's own fields: two withdrawals, two announcements.
+    fn classic_v4_update(path_ids: bool) -> Vec<u8> {
+        let mut next_hop = vec![0x40, 3, 4];
+        next_hop.extend_from_slice(&V4_NH);
+        update_of(
+            nlri_of(V4_WITHDRAWN, path_ids, ID + 200),
+            vec![ORIGIN_AS_PATH.to_vec(), next_hop],
+            nlri_of(V4_ANNOUNCED, path_ids, ID + 100),
+        )
+    }
+
+    /// The same IPv4 routes in MP_REACH / MP_UNREACH (AFI 1).
+    fn mp_v4_update(path_ids: bool) -> Vec<u8> {
+        update_of(
+            vec![],
+            vec![
+                ORIGIN_AS_PATH.to_vec(),
+                mp_reach(1, &V4_NH, nlri_of(V4_ANNOUNCED, path_ids, ID + 100)),
+                mp_attr(15, 1, &nlri_of(V4_WITHDRAWN, path_ids, ID + 200)),
+            ],
+            vec![],
+        )
+    }
+
+    fn v6_attrs(path_ids: bool) -> Vec<Vec<u8>> {
+        vec![
+            mp_reach(2, &V6_NH, nlri_of(V6_ANNOUNCED, path_ids, ID + 300)),
+            mp_attr(15, 2, &nlri_of(V6_WITHDRAWN, path_ids, ID + 400)),
+        ]
+    }
+
+    /// IPv6: two announcements and two withdrawals.
+    fn v6_update(path_ids: bool) -> Vec<u8> {
+        let mut attrs = vec![ORIGIN_AS_PATH.to_vec()];
+        attrs.extend(v6_attrs(path_ids));
+        update_of(vec![], attrs, vec![])
+    }
+
+    /// Both families in one UPDATE (legal, though FRR and BIRD build
+    /// theirs per family): IPv4 withdrawals in BGP-4's field plus
+    /// [`v6_update`]'s MP attributes. No IPv4 announcement: bgpkit's
+    /// Elementor gives every announcement of an UPDATE with a NEXT_HOP
+    /// attribute that address, IPv6's from MP_REACH included.
+    fn mixed_update(v4: bool, v6: bool) -> Vec<u8> {
+        let mut attrs = vec![ORIGIN_AS_PATH.to_vec()];
+        attrs.extend(v6_attrs(v6));
+        update_of(nlri_of(V4_WITHDRAWN, v4, ID + 200), attrs, vec![])
+    }
+
+    /// Both families in MP attributes alone: IPv4 withdrawals ahead of
+    /// IPv6 announcements.
+    fn mixed_mp_update(v4: bool, v6: bool) -> Vec<u8> {
+        update_of(
+            vec![],
+            vec![
+                ORIGIN_AS_PATH.to_vec(),
+                mp_attr(15, 1, &nlri_of(V4_WITHDRAWN, v4, ID + 200)),
+                mp_reach(2, &V6_NH, nlri_of(V6_ANNOUNCED, v6, ID + 300)),
+            ],
+            vec![],
+        )
+    }
+
+    /// The route events a parse yields, one line each, sorted. An
+    /// attribute bgpkit failed to decode (it drops it and keeps only a
+    /// warning) fails the parse here.
+    fn events_of(parsed: Result<BgpMessage, String>) -> Result<Vec<String>, String> {
+        let update = match parsed? {
+            BgpMessage::Update(u) => u,
+            other => return Err(format!("not an UPDATE: {:?}", other.msg_type())),
+        };
+        if update.attributes.has_validation_warnings() {
+            return Err(format!("{:?}", update.attributes.validation_warnings()));
+        }
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let elems = Elementor::bgp_update_to_elems(update, 0.0, &peer_ip, &Asn::new_32bit(65000));
+        let mut out: Vec<String> = elems
+            .iter()
+            .map(|e| {
+                let p = e.prefix.prefix;
+                match elem_to_route_event(e, PeerId(0), IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
+                    Some(RouteEvent::Add {
+                        path_id, nexthops, ..
+                    }) => format!("A {p} {path_id:?} via {nexthops:?}"),
+                    Some(RouteEvent::Del { path_id, .. }) => format!("W {p} {path_id:?}"),
+                    other => format!("{other:?}"),
+                }
+            })
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    fn decoded(msg: &[u8], add_path: AddPath) -> Result<Vec<String>, String> {
+        events_of(parse_frame(Bytes::copy_from_slice(msg), add_path))
+    }
+
+    /// What each set of routes should decode to.
+    fn expect(
+        kind: &str,
+        prefixes: &[&str],
+        path_ids: bool,
+        base: u32,
+        via: Option<&str>,
+    ) -> Vec<String> {
+        prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let id = path_ids.then_some(base + i as u32);
+                match via {
+                    Some(nh) => format!("{kind} {p} {id:?} via [{nh}]"),
+                    None => format!("{kind} {p} {id:?}"),
+                }
+            })
+            .collect()
+    }
+
+    fn v4_announced(path_ids: bool) -> Vec<String> {
+        let prefixes = ["192.0.2.0/24", "203.0.113.0/25"];
+        expect("A", &prefixes, path_ids, ID + 100, Some("192.0.2.1"))
+    }
+
+    fn v4_withdrawn(path_ids: bool) -> Vec<String> {
+        expect(
+            "W",
+            &["198.51.100.0/24", "203.0.113.129/32"],
+            path_ids,
+            ID + 200,
+            None,
+        )
+    }
+
+    fn v6_announced(path_ids: bool) -> Vec<String> {
+        let prefixes = ["2001:db8:1::/48", "2001:db8:2::/64"];
+        expect("A", &prefixes, path_ids, ID + 300, Some("2001:db8::1"))
+    }
+
+    fn v6_withdrawn(path_ids: bool) -> Vec<String> {
+        expect(
+            "W",
+            &["2001:db8:3::/48", "2001:db8:4::/56"],
+            path_ids,
+            ID + 400,
+            None,
+        )
+    }
+
+    fn sorted(parts: Vec<Vec<String>>) -> Vec<String> {
+        let mut all = parts.concat();
+        all.sort();
+        all
+    }
+
+    /// Each family's announcements AND withdrawals decode with path ids
+    /// exactly when that family negotiated ADD-PATH, whatever the other
+    /// did: in BGP-4's own IPv4 fields, in MP attributes of either
+    /// family, and with both families in one UPDATE.
+    #[test]
+    fn add_path_decodes_per_family_for_announce_and_withdraw() {
+        for (v4, v6) in [(false, false), (true, false), (false, true), (true, true)] {
+            let add_path = AddPath { v4, v6 };
+            let v4_routes = sorted(vec![v4_announced(v4), v4_withdrawn(v4)]);
+            let v6_routes = sorted(vec![v6_announced(v6), v6_withdrawn(v6)]);
+            assert_eq!(
+                decoded(&classic_v4_update(v4), add_path),
+                Ok(v4_routes.clone()),
+                "IPv4 in BGP-4's fields, {add_path:?}"
+            );
+            assert_eq!(
+                decoded(&mp_v4_update(v4), add_path),
+                Ok(v4_routes),
+                "IPv4 in MP attributes, {add_path:?}"
+            );
+            assert_eq!(
+                decoded(&v6_update(v6), add_path),
+                Ok(v6_routes.clone()),
+                "IPv6, {add_path:?}"
+            );
+            assert_eq!(
+                decoded(&mixed_update(v4, v6), add_path),
+                Ok(sorted(vec![v4_withdrawn(v4), v6_routes])),
+                "both families in one UPDATE, {add_path:?}"
+            );
+            assert_eq!(
+                decoded(&mixed_mp_update(v4, v6), add_path),
+                Ok(sorted(vec![v4_withdrawn(v4), v6_announced(v6)])),
+                "both families in MP attributes, {add_path:?}"
+            );
+        }
+    }
+
+    /// The premise: one flag for the whole UPDATE, which is all
+    /// bgpkit-parser takes, misreads one family or the other when they
+    /// differ. The listener used to decode a peer with ADD-PATH in one
+    /// family alone with the flag off.
+    #[test]
+    fn one_add_path_flag_for_both_families_misreads_one() {
+        let whole = |msg: &[u8], flag: bool| {
+            let mut b = Bytes::copy_from_slice(msg);
+            events_of(
+                parse_bgp_message(&mut b, flag, &AsnLength::Bits32).map_err(|e| e.to_string()),
+            )
+        };
+        for (v4, v6) in [(true, false), (false, true)] {
+            let msg = mixed_update(v4, v6);
+            let want = decoded(&msg, AddPath { v4, v6 }).expect("decodes per family");
+            for flag in [false, true] {
+                assert_ne!(whole(&msg, flag), Ok(want.clone()), "flag {flag}, v4 {v4}");
+            }
+        }
+    }
+
+    /// An UPDATE whose fields run past it is refused when it would be
+    /// split, as bgpkit refuses one it parses whole.
+    #[test]
+    fn a_truncated_update_is_refused_when_split() {
+        let add_path = AddPath {
+            v4: true,
+            v6: false,
+        };
+        let mut msg = mixed_update(true, false);
+        // Claim one more byte of attributes than there is.
+        let attrs_len_at = BGP_HEADER_LEN + 2 + u16::from_be_bytes([msg[19], msg[20]]) as usize;
+        let declared = u16::from_be_bytes([msg[attrs_len_at], msg[attrs_len_at + 1]]);
+        let nlri_len = msg.len() - attrs_len_at - 2 - declared as usize;
+        msg[attrs_len_at..attrs_len_at + 2]
+            .copy_from_slice(&(declared + nlri_len as u16 + 1).to_be_bytes());
+        assert!(parse_frame(Bytes::from(msg), add_path).is_err());
     }
 
     /// v0.2.1 regression guard. Pre-fix, `elem_to_route_event` (then
