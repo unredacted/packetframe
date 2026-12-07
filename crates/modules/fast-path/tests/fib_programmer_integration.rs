@@ -422,6 +422,11 @@ impl ProgrammerHarness {
 
     /// Variant with a second-tier sink registered.
     fn with_sink() -> (Self, Arc<RecordingSink>) {
+        Self::with_sink_capped(None)
+    }
+
+    /// [`Self::with_sink`], under `ecmp-max-local-pref` `cap`.
+    fn with_sink_capped(cap: Option<u32>) -> (Self, Arc<RecordingSink>) {
         let pins = PinDirs::setup();
         let ebpf = load_and_pin(&pins);
         let nexthops: Array<MapData, NexthopEntry> = open_array(&pins.path("NEXTHOPS"));
@@ -440,6 +445,7 @@ impl ProgrammerHarness {
         );
         let sink = Arc::new(RecordingSink::default());
         programmer.set_route_sink(sink.clone());
+        programmer.set_ecmp_max_local_pref(cap);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2084,6 +2090,78 @@ fn add_path_lp_demotion_promotes_lower_tier_on_top_tier_withdrawal() {
         fib_after_demotion.kind, FIB_KIND_SINGLE,
         "transit advertisement promotes to top tier when IX path is withdrawn"
     );
+}
+
+/// `ecmp-max-local-pref 100`: two exchange members tied at LP 150 install
+/// one path, the lower address, in the FIB and at the second tier alike;
+/// a higher address joining the tier changes nothing; withdrawing the
+/// chosen path promotes the tier's next address, and withdrawing the tier
+/// promotes the transits at LP 100 as an ECMP group.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn ecmp_max_local_pref_single_paths_the_tier_above_it() {
+    let (h, sink) = ProgrammerHarness::with_sink_capped(Some(100));
+    let prefix = IpPrefix::V4 {
+        addr: [198, 51, 100, 0],
+        prefix_len: 24,
+    };
+    let nh = |last: u8| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last));
+    // One ADD-PATH session, as from FRR: paths told apart by id. The
+    // lower exchange address arrives second and on the higher path id.
+    let feed = PeerId(0xc001);
+    let add = |path: u32, last: u8, lp: u32| RouteEvent::Add {
+        peer_id: feed,
+        prefix,
+        nexthops: vec![nh(last)],
+        path_id: Some(path),
+        local_pref: Some(lp),
+        origin_asn: None,
+    };
+    let del = |path: u32| RouteEvent::Del {
+        peer_id: feed,
+        prefix,
+        path_id: Some(path),
+    };
+    let last_resolved = |sink: &RecordingSink| {
+        sink.calls().into_iter().rev().find_map(|c| match c {
+            SinkCall::Resolved(p, nhs) if p == prefix => Some(nhs),
+            _ => None,
+        })
+    };
+    let installed_single = |h: &ProgrammerHarness, want: IpAddr| {
+        let fib = h.read_fib_v4([198, 51, 100, 0], 24).expect("FIB entry");
+        assert_eq!(fib.kind, FIB_KIND_SINGLE, "one path, not a group");
+        assert_eq!(last_resolved(&sink), Some(vec![want]), "the sink agrees");
+    };
+
+    h.run(async {
+        for ev in [
+            add(1, 20, 100),
+            add(2, 21, 100),
+            add(3, 12, 150),
+            add(4, 11, 150),
+        ] {
+            h.handle.apply_route_event(ev).await.expect("apply Add");
+        }
+    });
+    installed_single(&h, nh(11));
+
+    let calls = sink.calls().len();
+    h.run(async { h.handle.apply_route_event(add(5, 13, 150)).await.unwrap() });
+    installed_single(&h, nh(11));
+    assert_eq!(sink.calls().len(), calls, "a higher address moved nothing");
+
+    h.run(async { h.handle.apply_route_event(del(4)).await.unwrap() });
+    installed_single(&h, nh(12));
+
+    h.run(async {
+        h.handle.apply_route_event(del(3)).await.unwrap();
+        h.handle.apply_route_event(del(5)).await.unwrap();
+    });
+    let fib = h.read_fib_v4([198, 51, 100, 0], 24).expect("FIB entry");
+    assert_eq!(fib.kind, FIB_KIND_ECMP, "the transit tier, at the cap");
+    assert_eq!(h.read_ecmp_group(fib.idx).nh_count, 2);
+    assert_eq!(last_resolved(&sink), Some(vec![nh(20), nh(21)]));
 }
 
 /// Back-compat: `local_pref: None` is treated as the RFC 4271 default
@@ -5579,6 +5657,7 @@ fn a_preserving_stop_and_the_next_start_round_trip_the_mirror() {
             ),
             integrity_authority: packetframe_common::config::IntegrityAuthoritySpec::None,
             asn_table: None,
+            ecmp_max_local_pref: None,
         },
         ResolverPolicy::default(),
         std::collections::HashMap::new(),
@@ -5720,6 +5799,7 @@ fn a_preserving_stop_finishes_a_gc_under_way() {
             ),
             integrity_authority: packetframe_common::config::IntegrityAuthoritySpec::None,
             asn_table: None,
+            ecmp_max_local_pref: None,
         },
         ResolverPolicy::default(),
         std::collections::HashMap::new(),
@@ -5825,6 +5905,7 @@ fn a_preserving_stop_mid_gc_writes_the_mirror_the_gc_leaves() {
             ),
             integrity_authority: packetframe_common::config::IntegrityAuthoritySpec::None,
             asn_table: None,
+            ecmp_max_local_pref: None,
         },
         ResolverPolicy::default(),
         std::collections::HashMap::new(),

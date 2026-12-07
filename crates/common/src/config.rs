@@ -749,6 +749,21 @@ pub enum ModuleDirective {
     /// Default ECMP hash tuple width (3, 4, or 5). Written into
     /// `FIB_CONFIG.default_hash_mode` at load time.
     EcmpDefaultHashMode(EcmpHashMode),
+    /// `ecmp-max-local-pref <n>` — the highest LOCAL_PREF at which the
+    /// PacketFrame FIB forms an ECMP group from a prefix's ADD-PATH
+    /// advertisements. A prefix whose top local-pref tier is above `n`
+    /// installs one nexthop, the tier's lowest address; at or below `n`
+    /// the whole tier is the group, as without the directive. Absent ⇒
+    /// every tier forms ECMP. Read by the programmer under
+    /// `packetframe-fib`/`compare`. **Restart-only**: a reload that
+    /// changes it is refused by name, because every installed prefix
+    /// would need recomputing, and a restart already does that from the
+    /// route ledger. See `docs/runbooks/packetframe-fib.md`, "Multi-NH
+    /// ECMP from BGP".
+    EcmpMaxLocalPref {
+        local_pref: u32,
+        line: usize,
+    },
     // --- guard module (tc-egress frame policer). Directive namespace
     // is shared across module sections; these names are guard's. ---
     /// `interface <iface>` — the guard attach set: one tc-egress
@@ -4755,6 +4770,19 @@ fn parse(input: &str) -> Result<Config, ConfigError> {
                             ));
                         }
                     }
+                    // Two thresholds would make which prefixes install
+                    // one path depend on which line a reader finds first.
+                    if matches!(d, ModuleDirective::EcmpMaxLocalPref { .. }) {
+                        if let Some(prev) = modules[i].directives.iter().find_map(|e| match e {
+                            ModuleDirective::EcmpMaxLocalPref { line, .. } => Some(*line),
+                            _ => None,
+                        }) {
+                            return Err(ConfigError::parse(
+                                line,
+                                format!("duplicate `ecmp-max-local-pref` (first on line {prev})"),
+                            ));
+                        }
+                    }
                     // Two lines would make "is the ledger on" depend
                     // on which one a reader finds first.
                     if matches!(d, ModuleDirective::RouteLedger { .. }) {
@@ -5942,6 +5970,14 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
                 ModuleDirective::FibSize(FibSizeDirective::EcmpGroupsMaxEntries(n))
             })
         }
+        "ecmp-max-local-pref" => parse_single_arg(line, rest, "ecmp-max-local-pref", |t| {
+            // Any LOCAL_PREF, 0 included: it is an unsigned 32-bit
+            // attribute (RFC 4271 §5.1.5) and 0 is a legal value to cap at.
+            let local_pref: u32 = t
+                .parse()
+                .map_err(|e| format!("bad local-pref `{t}` (0..=4294967295): {e}"))?;
+            Ok(ModuleDirective::EcmpMaxLocalPref { local_pref, line })
+        }),
         "ecmp-default-hash-mode" => parse_single_arg(line, rest, "ecmp-default-hash-mode", |t| {
             let mode: EcmpHashMode = t.parse().map_err(|e: String| e)?;
             Ok(ModuleDirective::EcmpDefaultHashMode(mode))
@@ -11434,6 +11470,43 @@ module fast-path
             ConfigError::Parse { message, .. } => assert!(message.contains(">= 1")),
             other => panic!("expected Parse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ecmp_max_local_pref_parses_any_u32() {
+        for (tok, want) in [("0", 0u32), ("100", 100), ("4294967295", u32::MAX)] {
+            let s = format!("module fast-path\n  ecmp-max-local-pref {tok}\n");
+            let c = Config::parse(&s).unwrap();
+            match &c.modules[0].directives[0] {
+                ModuleDirective::EcmpMaxLocalPref { local_pref, line } => {
+                    assert_eq!((*local_pref, *line), (want, 2), "{tok}");
+                }
+                other => panic!("expected EcmpMaxLocalPref, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ecmp_max_local_pref_rejects_bad_values_and_duplicates() {
+        for body in [
+            "  ecmp-max-local-pref\n",
+            "  ecmp-max-local-pref -1\n",
+            "  ecmp-max-local-pref 4294967296\n",
+            "  ecmp-max-local-pref 100 extra\n",
+            "  ecmp-max-local-pref transit\n",
+        ] {
+            let e = parse_module_body(body).unwrap_err().to_string();
+            assert!(e.contains("ecmp-max-local-pref"), "{body:?}: {e}");
+        }
+        let e = Config::parse(
+            "module fast-path\n  ecmp-max-local-pref 100\n  ecmp-max-local-pref 140\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("duplicate `ecmp-max-local-pref` (first on line 2)"),
+            "{e}"
+        );
     }
 
     #[test]

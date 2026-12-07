@@ -2300,6 +2300,80 @@ MP_REACH/MP_UNREACH) decoded with path ids and its IPv6 prefixes
 without, and the other way round. ECMP from ADD-PATH forms only in a
 family that negotiated it; the other keeps one path per prefix.
 
+**Limiting ECMP to a local-pref tier.** Balancing transits while
+always preferring exchange peers puts the transits at one LOCAL_PREF
+(say 100) and the exchange peers above it (140–150). With ADD-PATH the
+exchange tier forms ECMP groups too: any prefix that two exchange
+members announce at the same local-pref becomes a group over their
+two next hops. Those sets are many and mostly distinct, and the ECMP
+pool is small (`ecmp groups (active / max)` in `packetframe status`,
+1024 slots). An install that finds the pool full leaves the route out
+of the FIB and holds the dry-run release until it is repaired (see
+"dry-run until-seeded"). A sample of a full table in the reference
+deployment found about 0.75% of prefixes, roughly 8,000, still tied
+between two exchange members after the routing daemon's AS-path
+banding.
+
+`ecmp-max-local-pref <n>` keeps ECMP to the tiers at or below `n`:
+
+```
+module fast-path
+  forwarding-mode packetframe-fib
+  ecmp-max-local-pref 100
+```
+
+- A prefix whose top tier is at or below `n` installs the whole tier,
+  as without the directive: the transits' ECMP group.
+- A prefix whose top tier is above `n` installs **one** next hop: the
+  lowest next-hop address in that tier. It is a function of the tier's
+  next hops alone, so lower tiers, other prefixes, arrival order and
+  ADD-PATH path ids (the sender's own numbering, reassigned when its
+  session or daemon restarts) cannot move it, and a start seeded from
+  the route ledger or a standby's replica puts it where the live
+  session does. It changes only when that next hop leaves the top tier
+  (the tier's next-lowest takes over, then the tier below once the tier
+  is gone) or a lower address joins the tier.
+- Absent, every tier forms ECMP. Any LOCAL_PREF is accepted, 0
+  included; an advertisement without one counts as 100, as everywhere
+  else.
+
+It is **restart-only**: a reload that changes it is refused by name,
+because every installed prefix was computed under the running value
+and nothing re-walks the table. The restart re-derives every prefix
+under the new value from the route ledger, which keeps each
+advertisement's local-pref. The value in force is in the start's log
+(`ecmp-max-local-pref: prefixes whose top tier is above it install one
+path`).
+
+What reads the result:
+
+- vpp-offload programs exactly what the fast-path FIB holds: it is fed
+  each prefix's installed next-hop set, so a capped prefix is one path
+  in VPP and a transit prefix is a multi-path route. Its verify probes
+  compare VPP with the sets it was given.
+- `fib-integrity` (birdc or FRR) compares prefix counts, which
+  single-pathing does not change. The route ledger and its replica
+  record advertisements, not the selection.
+- `packetframe fib lookup <addr>` shows the one next hop of a capped
+  prefix and the group of a transit prefix; `fib stats` counts groups.
+- The single path is PacketFrame's choice, not the routing daemon's: on
+  a tie FRR's best path (oldest path, router ID, peer address) can be
+  the other exchange member, so the kernel's route and PacketFrame's
+  may name different next hops for the same prefix. Nothing compares
+  next hops except `forwarding-mode compare`, whose `compare_disagree`
+  counts such prefixes (as it already counts an ECMP prefix whose hash
+  picks another member than the kernel's route).
+- The choice does not look at neighbour state. While the chosen next hop
+  is unresolved, that prefix's traffic takes the kernel path
+  (`pass_no_neigh`), as for any single-path route.
+
+The routing daemon still has to send the exchange tier's paths for
+there to be a tie to break. On FRR, `addpath-tx-bestpath-per-AS` (one
+path per neighbouring AS) or `addpath-tx-all-paths` on the session to
+PacketFrame, in both address families. Avoid `addpath-tx-best-selected`
+on FRR 10.1: its withdrawals carry the wrong path ids, which leaves
+withdrawn paths in the mirror.
+
 **Peer-side configuration.** Two pieces are needed on the daemon
 that talks to packetframe: retain alternate paths in the local RIB
 so there is more than one to send, and enable transmit-side
@@ -2361,8 +2435,9 @@ peer's session is established with ADD-PATH:
 **Rollback.** Removing `add paths tx` from the iBGP channel returns
 to single-best-path semantics with no listener-side changes. The
 listener still advertises capability 69 in its OPEN but the
-absence of peer-side Send keeps `add_path_in_effect` false and
-NLRI decodes without `path_id`.
+absence of peer-side Send leaves ADD-PATH off in both families
+(`add_path_v4` and `add_path_v6` false in the `received peer OPEN`
+log line) and NLRI decodes without `path_id`.
 
 **Packetframe config:**
 

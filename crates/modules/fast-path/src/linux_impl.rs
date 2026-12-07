@@ -865,6 +865,11 @@ pub struct ActiveState {
     /// once, so a reload that edits it must be refused by name rather
     /// than accepted with the NICs still on the old values.
     pub coalesce: Option<packetframe_common::ethtool::CoalesceSpec>,
+    /// The `ecmp-max-local-pref` in force at attach (`None` when absent).
+    /// Retained for the same reason as `route_source_spec`: the
+    /// programmer computes every prefix under it from the start, so a
+    /// reload that edits it is refused by name.
+    pub ecmp_max_local_pref: Option<u32>,
     /// The `wan-egress` reconciler, started at the end of `attach` when
     /// the directive is present and started, re-specced or stopped by
     /// the SIGHUP reconcile. `detach` removes its rules; a drop (the
@@ -1021,6 +1026,7 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
         integrity_authority: integrity_authority_from_cfg(cfg),
         route_source_spec: route_source_spec_from_cfg(cfg),
         coalesce: coalesce_spec_from_cfg(cfg),
+        ecmp_max_local_pref: ecmp_max_local_pref_from_cfg(cfg),
         wan_egress: None,
         route_ledger: route_ledger_spec_from_cfg(cfg),
         ledger_status: crate::fib::route_ledger::shared_status(),
@@ -1324,6 +1330,15 @@ pub fn exit_preserving(state: &ActiveState) {
                 .emit();
         }
     }
+}
+
+/// The `ecmp-max-local-pref` directive, if any (the parser refuses a
+/// second one). One derivation for `attach` and `reconcile`.
+pub(crate) fn ecmp_max_local_pref_from_cfg(cfg: &ModuleConfig<'_>) -> Option<u32> {
+    cfg.section.directives.iter().find_map(|d| match d {
+        ModuleDirective::EcmpMaxLocalPref { local_pref, .. } => Some(*local_pref),
+        _ => None,
+    })
 }
 
 /// The `coalesce` directive, if any (the parser refuses a second one).
@@ -2607,6 +2622,7 @@ pub fn attach(
                 source: route_source,
                 integrity_authority,
                 asn_table,
+                ecmp_max_local_pref: state.ecmp_max_local_pref,
             },
             crate::fib::controller::ResolverPolicy {
                 local_prefixes,
@@ -4741,6 +4757,7 @@ mod tests {
             },
             route_source_spec: None,
             coalesce: None,
+            ecmp_max_local_pref: None,
             wan_egress: None,
             route_ledger: packetframe_common::config::RouteLedgerSpec::default(),
             ledger_status: crate::fib::route_ledger::shared_status(),

@@ -35,6 +35,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **fast-path**
 
 - Over `route-source bgp`, ADD-PATH is decoded per address family, as RFC 7911 negotiates it. A peer that sends ADD-PATH for IPv4 only (or IPv6 only) now has that family's announcements and withdrawals read with their path ids and the other family's without; before, both were read without, which left that family's path ids to the parser's guess and misread any of 2^24 or more. The `received peer OPEN` log line drops `add_path_in_effect` and keeps `add_path_v4` and `add_path_v6`. [#471](https://github.com/unredacted/packetframe/pull/471)
+- New `ecmp-max-local-pref <n>` (default off, restart-only): a prefix whose top LOCAL_PREF tier is above `n` installs one next hop, the tier's lowest address, instead of an ECMP group, while tiers at or below `n` keep ECMP across the tier. It keeps exchange-member ties from exhausting the ECMP pool when transits are balanced over ADD-PATH; vpp-offload programs the same paths. [#470](https://github.com/unredacted/packetframe/pull/470)
 
 ## [0.6.10] - 2026-12-05
 

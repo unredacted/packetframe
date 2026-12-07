@@ -145,6 +145,44 @@ fn refuse_coalesce_change(state: &ActiveState, cfg: &ModuleConfig<'_>) -> Module
     Ok(())
 }
 
+/// Restart-only guard for `ecmp-max-local-pref`. The programmer computes
+/// every prefix under it from the first route on, and there is no walk to
+/// move the installed table onto another threshold; accepting a change
+/// would leave old prefixes under the old rule and new ones under the new,
+/// in this tier and in a second tier fed from it. A restart re-derives
+/// every prefix from the route ledger under one rule. Only when a
+/// controller exists, as for `route-source`: nothing else reads it.
+fn refuse_ecmp_max_local_pref_change(
+    state: &ActiveState,
+    cfg: &ModuleConfig<'_>,
+) -> ModuleResult<()> {
+    if state.route_controller.is_none() {
+        return Ok(());
+    }
+    let wanted = crate::linux_impl::ecmp_max_local_pref_from_cfg(cfg);
+    if state.ecmp_max_local_pref != wanted {
+        return Err(ModuleError::other(
+            MODULE_NAME,
+            ecmp_max_local_pref_refusal(state.ecmp_max_local_pref, wanted),
+        ));
+    }
+    Ok(())
+}
+
+fn ecmp_max_local_pref_refusal(running: Option<u32>, wanted: Option<u32>) -> String {
+    let show = |v: Option<u32>| match v {
+        Some(n) => format!("`ecmp-max-local-pref {n}`"),
+        None => "no `ecmp-max-local-pref`".to_string(),
+    };
+    format!(
+        "`ecmp-max-local-pref` changed ({} -> {}); every installed prefix was computed \
+         under the running value and a reload cannot recompute them — restart required: \
+         {RESTART_SEQUENCE}",
+        show(running),
+        show(wanted)
+    )
+}
+
 fn route_source_refusal() -> String {
     format!(
         "`route-source` changed; the feed listener (and any anyip route it owns) is \
@@ -187,6 +225,7 @@ pub fn reconcile(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResul
     refuse_route_source_change(state, cfg)?;
     refuse_controller_boundary_change(state, cfg)?;
     refuse_coalesce_change(state, cfg)?;
+    refuse_ecmp_max_local_pref_change(state, cfg)?;
     reconcile_cfg(state, cfg)?;
     let v4 = reconcile_allow_v4(state, cfg)?;
     let v6 = reconcile_allow_v6(state, cfg)?;
@@ -1124,6 +1163,8 @@ mod tests {
             route_source_refusal(),
             controller_boundary_refusal(),
             coalesce_refusal(&None, &Some(spec)),
+            ecmp_max_local_pref_refusal(None, Some(100)),
+            ecmp_max_local_pref_refusal(Some(100), None),
         ] {
             assert!(msg.ends_with(RESTART_SEQUENCE), "{msg}");
             assert!(msg.ends_with("systemctl start packetframe"), "{msg}");
