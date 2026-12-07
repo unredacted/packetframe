@@ -5591,7 +5591,20 @@ impl ConvergenceEngine {
             DEFAULT_SAMPLE,
             seed,
         ) {
-            Ok(outcome) => Ok(outcome),
+            Ok(mut outcome) => {
+                // The inbound-first steer diverts traffic into VPP before
+                // the full verify runs, so it needs the port-queue check
+                // as much as the full steer does: a dead buffer pool
+                // passes every probe here too (`crate::queue_health`).
+                match self.queue_fault_scan() {
+                    Ok(faults) => outcome.queue_faults = faults,
+                    Err(e) => {
+                        self.disconnect();
+                        return Err(EngineError::Transport(e));
+                    }
+                }
+                Ok(outcome)
+            }
             Err(e) => {
                 self.disconnect();
                 Err(EngineError::Transport(e))

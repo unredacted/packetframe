@@ -852,14 +852,6 @@ pub fn bring_up_waiting(
         ));
     }
     clear_other_nic_irqs(paths, &member_ifaces, &vpp_cores);
-    // The RVU mailbox/FLR IRQs go the other way: ONTO VPP's main core,
-    // the one CPU kept free of NIC softirq, before VPP opens its VFs
-    // (`crate::mailbox_irqs`). Left on cpu0 they starve while a fresh
-    // load runs the transit load as softirq there, and a starved mailbox
-    // fails buffer-pool setup for a port VPP then brings up dead. The
-    // IRQ guard keeps them there afterwards. Same write discipline as
-    // the clearing above: harmless if VPP never starts, idempotent.
-    crate::mailbox_irqs::place(&paths.proc_irq, core_map.main);
 
     // VFIO must be IOMMU-isolated. With no active IOMMU the vfio-pci
     // bind either fails outright (no viable iommu_group) or — with the
@@ -1418,6 +1410,44 @@ fn finish(
             ),
         }
     }
+    // The RVU mailbox/FLR IRQs go the other way: ONTO VPP's main core,
+    // the one CPU kept free of NIC softirq (`crate::mailbox_irqs`). Left
+    // on cpu0 they starve while a fresh load runs the transit load as
+    // softirq there, and a starved mailbox fails buffer-pool setup for a
+    // port VPP then brings up dead. Here, after adoption and before the
+    // runtime spawns any VPP, so a fresh VPP opens its VFs with them in
+    // place. Only onto the derived main core when that IS VPP's main: an
+    // adopted VPP placed differently may run a poll-mode worker there
+    // (review finding, PR #473), so its own `vpp_main` thread is looked
+    // up, and until a VPP is spawned on the derived map the guard only
+    // keeps the mailbox IRQs off its cores ([`crate::irq_guard`]).
+    let mailbox_live = match &adopted {
+        None => true,
+        Some(vpp) => match cores::observed_main(vpp.pid(), vpp.start_ticks()) {
+            Ok(Some(cpu)) if cpu == core_map.main => true,
+            Ok(main) => {
+                tracing::info!(
+                    adopted_main = ?main,
+                    derived_main = core_map.main,
+                    "the adopted VPP's main thread is not on the derived main core; NIC \
+                     mailbox IRQs are only kept off its cores until a VPP is spawned on the \
+                     derived map"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "could not find the adopted VPP's main thread; NIC mailbox IRQs are only \
+                     kept off its cores until a VPP is spawned on the derived map"
+                );
+                false
+            }
+        },
+    };
+    if mailbox_live {
+        crate::mailbox_irqs::place(&paths.proc_irq, core_map.main);
+    }
     // The IRQ pass before acquisition knew only the derived map, so an
     // adopted VPP observed on other cores can still share them with NIC
     // delivery — and that pass may even have moved an IRQ ONTO one. Run
@@ -1619,6 +1649,7 @@ fn finish(
         paths.sysfs_cpu.clone(),
         vacate.clone(),
         core_map.main,
+        mailbox_live,
     );
     let fence_inputs = (
         paths.sys.state_dir.clone(),
@@ -1800,7 +1831,7 @@ fn finish(
                 irq_guard_inputs.3.clone(),
                 fence_inputs.1.clone(),
             )
-            .mailbox_core(irq_guard_inputs.4),
+            .mailbox_core(irq_guard_inputs.4, irq_guard_inputs.5),
         );
         #[cfg(target_os = "linux")]
         match crate::process::boot_id() {

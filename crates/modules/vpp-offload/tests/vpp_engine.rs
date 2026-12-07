@@ -3013,6 +3013,12 @@ fn a_port_with_a_dead_buffer_pool_fails_verify_restart_worthy() {
         1,
         "no send queue looked full: one read"
     );
+
+    // The inbound-first subset verify steers traffic in before the full
+    // verify runs, so it reads the queues too (review finding, PR #473).
+    let inbound = e.run_inbound_verify(&[v4(0, 0)]).expect("inbound verify");
+    assert!(inbound.mismatches.is_empty(), "{}", inbound.summary());
+    assert_eq!(inbound.queue_faults.len(), 1, "{}", inbound.summary());
 }
 
 /// A healthy box's queues fail nothing. (A send queue full on one

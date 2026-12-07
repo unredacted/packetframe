@@ -6514,8 +6514,11 @@ IRQ readers skip these IRQs (they are among a PF's MSI vectors), so
 neither the clearing above nor the guard moves them back off. They are
 told apart by the handler name the kernel shows under `/proc/irq/<n>/`:
 an `RVU…` name ending in `Mbox`, `FLR` or `ME` (`RVUAF Mbox`,
-`RVUPF1_FLR0`, `RVUPFAF Mbox`). Not restored on detach, like the queue
-IRQ moves. To see them:
+`RVUPF1_FLR0`, `RVUPFAF Mbox`). An adopted VPP whose `vpp_main` thread
+is not on the derived main core (placed under another config) may run a
+worker there, so for it the mailbox IRQs are only kept off its cores, as
+before this placement, until the next VPP is spawned on the derived map.
+Not restored on detach, like the queue IRQ moves. To see them:
 
 ```bash
 for d in /proc/irq/*/RVU*; do i=${d#/proc/irq/}; i=${i%%/*}; \
@@ -6534,7 +6537,9 @@ link-up and fully routed, and forwards nothing. It fails the pass when:
   sq_nb_desc 1024`): completions are not coming back. A healthy queue
   at line rate holds a few dozen.
 
-The verify line reads `FIB OK, PORT QUEUES DEAD — steering refused,
+The inbound-first steer runs the same check on its subset verify and
+holds with `ports that cannot pass traffic: …`. The full verify line
+reads `FIB OK, PORT QUEUES DEAD — steering refused,
 VPP to be restarted` and names each queue. Unlike a dark port, this
 **is** restart-worthy: the pools are created when VPP opens the device,
 so a fresh VPP is the remedy, and the supervisor starts one under its

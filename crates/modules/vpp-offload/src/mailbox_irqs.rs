@@ -148,6 +148,33 @@ pub fn pin(proc_irq: &Path, irqs: &[u32], cpu: u16) -> Pinned {
     out
 }
 
+/// Move each of `irqs` delivered on one of `busy` onto `safe` (the
+/// whole set, as one mask). For while VPP's main core is not known: the
+/// IRQs then only stay off VPP's cores, as every release before this
+/// placement left them.
+pub fn evict(proc_irq: &Path, irqs: &[u32], busy: &[u16], safe: &[u16]) -> Pinned {
+    let mut out = Pinned::default();
+    if safe.is_empty() {
+        return out;
+    }
+    let target = format_cpu_list(safe);
+    for &irq in irqs {
+        if !delivery(proc_irq, irq).is_some_and(|c| c.iter().any(|x| busy.contains(x))) {
+            out.already += 1;
+            continue;
+        }
+        let path = proc_irq.join(irq.to_string()).join("smp_affinity_list");
+        let was = std::fs::read_to_string(&path)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        match std::fs::write(&path, format!("{target}\n")) {
+            Ok(()) => out.moved.push((irq, was)),
+            Err(e) => out.refused.push(format!("{irq}: {e}")),
+        }
+    }
+    out
+}
+
 /// Find the mailbox IRQs and pin them onto `cpu`, logging what moved.
 /// Never an error: a host without these IRQs has nothing to do, and a
 /// refused write leaves the IRQ where the kernel put it, which is how

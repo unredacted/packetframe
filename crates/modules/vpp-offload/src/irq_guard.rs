@@ -79,6 +79,10 @@ pub struct IrqGuard {
     /// VPP's main core, where the RVU mailbox IRQs are kept; `None`
     /// until [`Self::mailbox_core`] names it.
     mailbox_core: Option<u16>,
+    /// Whether the running VPP's main thread is known to be on
+    /// `mailbox_core`: true for a VPP on the derived map, false for an
+    /// adopted one placed otherwise, until [`Self::vpp_spawned`].
+    mailbox_live: bool,
     /// The RVU mailbox IRQs as last listed, and when.
     mailbox_irqs: Vec<u32>,
     mailbox_listed: Option<Instant>,
@@ -131,6 +135,7 @@ impl IrqGuard {
             stuck: BTreeSet::new(),
             failing: None,
             mailbox_core: None,
+            mailbox_live: false,
             mailbox_irqs: Vec::new(),
             mailbox_listed: None,
             pending_mailbox: 0,
@@ -138,23 +143,23 @@ impl IrqGuard {
         }
     }
 
-    /// Keep the RVU mailbox IRQs on `main`, VPP's main core, from the
-    /// next pass on ([`crate::mailbox_irqs`]).
-    pub fn mailbox_core(mut self, main: u16) -> Self {
+    /// Keep the RVU mailbox IRQs on `main`, the derived map's main core,
+    /// from the next pass on ([`crate::mailbox_irqs`]). `live`: whether
+    /// the VPP running now has its main thread there. While it does not
+    /// (an adopted VPP placed otherwise, whose worker may sit on `main`),
+    /// the IRQs are only kept off VPP's cores, until [`Self::vpp_spawned`].
+    pub fn mailbox_core(mut self, main: u16, live: bool) -> Self {
         self.mailbox_core = Some(main);
+        self.mailbox_live = live;
         self
     }
 
-    /// Re-pin the mailbox IRQs that drifted off the main core. Skipped
-    /// while VPP runs somewhere that is not its derived map (an adopted
-    /// predecessor observed elsewhere): its main core is not known.
+    /// Re-pin the mailbox IRQs that drifted off the main core, or, while
+    /// VPP's main core is not known, move them off VPP's cores.
     fn keep_mailbox(&mut self, now: Instant) -> usize {
         let Some(cpu) = self.mailbox_core else {
             return 0;
         };
-        if !self.vpp_cores.contains(&cpu) {
-            return 0;
-        }
         if self
             .mailbox_listed
             .is_none_or(|t| now.saturating_duration_since(t) >= MAILBOX_RESCAN)
@@ -163,7 +168,15 @@ impl IrqGuard {
                 crate::mailbox_irqs::mailbox_irqs(&self.proc_irq).unwrap_or_default();
             self.mailbox_listed = Some(now);
         }
-        let p = crate::mailbox_irqs::pin(&self.proc_irq, &self.mailbox_irqs, cpu);
+        let p = if self.mailbox_live {
+            crate::mailbox_irqs::pin(&self.proc_irq, &self.mailbox_irqs, cpu)
+        } else {
+            let safe = match cores::read_cpu_topology(&self.sysfs_cpu) {
+                Ok((online, isolated)) => cores::irq_safe_cpus(&online, &isolated, &self.vpp_cores),
+                Err(_) => Vec::new(),
+            };
+            crate::mailbox_irqs::evict(&self.proc_irq, &self.mailbox_irqs, &self.vpp_cores, &safe)
+        };
         if p.refused.is_empty() {
             self.mailbox_failing = None;
         } else {
@@ -198,6 +211,8 @@ impl IrqGuard {
             self.vpp_cores = self.spawn_cores.clone();
             self.stuck.clear();
         }
+        // Spawned on the derived map: its main thread is on the main core.
+        self.mailbox_live = true;
     }
 
     /// Warn once per distinct error; a pass that runs clears it.
@@ -480,7 +495,7 @@ mod tests {
         mailbox_on(&fx, "eth4", 194, "RVUPFAF Mbox", "0");
         mailbox_on(&fx, "eth4", 192, "RVUPF1_VF Mbox0", "0");
         fx.irq_on("eth4", 259, "16");
-        let mut g = fx.guard().mailbox_core(15);
+        let mut g = fx.guard().mailbox_core(15, true);
         let t0 = Instant::now();
         let c = g.tick(t0).unwrap();
         assert_eq!(c.mailbox_moved, 2);
@@ -509,11 +524,44 @@ mod tests {
         let mut g = fx.guard();
         assert_eq!(g.tick(Instant::now()).unwrap().mailbox_moved, 0);
         assert_eq!(fx.cpu_of(194), "0");
+    }
 
-        // A main core VPP is not on (adopted elsewhere): not pinned.
-        let mut g = fx.guard().mailbox_core(3);
-        assert_eq!(g.tick(Instant::now()).unwrap().mailbox_moved, 0);
-        assert_eq!(fx.cpu_of(194), "0");
+    /// An adopted VPP placed off the derived map may run a worker on the
+    /// derived main core (review finding, PR #473): the mailbox IRQs are
+    /// only kept off its cores, never pinned there, until a VPP is
+    /// spawned on the derived map.
+    #[test]
+    fn an_adopted_vpp_off_the_derived_map_gets_its_cores_cleared_not_the_main_pinned() {
+        let fx = Fixture::new("mbox-adopted");
+        // A previous daemon pinned them onto 15, which the adopted VPP
+        // runs a worker on.
+        mailbox_on(&fx, "eth4", 194, "RVUPFAF Mbox", "15");
+        mailbox_on(&fx, "eth4", 192, "RVUPF1_VF Mbox0", "0");
+        let mut g = IrqGuard::new(
+            fx.net(),
+            fx.irq(),
+            fx.base.join("cpu"),
+            vec![3, 15, 16, 17],
+            vec![15, 16, 17],
+        )
+        .mailbox_core(15, false);
+        let t0 = Instant::now();
+        let c = g.tick(t0).unwrap();
+        assert_eq!(c.mailbox_moved, 1, "194 moved off VPP's cores");
+        let on = fx.cpu_of(194);
+        assert!(
+            !on.split(['-', ','])
+                .any(|c| ["3", "15", "16", "17"].contains(&c)),
+            "194 on {on}"
+        );
+        assert_eq!(fx.cpu_of(192), "0", "192 was not on VPP's cores");
+
+        // A VPP spawned on the derived map: now they go onto its main.
+        g.vpp_spawned();
+        let c = g.tick(t0 + CHECK_EVERY).unwrap();
+        assert_eq!(c.mailbox_moved, 2);
+        assert_eq!(fx.cpu_of(194), "15");
+        assert_eq!(fx.cpu_of(192), "15");
     }
 
     #[test]
