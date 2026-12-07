@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.14] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- A `route-ledger-replica push` box pushes nothing while its route source is still delivering its table: from the start, and after the session drops and comes back, until that session's End-of-RIB. A stop in that window pushes nothing either. Before, a primary restarting under a full table pushed the part loaded so far, unattested, and the standby kept it in place of the whole attested replica until the next push. The status row reads `nothing to push (route source still loading its table)` meanwhile. [#481](https://github.com/unredacted/packetframe/pull/481)
+
 ## [0.6.13] - 2026-12-07
 
 A fix release for 0.6.12. Its new send-queue check read a healthy OCTEON port's wrapped queue count as a full queue, failed verify and restarted a working VPP, including one adopted at a `--keep-vpp` start. Anyone on 0.6.12 should upgrade; 0.6.11 users should skip 0.6.12 and come straight here. Configs and route ledgers carry over unchanged.

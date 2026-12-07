@@ -1149,6 +1149,11 @@ pub const NOTHING_NO_ROUTES: &str = "no route-source routes here";
 /// route source's session went down (or since a seed), so this box is not
 /// the one being fed.
 pub const NOTHING_UNCONFIRMED: &str = "route source down or not yet reconciled";
+/// Nothing to push: the route source's session is still delivering its
+/// table (no End-of-RIB yet since this start or since the session came
+/// back), so the mirror is part of a table. Pushed, it would replace the
+/// standby's whole replica with that part.
+pub const NOTHING_LOADING: &str = "route source still loading its table";
 
 /// Orders the pushes: one transfer at a time, and none of the periodic
 /// pusher's after the stop's final push has begun, so an older snapshot

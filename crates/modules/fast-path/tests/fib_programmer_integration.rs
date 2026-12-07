@@ -6816,6 +6816,10 @@ fn a_box_whose_route_source_went_down_has_nothing_to_push() {
         for p in table {
             h.handle.apply_route_event(add(p, nh_a())).await.unwrap();
         }
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
     });
     assert_eq!(snap(&h).expect("fed").counts.prefixes(), 2);
     // The session goes down: its routes stay for the next one, unconfirmed.
@@ -6839,4 +6843,69 @@ fn a_box_whose_route_source_went_down_has_nothing_to_push() {
     let fed = snap(&h).expect("fed again");
     assert_eq!(fed.counts.prefixes(), 2);
     assert!(!fed.unconfirmed);
+    assert!(!fed.loading);
+}
+
+/// A box whose route source is still delivering its table pushes nothing:
+/// the mirror is part of a table, and pushed it would replace the
+/// standby's whole replica with that part. That holds from the start
+/// until the first `InitiationComplete`, and again after a `Resync` until
+/// the next one, even once every route left over from the old session has
+/// been re-confirmed. The stop's ledger is still written, and says so.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_box_still_loading_its_table_has_nothing_to_push() {
+    use ledger::*;
+    use packetframe_fast_path::fib::replica::NOTHING_LOADING;
+    let (h, _sink, _st) = ProgrammerHarness::with_seed(None);
+    let snap = |h: &ProgrammerHarness| {
+        h.run(async { h.handle.replica_snapshot(IDENTITY.into(), now_unix()).await })
+            .expect("programmer")
+    };
+    let encode = |h: &ProgrammerHarness| {
+        h.run(async { h.handle.encode_ledger(IDENTITY.into(), now_unix()).await })
+            .expect("the stop's ledger")
+    };
+    // A cold start: part of the table has streamed in, no End-of-RIB yet.
+    h.run(async {
+        h.handle
+            .apply_route_event(add(quarter(0), nh_a()))
+            .await
+            .unwrap();
+    });
+    assert_eq!(snap(&h).unwrap_err(), NOTHING_LOADING);
+    let enc = encode(&h);
+    assert!(enc.loading && !enc.unconfirmed);
+    // The rest, and the source says it is all in.
+    h.run(async {
+        h.handle
+            .apply_route_event(add(quarter(1), nh_a()))
+            .await
+            .unwrap();
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    assert_eq!(snap(&h).expect("loaded").counts.prefixes(), 2);
+    assert!(!encode(&h).loading);
+    // The session drops and comes back: re-confirming the old routes is
+    // not the new session's whole table.
+    h.run(async {
+        h.handle
+            .apply_route_event(RouteEvent::Resync)
+            .await
+            .unwrap();
+        for p in [quarter(0), quarter(1)] {
+            h.handle.apply_route_event(add(p, nh_a())).await.unwrap();
+        }
+    });
+    assert_eq!(snap(&h).unwrap_err(), NOTHING_LOADING);
+    h.run(async {
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    assert_eq!(snap(&h).expect("loaded again").counts.prefixes(), 2);
 }

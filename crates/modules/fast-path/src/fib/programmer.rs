@@ -1538,6 +1538,12 @@ pub struct FibProgrammer {
     /// A route source has dispatched an event other than `PeerUp`: its
     /// first connect is behind us.
     session_event_seen: bool,
+    /// The route source's current session has delivered its whole table:
+    /// an `InitiationComplete` GC has finished since this programmer
+    /// started or since the last `Resync`. Until then the mirror is only
+    /// as much of the table as has streamed in so far, which is no
+    /// replica for a standby ([`Command::ReplicaSnapshot`]).
+    session_loaded: bool,
 }
 
 /// A recompute's FIB write, between [`FibProgrammer::recompute_prepare`]
@@ -1633,6 +1639,10 @@ pub struct EncodedLedger {
     /// source's session went down or since a seed: this box is not the
     /// one being fed, and the record is no replica for a standby.
     pub unconfirmed: bool,
+    /// The route source's current session has not delivered its whole
+    /// table yet (no `InitiationComplete` since the start or the last
+    /// `Resync`): the record is a partial table, and no replica either.
+    pub loading: bool,
     /// Time the programmer spent building it.
     pub took: Duration,
 }
@@ -1828,6 +1838,7 @@ impl FibProgrammer {
                 replica: None,
                 seed_ever: false,
                 session_event_seen: false,
+                session_loaded: false,
             },
             FibProgrammerHandle {
                 tx: cmd_tx,
@@ -2329,9 +2340,13 @@ impl FibProgrammer {
                 written_at_unix,
                 reply,
             } => {
-                use crate::fib::replica::{NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED};
+                use crate::fib::replica::{
+                    NOTHING_LOADING, NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED,
+                };
                 let r = if !self.has_session_routes() {
                     Ok(Err(NOTHING_NO_ROUTES))
+                } else if !self.session_loaded {
+                    Ok(Err(NOTHING_LOADING))
                 } else if self.unseen_session > 0 {
                     Ok(Err(NOTHING_UNCONFIRMED))
                 } else {
@@ -2911,6 +2926,7 @@ impl FibProgrammer {
             confirmed_at_unix,
             attested,
             unconfirmed: self.unseen_session > 0,
+            loading: !self.session_loaded,
             took: started.elapsed(),
         })
     }
@@ -3978,6 +3994,10 @@ impl FibProgrammer {
                 self.del_route(peer_id, prefix, path_id)
             }
             RouteEvent::Resync => {
+                // The session went down: the next one streams its table
+                // again, and until its `InitiationComplete` the mirror is
+                // not that table.
+                self.session_loaded = false;
                 return self.start_walk(WalkKind::Mark { marked: 0 }, reply);
             }
             RouteEvent::InitiationComplete => {
@@ -4247,6 +4267,10 @@ impl FibProgrammer {
                     .incomplete
                     .store(self.replay != ReplayState::Complete, Ordering::Release);
                 let error = replay.err().or(first_err);
+                // The route source has said its table is in, and what it
+                // did not re-send is gone: whatever a recompute still owes
+                // is a FIB write, not a missing route.
+                self.session_loaded = true;
                 self.after_gc(error.is_none().then_some(removed), unseen);
                 match error {
                     Some(e) => Err(e),
