@@ -28,7 +28,19 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.11] - UNRELEASED
+## [0.6.11] - 2026-12-07
+
+A point release on 0.6.10 for balancing transits over BGP ADD-PATH. ADD-PATH from `route-source bgp` is now decoded per address family, and the new `ecmp-max-local-pref <n>` limits ECMP to the local-pref tiers at or below `n`, so transits at one local-pref share traffic while exchange peers above them stay preferred and install one path each. A 0.6.10 config and route ledger carry over unchanged, and the new directive is off unless configured.
+
+### Upgrading from 0.6.10
+
+1. Install the 0.6.11 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.10. VPP, its steering and its routes stay up.
+
+- **The `received peer OPEN` log line drops `add_path_in_effect`**: it reports `add_path_v4` and `add_path_v6`. Anything that matches the old field needs the new ones.
+- **`ecmp-max-local-pref` is restart-only.** Adding, changing or removing it takes effect at the next restart (step 2); a reload that changes it is refused by name and changes nothing. The restart recomputes every prefix from the route ledger.
+- **The routing daemon must send ADD-PATH in both address families or neither.** FRR 10.1 advertises ADD-PATH send for every family once one family has an `addpath-tx-*` mode, and then sends the other family with path id 0 and no replacement when its best path changes. Configure `addpath-tx-bestpath-per-AS` or `addpath-tx-all-paths` on both IPv4 and IPv6 unicast; avoid `addpath-tx-best-selected` on FRR 10.1 (its withdrawals carry the wrong path ids).
+- **Rolling back to 0.6.10** needs no config change unless the config has `ecmp-max-local-pref`: 0.6.10 refuses an unknown directive, so remove the line first. 0.6.10 decodes ADD-PATH only when both address families negotiated it.
 
 ### Changes
 
@@ -36,6 +48,23 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 - Over `route-source bgp`, ADD-PATH is decoded per address family, as RFC 7911 negotiates it. A peer that sends ADD-PATH for IPv4 only (or IPv6 only) now has that family's announcements and withdrawals read with their path ids and the other family's without; before, both were read without, which left that family's path ids to the parser's guess and misread any of 2^24 or more. The `received peer OPEN` log line drops `add_path_in_effect` and keeps `add_path_v4` and `add_path_v6`. [#471](https://github.com/unredacted/packetframe/pull/471)
 - New `ecmp-max-local-pref <n>` (default off, restart-only): a prefix whose top LOCAL_PREF tier is above `n` installs one next hop, the tier's lowest address, instead of an ECMP group, while tiers at or below `n` keep ECMP across the tier. It keeps exchange-member ties from exhausting the ECMP pool when transits are balanced over ADD-PATH; vpp-offload programs the same paths. [#470](https://github.com/unredacted/packetframe/pull/470)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.11/packetframe_0.6.11_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.11/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.11_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.10...v0.6.11
 
 ## [0.6.10] - 2026-12-05
 
