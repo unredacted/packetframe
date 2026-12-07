@@ -2435,8 +2435,9 @@ peer's session is established with ADD-PATH:
 **Rollback.** Removing `add paths tx` from the iBGP channel returns
 to single-best-path semantics with no listener-side changes. The
 listener still advertises capability 69 in its OPEN but the
-absence of peer-side Send keeps `add_path_in_effect` false and
-NLRI decodes without `path_id`.
+absence of peer-side Send leaves ADD-PATH off in both families
+(`add_path_v4` and `add_path_v6` false in the `received peer OPEN`
+log line) and NLRI decodes without `path_id`.
 
 **Packetframe config:**
 
