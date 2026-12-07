@@ -1018,3 +1018,30 @@ fn the_final_push_waits_for_a_periodic_push_under_way() {
     fin.join().unwrap().unwrap();
     assert!(d.join(REPLICA_FILE_NAME).exists());
 }
+
+/// The tag is plain HMAC-SHA256 over the domain and the bytes, so a
+/// primary and a standby on different releases (or different hmac/sha2
+/// crate versions) agree on it. Expected value from Python's `hmac`.
+#[test]
+fn the_tag_is_hmac_sha256_over_the_domain_and_the_bytes() {
+    let mut m = key().mac();
+    m.update(b"nonce");
+    m.update(b"header");
+    m.update(b"record");
+    let want = "ceaa46742746bce79edff2f7b103eb6c0b5e4387b85dc3df74f314e228ed7291";
+    let got: String = m
+        .clone()
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(got, want);
+    let mut bytes = [0u8; TAG_LEN];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&want[2 * i..2 * i + 2], 16).unwrap();
+    }
+    assert!(m.clone().verify_slice(&bytes).is_ok());
+    bytes[0] ^= 1;
+    assert!(m.verify_slice(&bytes).is_err());
+}

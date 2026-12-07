@@ -91,8 +91,8 @@ libc = "0.2"
 # HMAC-SHA256 authenticating `route-ledger-replica` pushes between an HA
 # pair: the RustCrypto implementations, pure Rust, SHA-2 instructions on
 # CPUs that have them.
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 flate2 = "1.0"
 signal-hook = "0.4"
 
