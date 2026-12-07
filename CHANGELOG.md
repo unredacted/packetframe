@@ -28,14 +28,43 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.12] - UNRELEASED
+## [0.6.12] - 2026-12-07
+
+A point release on 0.6.11 for VPP on RVU (OCTEON) NICs. The NIC mailbox interrupts now sit on VPP's main core instead of cpu0, and verify refuses to steer into a port whose queues cannot pass traffic, starting a fresh VPP instead. A 0.6.11 config and route ledger carry over unchanged, and there is nothing to configure.
+
+### Upgrading from 0.6.11
+
+1. Install the 0.6.12 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.11. VPP, its steering and its routes stay up.
+
+- **The mailbox interrupts move at step 2.** When the adopted VPP's `vpp_main` thread is pinned to the main core the daemon derives, the mailbox, FLR and ME interrupts are pinned there; otherwise they are only kept off VPP's cores, and the next fresh VPP gets them on its main core.
+- **Verify runs one more VPP CLI read**, `show device debug`, and a second 250 ms later only when a send queue reads full. A VPP that refuses the command is treated as having no queue faults.
+- **A port whose queues are dead now fails verify and restarts VPP** with the usual backoff, instead of being steered into. The verify summary reads `PORT QUEUES DEAD` and names the port and queue.
+- **Rolling back to 0.6.11** needs no config change. Its IRQ guard moves the ports' mailbox interrupts off VPP's cores again.
 
 ### Changes
 
 **vpp-offload**
 
-- On RVU (OCTEON) NICs, the NIC mailbox, FLR and ME interrupts are pinned onto VPP's main core before VPP opens its VFs, and kept there by the IRQ guard, instead of sharing cpu0 with every port's queue-0 IRQ. A mailbox starved during a fresh load failed buffer-pool setup for a port that VPP then brought up dead. The guard's `nic_irqs_moved` event gains `mailbox_irqs`. [#473](https://github.com/unredacted/packetframe/pull/473)
+- On RVU (OCTEON) NICs, the NIC mailbox, FLR and ME interrupts are pinned onto VPP's main core before VPP opens its VFs, and kept there by the IRQ guard, instead of sharing cpu0 with every port's queue-0 IRQ. A mailbox starved while a fresh VPP loads can fail a port's buffer-pool setup, and VPP then brings the port up dead. The guard's `nic_irqs_moved` event gains `mailbox_irqs`. [#473](https://github.com/unredacted/packetframe/pull/473)
 - Verify reads every port's queues (`show device debug`) and fails restart-worthy on a receive queue whose buffer pool never initialised (aura limit 0) or a send queue stuck full on two readings, so a port that is up and routed but passes nothing is no longer steered into: a fresh VPP is started instead. [#473](https://github.com/unredacted/packetframe/pull/473)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.12/packetframe_0.6.12_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.12/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.12_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.11...v0.6.12
 
 ## [0.6.11] - 2026-12-07
 
