@@ -2345,10 +2345,13 @@ impl FibProgrammer {
                 };
                 let r = if !self.has_session_routes() {
                     Ok(Err(NOTHING_NO_ROUTES))
+                } else if self.unseen_session > 0 {
+                    // Before loading: after a `Resync` both hold, and
+                    // "down or not yet reconciled" says more until every
+                    // old route is re-confirmed.
+                    Ok(Err(NOTHING_UNCONFIRMED))
                 } else if !self.session_loaded {
                     Ok(Err(NOTHING_LOADING))
-                } else if self.unseen_session > 0 {
-                    Ok(Err(NOTHING_UNCONFIRMED))
                 } else {
                     self.encode_ledger(identity, written_at_unix).map(Ok)
                 };
