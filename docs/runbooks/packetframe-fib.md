@@ -2293,11 +2293,12 @@ AS_PATH length). Advertisements without a LOCAL_PREF attribute
 (non-BGP sources, malformed UPDATEs) are normalized to the RFC 4271
 default of 100.
 
-The session-level decode is all-or-nothing across IPv4 unicast and
-IPv6 unicast: if the peer advertises ADD-PATH for only one AFI, the
-listener falls back to non-ADD-PATH decoding for both. Symmetric
-negotiation is the common case in practice for the BGP daemons this
-runbook targets.
+The decode is per address family, as RFC 7911 negotiates it: a peer
+that sends ADD-PATH for IPv4 unicast only has its IPv4 prefixes
+(announcements and withdrawals, in the UPDATE's own fields or in
+MP_REACH/MP_UNREACH) decoded with path ids and its IPv6 prefixes
+without, and the other way round. ECMP from ADD-PATH forms only in a
+family that negotiated it; the other keeps one path per prefix.
 
 **Peer-side configuration.** Two pieces are needed on the daemon
 that talks to packetframe: retain alternate paths in the local RIB
@@ -2351,10 +2352,11 @@ peer's session is established with ADD-PATH:
   If `add paths` was set only on the upstream eBGP channel, the
   daemon retains alternates locally but does not transmit them to
   packetframe.
-- Confirm capability negotiation succeeded. The listener logs an
-  `add_path_in_effect=true` field on the `received peer OPEN`
-  message when both AFIs negotiated; if it logs `false`, the peer
-  advertised an asymmetric capability or no capability at all.
+- Confirm capability negotiation succeeded. The listener logs
+  `add_path_v4` and `add_path_v6` on the `received peer OPEN`
+  message, one per family; a family that logs `false` gets no path
+  ids, so one path per prefix, because the peer did not advertise
+  ADD-PATH send for it.
 
 **Rollback.** Removing `add paths tx` from the iBGP channel returns
 to single-best-path semantics with no listener-side changes. The
