@@ -6535,7 +6535,10 @@ link-up and fully routed, and forwards nothing. It fails the pass when:
   avail 0`): its pool was never enabled. One reading is decisive.
 - a send queue is **full on two readings 250 ms apart** (`n_enq 1024
   sq_nb_desc 1024`): completions are not coming back. A healthy queue
-  at line rate holds a few dozen.
+  at line rate holds a few dozen. Full means exactly the queue size:
+  an `n_enq` near 2^32 (`n_enq 4294958846 sq_nb_desc 1024`) is the
+  driver's count gone below zero on a working port, not a full ring,
+  and is not judged (0.6.12 judged it, and restarted healthy VPPs).
 
 The inbound-first steer runs the same check on its subset verify and
 holds with `ports that cannot pass traffic: …`. The full verify line

@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.13] - UNRELEASED
+
+### Changes
+
+**vpp-offload**
+
+- Verify's send-queue check counts a queue as full only when `n_enq` equals the queue size. On OCTEON the driver's count can run below zero on a healthy port and prints as a number near 2^32, which 0.6.12 read as a full queue: verify failed and a healthy VPP was restarted, including the one adopted at a `--keep-vpp` start. [#478](https://github.com/unredacted/packetframe/pull/478)
+
 ## [0.6.12] - 2026-12-07
 
 A point release on 0.6.11 for VPP on RVU (OCTEON) NICs. The NIC mailbox interrupts now sit on VPP's main core instead of cpu0, and verify refuses to steer into a port whose queues cannot pass traffic, starting a fresh VPP instead. A 0.6.11 config and route ledger carry over unchanged, and there is nothing to configure.
