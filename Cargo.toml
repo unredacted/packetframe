@@ -91,7 +91,7 @@ libc = "0.2"
 # pair: the RustCrypto implementations, pure Rust, SHA-2 instructions on
 # CPUs that have them.
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 flate2 = "1.0"
 signal-hook = "0.4"
 
