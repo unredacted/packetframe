@@ -5591,7 +5591,20 @@ impl ConvergenceEngine {
             DEFAULT_SAMPLE,
             seed,
         ) {
-            Ok(outcome) => Ok(outcome),
+            Ok(mut outcome) => {
+                // The inbound-first steer diverts traffic into VPP before
+                // the full verify runs, so it needs the port-queue check
+                // as much as the full steer does: a dead buffer pool
+                // passes every probe here too (`crate::queue_health`).
+                match self.queue_fault_scan() {
+                    Ok(faults) => outcome.queue_faults = faults,
+                    Err(e) => {
+                        self.disconnect();
+                        return Err(EngineError::Transport(e));
+                    }
+                }
+                Ok(outcome)
+            }
             Err(e) => {
                 self.disconnect();
                 Err(EngineError::Transport(e))
@@ -5674,6 +5687,17 @@ impl ConvergenceEngine {
                 let mut dead = std::mem::take(&mut outcome.dead_interfaces);
                 self.rejudge_in_use(&mut dead);
                 outcome.dead_interfaces = dead;
+                // The FIB can be right and a port still pass nothing: a
+                // buffer pool that never initialised leaves it up, linked
+                // and routed (`crate::queue_health`).
+                match self.queue_fault_scan() {
+                    Ok(faults) => outcome.queue_faults = faults,
+                    Err(e) => {
+                        // As below: "could not ask", not a verdict.
+                        self.disconnect();
+                        return Err(EngineError::Transport(e));
+                    }
+                }
                 let counts = self.counts();
                 outcome.unexempted_local = counts.unexempted_local;
                 // The pass read the ledger's count, which holds the routes
@@ -5707,6 +5731,47 @@ impl ConvergenceEngine {
                 Err(EngineError::Transport(e))
             }
         }
+    }
+
+    /// The queues of VPP's ports that cannot pass traffic
+    /// ([`crate::queue_health`]): ONE `show device debug`, and a second
+    /// [`crate::queue_health::TX_RECHECK`] later only when a send queue
+    /// reads full, since one full reading can be a burst. A VPP that
+    /// refuses the command (no device CLI) judges nothing.
+    fn queue_fault_scan(&mut self) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
+        use crate::queue_health;
+        let Some(first) = self.device_debug()? else {
+            return Ok(Vec::new());
+        };
+        let first = queue_health::parse(&first);
+        let second = if queue_health::tx_suspect(&first) {
+            std::thread::sleep(queue_health::TX_RECHECK);
+            self.device_debug()?.map(|t| queue_health::parse(&t))
+        } else {
+            None
+        };
+        Ok(queue_health::faults(&first, second.as_deref()))
+    }
+
+    /// `show device debug` over `cli_inband`; `None` when there is no
+    /// transport or VPP refused the command.
+    fn device_debug(&mut self) -> Result<Option<String>, TransportError> {
+        let Some(t) = self.transport.as_mut() else {
+            return Ok(None);
+        };
+        let r = t.request::<CliInband, CliInbandReply>(CliInband {
+            context: 0,
+            cmd: crate::queue_health::COMMAND.into(),
+        })?;
+        if r.retval != 0 {
+            tracing::debug!(
+                retval = r.retval,
+                "`{}` refused; port queues are not checked",
+                crate::queue_health::COMMAND
+            );
+            return Ok(None);
+        }
+        Ok(Some(r.reply))
     }
 
     /// Every owned member interface that cannot forward right now,
@@ -6500,6 +6565,7 @@ mod tests {
             },
         );
         e.last_verify = Some(crate::verify::VerifyOutcome {
+            queue_faults: Vec::new(),
             sampled: 4,
             table: 4,
             mismatches: vec![],

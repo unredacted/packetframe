@@ -708,6 +708,60 @@ pub fn observed_placement(_pid: i32, _start_ticks: u64) -> Result<Vec<u16>, Stri
     Err("thread affinity is not readable on this platform".into())
 }
 
+/// The CPU a running VPP's main thread (`vpp_main`) is pinned to, read
+/// from `/proc/<pid>/task` with the same identity rule as
+/// [`observed_placement`]. `None` when there is no `vpp_main` thread or
+/// it is not pinned to exactly one CPU.
+///
+/// [`observed_placement`] gives the set an adopted VPP occupies, not
+/// which of those cores is its main: the NIC mailbox IRQs belong on the
+/// main thread's core and must not land on a poll-mode worker's
+/// (`crate::mailbox_irqs`), so that one needs the thread itself.
+#[cfg(target_os = "linux")]
+pub fn observed_main(pid: i32, start_ticks: u64) -> Result<Option<u16>, String> {
+    let task_dir = format!("/proc/{pid}/task");
+    let tasks = std::fs::read_dir(&task_dir).map_err(|e| format!("{task_dir}: {e}"))?;
+    let mut main = None;
+    for entry in tasks.flatten() {
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        if comm.trim() != "vpp_main" {
+            continue;
+        }
+        let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut mask)
+        };
+        if rc != 0 || unsafe { libc::CPU_COUNT(&mask) } != 1 {
+            continue;
+        }
+        main = (0..libc::CPU_SETSIZE as usize)
+            .find(|cpu| unsafe { libc::CPU_ISSET(*cpu, &mask) })
+            .map(|cpu| cpu as u16);
+        break;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|e| format!("pid {pid} vanished during the main-thread lookup: {e}"))?;
+    if crate::process::parse_start_ticks(&stat) != Some(start_ticks) {
+        return Err(format!(
+            "the process now at pid {pid} is not the adopted VPP (start-time cookie changed \
+             during the lookup)"
+        ));
+    }
+    Ok(main)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn observed_main(_pid: i32, _start_ticks: u64) -> Result<Option<u16>, String> {
+    Err("thread affinity is not readable on this platform".into())
+}
+
 // There is deliberately **no** inverse of `restrict_daemon_from`.
 //
 // A CPU affinity mask is per-process state, and every path that stops
@@ -1026,6 +1080,13 @@ fn queue_irq_delivery(
     irqs.sort_unstable();
     let mut out = Vec::new();
     for irq in irqs {
+        // A PF's MSI vectors include its RVU mailbox and FLR interrupts,
+        // which are not queue IRQs and are placed ON VPP's main core on
+        // purpose (`crate::mailbox_irqs`): left in, the attach-time
+        // clearing and the IRQ guard would move them straight back.
+        if crate::mailbox_irqs::is_mailbox_irq(proc_irq, irq) {
+            continue;
+        }
         let eff = proc_irq
             .join(irq.to_string())
             .join("effective_affinity_list");

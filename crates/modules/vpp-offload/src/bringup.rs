@@ -1410,6 +1410,44 @@ fn finish(
             ),
         }
     }
+    // The RVU mailbox/FLR IRQs go the other way: ONTO VPP's main core,
+    // the one CPU kept free of NIC softirq (`crate::mailbox_irqs`). Left
+    // on cpu0 they starve while a fresh load runs the transit load as
+    // softirq there, and a starved mailbox fails buffer-pool setup for a
+    // port VPP then brings up dead. Here, after adoption and before the
+    // runtime spawns any VPP, so a fresh VPP opens its VFs with them in
+    // place. Only onto the derived main core when that IS VPP's main: an
+    // adopted VPP placed differently may run a poll-mode worker there
+    // (review finding, PR #473), so its own `vpp_main` thread is looked
+    // up, and until a VPP is spawned on the derived map the guard only
+    // keeps the mailbox IRQs off its cores ([`crate::irq_guard`]).
+    let mailbox_live = match &adopted {
+        None => true,
+        Some(vpp) => match cores::observed_main(vpp.pid(), vpp.start_ticks()) {
+            Ok(Some(cpu)) if cpu == core_map.main => true,
+            Ok(main) => {
+                tracing::info!(
+                    adopted_main = ?main,
+                    derived_main = core_map.main,
+                    "the adopted VPP's main thread is not on the derived main core; NIC \
+                     mailbox IRQs are only kept off its cores until a VPP is spawned on the \
+                     derived map"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "could not find the adopted VPP's main thread; NIC mailbox IRQs are only \
+                     kept off its cores until a VPP is spawned on the derived map"
+                );
+                false
+            }
+        },
+    };
+    if mailbox_live {
+        crate::mailbox_irqs::place(&paths.proc_irq, core_map.main);
+    }
     // The IRQ pass before acquisition knew only the derived map, so an
     // adopted VPP observed on other cores can still share them with NIC
     // delivery — and that pass may even have moved an IRQ ONTO one. Run
@@ -1610,6 +1648,8 @@ fn finish(
         paths.proc_irq.clone(),
         paths.sysfs_cpu.clone(),
         vacate.clone(),
+        core_map.main,
+        mailbox_live,
     );
     let fence_inputs = (
         paths.sys.state_dir.clone(),
@@ -1783,13 +1823,16 @@ fn finish(
         // moved off again, for as long as this loop runs
         // (`crate::irq_guard`). Every core VPP is on, observed included.
         #[cfg(target_os = "linux")]
-        runtime.irq_guard(crate::irq_guard::IrqGuard::new(
-            irq_guard_inputs.0.clone(),
-            irq_guard_inputs.1.clone(),
-            irq_guard_inputs.2.clone(),
-            irq_guard_inputs.3.clone(),
-            fence_inputs.1.clone(),
-        ));
+        runtime.irq_guard(
+            crate::irq_guard::IrqGuard::new(
+                irq_guard_inputs.0.clone(),
+                irq_guard_inputs.1.clone(),
+                irq_guard_inputs.2.clone(),
+                irq_guard_inputs.3.clone(),
+                fence_inputs.1.clone(),
+            )
+            .mailbox_core(irq_guard_inputs.4, irq_guard_inputs.5),
+        );
         #[cfg(target_os = "linux")]
         match crate::process::boot_id() {
             Ok(boot) => {

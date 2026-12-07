@@ -6477,6 +6477,83 @@ only: a udapi re-spread while VPP runs can move IRQs onto the
 control-plane CPUs, and the threads are not re-placed until the next
 restart.
 
+### The NIC mailbox IRQs go onto VPP's main core
+
+On an RVU NIC (the OCTEON family) a VF reaches the admin function (AF)
+through mailboxes, and its PF relays every message with a 6 s timeout.
+VPP's octeon driver opening its VFs is a burst of those round trips:
+each port's queues, and its buffer pools in the one NPA LF the first
+VF owns and every later port borrows. The AF's, the PFs' and the
+kernel VFs' mailbox, FLR and ME interrupts register with the kernel's
+default mask, which delivers on cpu0, and the work they hand off runs
+there too. cpu0 also takes every port's queue-0 IRQ, and while a fresh
+VPP loads, steering is off and the transit load runs as XDP softirq on
+the control cores.
+
+The reference deployment lost a port to that. After a wedge, every
+fresh VPP logged `AF not responding to VF0 messages` on the PF relaying
+for the pool-owning VF, the aura inits for a later port's queues failed
+(`NPA_AQ_ENQ` error -16, an SMMU fault, `Failed to get pool(N)
+context`), and VPP brought the port up anyway: receive aura limit 0,
+send queue full from the first second (`no free tx slots`). Which pools
+failed changed from restart to restart. The lab reproduced it by
+starving cpu0 alone with a SCHED_FIFO busy loop during fresh starts:
+the AF timeout every time, VPP's API ready in 6-13 s instead of 2 s,
+and one start in five with the second port's receive pool dead. The
+same loop on another CPU did nothing in five starts, and with the
+mailbox IRQs moved off cpu0 it did nothing in five more.
+
+So attach pins them **onto VPP's main core**, before VPP opens its VFs,
+and the IRQ guard keeps them there (a VF the kernel re-creates
+registers its mailbox afresh, on the default mask). The main core is
+the one CPU the guard keeps free of queue IRQs, so no softirq lands
+there, and the main thread is not a poll-mode thread. Mailbox traffic
+is small next to a queue's: about 15 interrupts a second in steady
+state on the reference deployment, a burst when VFs open. The queue
+IRQ readers skip these IRQs (they are among a PF's MSI vectors), so
+neither the clearing above nor the guard moves them back off. They are
+told apart by the handler name the kernel shows under `/proc/irq/<n>/`:
+an `RVU…` name ending in `Mbox`, `FLR` or `ME` (`RVUAF Mbox`,
+`RVUPF1_FLR0`, `RVUPFAF Mbox`). An adopted VPP whose `vpp_main` thread
+is not on the derived main core (placed under another config) may run a
+worker there, so for it the mailbox IRQs are only kept off its cores, as
+before this placement, until the next VPP is spawned on the derived map.
+Not restored on detach, like the queue IRQ moves. To see them:
+
+```bash
+for d in /proc/irq/*/RVU*; do i=${d#/proc/irq/}; i=${i%%/*}; \
+  echo "$i ${d##*/} -> cpu $(cat /proc/irq/$i/effective_affinity_list)"; done
+```
+
+### A port is up in VPP but passes nothing: `PORT QUEUES DEAD`
+
+Verify reads every port's queues (`show device debug`) as well as the
+FIB, because a port whose buffer pool never initialised is admin-up,
+link-up and fully routed, and forwards nothing. It fails the pass when:
+
+- a receive queue's aura has **limit 0** (`aura: id 0xe count 0 limit 0
+  avail 0`): its pool was never enabled. One reading is decisive.
+- a send queue is **full on two readings 250 ms apart** (`n_enq 1024
+  sq_nb_desc 1024`): completions are not coming back. A healthy queue
+  at line rate holds a few dozen.
+
+The inbound-first steer runs the same check on its subset verify and
+holds with `ports that cannot pass traffic: …`. The full verify line
+reads `FIB OK, PORT QUEUES DEAD — steering refused,
+VPP to be restarted` and names each queue. Unlike a dark port, this
+**is** restart-worthy: the pools are created when VPP opens the device,
+so a fresh VPP is the remedy, and the supervisor starts one under its
+usual backoff while traffic stays on the eBPF tier. To look by hand:
+
+```bash
+vppctl -s /run/packetframe/vpp/api.sock.cli show device debug | grep -E "^device|primary interface|aura:|n_enq"
+dmesg | grep -E "AF not responding|NPA_AQ_ENQ|smmu.*event"
+```
+
+A restart that keeps failing this way means the mailbox is still
+starved: check the mailbox IRQs above, and what else is saturating
+cpu0 and VPP's main core during the load.
+
 ## Constraints worth knowing before you debug
 
 - **`packetframe feasibility` does not attach anything.** It used to,

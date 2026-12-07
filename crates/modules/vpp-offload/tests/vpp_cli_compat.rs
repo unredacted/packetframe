@@ -13,6 +13,7 @@
 //! | `show ip neighbor-stats` | `parse_arp_replies_sent` | the ARP-reply gauge (same) |
 //! | `show interface <name>` | `handback::parse_tx_packets` | the hand-back path's tx count (`vpp_side_state`) |
 //! | `show runtime` | `show_runtime::parse` | `packetframe vpp runtime` |
+//! | `show device debug` | `queue_health::parse` | verify's port-queue check (`ConvergenceEngine::queue_fault_scan`); acceptance only here, see below |
 //!
 //! A new parse site belongs in this table and in a check below.
 //!
@@ -501,6 +502,21 @@ fn vpp_cli_output_parses() {
     add_routes(&mut t);
     let fib4_after = cli(&mut t, FibFingerprint::command(false));
     let fib6_after = cli(&mut t, FibFingerprint::command(true));
+
+    // `show device debug`: this VPP has no vnet-dev device (the packet
+    // generator is not one), so all that can be checked here is that
+    // the command is still accepted — `cli` asserts retval 0. That is
+    // the failure that matters most: a renamed command makes verify's
+    // queue check go quiet rather than fail. The queue lines themselves
+    // (`aura: … limit`, `n_enq … sq_nb_desc`) are octeon's, and are
+    // checked on the lab's hardware.
+    let devices = cli(&mut t, packetframe_vpp_offload::queue_health::COMMAND);
+    assert!(
+        packetframe_vpp_offload::queue_health::parse(&devices)
+            .iter()
+            .all(|d| d.queues.is_empty()),
+        "queues on a VPP without devices: {devices}"
+    );
 
     let errors_before = cli(&mut t, "show errors");
     let runtime_before = cli(&mut t, "show runtime");

@@ -250,10 +250,18 @@ jobs:
 
       # Every commit rebuilds these, so caching them only crowds the
       # repository's 10 GB cache budget (outgrowing it evicted this
-      # job's cache on every run). Dependencies, build-script outputs
-      # and proc macros all have a dot in their names and stay.
+      # job's cache on every run). The paths come from the list cargo
+      # itself wrote in `Build test binaries`, not from a guess at the
+      # layout: Cargo's build-dir layout (Rust 1.100) moved test
+      # executables out of target/debug/deps, and the old
+      # `find target/debug/deps` then failed the job on a missing
+      # directory. Dependencies and build-script outputs are not test
+      # artifacts and stay.
       - name: Drop test executables before the cache saves
-        run: find target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name '*.*' -delete
+        run: |
+          set -euo pipefail
+          jq -rR 'fromjson? | select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            "${RUNNER_TEMP}/cargo-test.json" | xargs -r rm -f --
 
   # Both run whenever the binaries were packed, even if `build`'s own
   # unprivileged tests then failed: one failure must not hide the others.

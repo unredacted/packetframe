@@ -7312,6 +7312,17 @@ impl Effects for EffectsView {
                 v.table,
                 v.mismatches.first()
             )),
+            // Up, linked and routed, and passing nothing: steering into
+            // it is the blackhole the queue check exists for. The full
+            // verify that follows fails restart-worthy on the same read.
+            Ok(v) if !v.queue_faults.is_empty() => Some(format!(
+                "ports that cannot pass traffic: {}",
+                v.queue_faults
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )),
             Ok(v) => {
                 sampled = v.sampled;
                 tracing::info!(

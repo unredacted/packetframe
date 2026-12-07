@@ -28,6 +28,15 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.12] - UNRELEASED
+
+### Changes
+
+**vpp-offload**
+
+- On RVU (OCTEON) NICs, the NIC mailbox, FLR and ME interrupts are pinned onto VPP's main core before VPP opens its VFs, and kept there by the IRQ guard, instead of sharing cpu0 with every port's queue-0 IRQ. A mailbox starved during a fresh load failed buffer-pool setup for a port that VPP then brought up dead. The guard's `nic_irqs_moved` event gains `mailbox_irqs`. [#473](https://github.com/unredacted/packetframe/pull/473)
+- Verify reads every port's queues (`show device debug`) and fails restart-worthy on a receive queue whose buffer pool never initialised (aura limit 0) or a send queue stuck full on two readings, so a port that is up and routed but passes nothing is no longer steered into: a fresh VPP is started instead. [#473](https://github.com/unredacted/packetframe/pull/473)
+
 ## [0.6.11] - 2026-12-07
 
 A point release on 0.6.10 for balancing transits over BGP ADD-PATH. ADD-PATH from `route-source bgp` is now decoded per address family, and the new `ecmp-max-local-pref <n>` limits ECMP to the local-pref tiers at or below `n`, so transits at one local-pref share traffic while exchange peers above them stay preferred and install one path each. A 0.6.10 config and route ledger carry over unchanged, and the new directive is off unless configured.
