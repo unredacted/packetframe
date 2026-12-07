@@ -2956,6 +2956,92 @@ fn a_local_route_never_borrows_another_bridges_bvi() {
     assert_eq!(held(&fake, [203, 0, 113, 0]), eth5_subif);
 }
 
+/// A port whose buffer pool never initialised: up, linked and routed,
+/// so the FIB probes pass, and it forwards nothing. Verify must read the
+/// queues (`show device debug`, ONE read when no send queue looks
+/// full), fail, and fail restart-worthy — a fresh VPP creates the pools
+/// again, and steering into the port is the outage this exists for.
+#[test]
+fn a_port_with_a_dead_buffer_pool_fails_verify_restart_worthy() {
+    let fake = Fake::start_behaving(
+        "dead-pool",
+        Behaviour {
+            show_device_debug: "device 'pci/0002:03:00.1':\n\
+                                \x20 Port 0:\n\
+                                \x20   Interface assigned, primary interface name is 'octeon1/0', RX node is 'octeon1/0-rx'\n\
+                                \x20   RX queue 0:\n\
+                                \x20     n_enq 1024 cq_nb_desc 1024\n\
+                                \x20     aura: id 0xe count 0 limit 0 avail 0\n\
+                                \x20   TX queue 0:\n\
+                                \x20     n_enq 3 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n",
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("attach");
+    e.begin_resync(&mirror(10));
+    drain_to_empty(&mut e);
+    fake.drain_events();
+
+    let v = e.run_verify().expect("verify");
+    assert!(
+        v.outcome.fib_correct(),
+        "the FIB is right: {}",
+        v.outcome.summary()
+    );
+    assert_eq!(v.outcome.queue_faults.len(), 1, "{}", v.outcome.summary());
+    assert_eq!(v.outcome.queue_faults[0].interface, "octeon1/0");
+    assert!(!v.outcome.passed());
+    assert!(v.outcome.restart_worthy(), "a fresh VPP is the remedy");
+    assert!(!v.outcome.awaits_clean_table(), "no table change clears it");
+    assert_eq!(
+        v.event(),
+        packetframe_vpp_offload::supervisor::Event::VerifyFailed
+    );
+    assert!(
+        v.outcome.summary().contains("PORT QUEUES DEAD")
+            && v.outcome.summary().contains("octeon1/0"),
+        "{}",
+        v.outcome.summary()
+    );
+    assert_eq!(
+        cli_commands(&fake)
+            .iter()
+            .filter(|c| *c == "show device debug")
+            .count(),
+        1,
+        "no send queue looked full: one read"
+    );
+}
+
+/// A healthy box's queues fail nothing. (A send queue full on one
+/// reading and drained on the next is `queue_health`'s unit tests.)
+#[test]
+fn healthy_port_queues_pass_verify() {
+    let fake = Fake::start_behaving(
+        "live-pool",
+        Behaviour {
+            show_device_debug: "device 'pci/0002:02:00.1':\n\
+                                \x20 Port 0:\n\
+                                \x20   Interface assigned, primary interface name is 'octeon0/0', RX node is 'octeon0/0-rx'\n\
+                                \x20   RX queue 0:\n\
+                                \x20     aura: id 0x6 count 151 limit 1024 avail 873\n\
+                                \x20   TX queue 0:\n\
+                                \x20     n_enq 47 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n",
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).expect("attach");
+    e.begin_resync(&mirror(10));
+    drain_to_empty(&mut e);
+    let v = e.run_verify().expect("verify");
+    assert!(v.outcome.passed(), "{}", v.outcome.summary());
+    assert!(v.outcome.queue_faults.is_empty());
+}
+
 /// The null-drop sample end to end: `cli_inband` over the real socket,
 /// VPP's text parsed, the total cached — and absent again once the
 /// process the counters lived in is gone.

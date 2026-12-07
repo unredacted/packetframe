@@ -1026,6 +1026,13 @@ fn queue_irq_delivery(
     irqs.sort_unstable();
     let mut out = Vec::new();
     for irq in irqs {
+        // A PF's MSI vectors include its RVU mailbox and FLR interrupts,
+        // which are not queue IRQs and are placed ON VPP's main core on
+        // purpose (`crate::mailbox_irqs`): left in, the attach-time
+        // clearing and the IRQ guard would move them straight back.
+        if crate::mailbox_irqs::is_mailbox_irq(proc_irq, irq) {
+            continue;
+        }
         let eff = proc_irq
             .join(irq.to_string())
             .join("effective_affinity_list");

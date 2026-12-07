@@ -230,6 +230,10 @@ pub struct Behaviour {
     /// default) parses as no `arp:` line, so the ARP-reply gauge stays
     /// absent unless a test asks for it.
     pub neighbor_stats: &'static str,
+    /// What `cli_inband "show device debug"` answers: the port queues
+    /// verify checks (`queue_health`). Empty (the default) describes no
+    /// queues, so nothing is judged.
+    pub show_device_debug: &'static str,
     /// Drop the connection after this many route ops.
     pub hangup_after: Option<usize>,
     /// Reject this many *deletes* with a non-zero retval before
@@ -1657,6 +1661,8 @@ fn serve(
                     fib_summary(&table.lock().unwrap())
                 } else if cmd == "show ip neighbor-stats" {
                     behaviour.neighbor_stats.to_string()
+                } else if cmd == "show device debug" {
+                    behaviour.show_device_debug.to_string()
                 } else if cmd.contains("fib summary") {
                     // Not a table this fake can describe: an answer the
                     // client must refuse to fingerprint.

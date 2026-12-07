@@ -318,6 +318,11 @@ pub struct VerifyOutcome {
     pub unexempted_local: u64,
     /// Owned interfaces that are not both admin-up and link-up.
     pub dead_interfaces: Vec<DeadInterface>,
+    /// Queues of VPP's ports that cannot pass traffic — a receive pool
+    /// never initialised, a send queue stuck full — filled by the engine
+    /// from `show device debug` ([`crate::queue_health`]). Restart-worthy:
+    /// a fresh VPP creates the pools again, which no other remedy does.
+    pub queue_faults: Vec<crate::queue_health::QueueFault>,
     /// IPv6's half of the pass, when VPP carries the family (`v6 on`);
     /// `None` under `V4Only`.
     pub v6: Option<FamilyVerify>,
@@ -424,7 +429,10 @@ impl VerifyOutcome {
     /// predicate, and the only one.
     ///
     /// A mismatch means VPP answered a probe and disagreed with the
-    /// ledger, and a fresh resync rebuilds a wrong FIB. Every other way
+    /// ledger, and a fresh resync rebuilds a wrong FIB. A queue fault
+    /// means a port's buffer pool or send queue failed to come up when
+    /// VPP opened the device, and a fresh VPP opens it again
+    /// ([`crate::queue_health`]). Every other way
     /// of failing [`Self::fib_correct`] is a condition a restart cannot
     /// change, and each has produced a kill-respawn loop by being
     /// treated as one — see [`crate::engine::Verdict::event`], which
@@ -439,7 +447,7 @@ impl VerifyOutcome {
     /// before the feed landed reported UNHEALTHY with a summary that
     /// said, in the same line, "no restart".
     pub fn restart_worthy(&self) -> bool {
-        !self.mismatches.is_empty()
+        !self.mismatches.is_empty() || !self.queue_faults.is_empty()
     }
 
     /// Whether this verdict vouches for the `installed` IPv4 routes there
@@ -466,7 +474,9 @@ impl VerifyOutcome {
     /// `Verdict::event` is where the difference becomes a supervisor
     /// decision.
     pub fn passed(&self) -> bool {
-        self.fib_correct() && !self.dead_interfaces.iter().any(|d| d.in_use)
+        self.fib_correct()
+            && !self.dead_interfaces.iter().any(|d| d.in_use)
+            && self.queue_faults.is_empty()
     }
 
     /// Whether this verdict failed ONLY for reasons the live table can
@@ -483,6 +493,7 @@ impl VerifyOutcome {
     pub fn awaits_clean_table(&self) -> bool {
         !self.passed()
             && self.mismatches.is_empty()
+            && self.queue_faults.is_empty()
             && !self.dead_interfaces.iter().any(|d| d.in_use)
             && (self.unresolvable > 0 || self.unexempted_local > 0 || self.sampled == 0)
     }
@@ -511,7 +522,7 @@ impl VerifyOutcome {
     pub fn brief(&self) -> String {
         let verdict = if self.passed() {
             "passed"
-        } else if !self.mismatches.is_empty() {
+        } else if self.restart_worthy() {
             "FAILED"
         } else {
             "incomplete"
@@ -553,6 +564,13 @@ impl VerifyOutcome {
         if !dark.is_empty() {
             s.push_str(&format!("; down with routes: {}", dark.join(", ")));
         }
+        if !self.queue_faults.is_empty() {
+            let q: Vec<String> = self.queue_faults.iter().map(|f| f.to_string()).collect();
+            s.push_str(&format!(
+                "; ports that cannot pass traffic: {}",
+                q.join("; ")
+            ));
+        }
         s
     }
 
@@ -565,6 +583,8 @@ impl VerifyOutcome {
             "verify {}: {}/{} probes matched against {} routes, unresolvable={}{}, withheld={}",
             if self.passed() {
                 "PASS"
+            } else if !self.queue_faults.is_empty() && self.mismatches.is_empty() {
+                "FIB OK, PORT QUEUES DEAD — steering refused, VPP to be restarted"
             } else if self.fib_correct() {
                 "FIB OK, IN-USE MEMBER(S) DARK — steering refused, no restart"
             } else if !self.mismatches.is_empty() {
@@ -634,6 +654,9 @@ impl VerifyOutcome {
                     " (idle: no routes egress here; not blocking)"
                 }
             ));
+        }
+        for f in &self.queue_faults {
+            s.push_str(&format!(", {f}"));
         }
         s
     }

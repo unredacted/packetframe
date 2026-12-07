@@ -26,6 +26,13 @@
 //! [`REPORT_EVERY`], with what was moved since the last report, so a
 //! port that renegotiates every 20 s does not fill the event log. An IRQ
 //! the kernel will not move is a warning, once per set of such IRQs.
+//!
+//! The same pass keeps the RVU mailbox IRQs on VPP's main core
+//! ([`crate::mailbox_irqs`]) once [`IrqGuard::mailbox_core`] has named
+//! it: a VF the kernel re-creates registers its mailbox IRQ afresh, on
+//! the default mask, and that is cpu0 again. The list of those IRQs is
+//! re-read every [`MAILBOX_RESCAN`]; between rescans a pass reads only
+//! their delivery.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -38,6 +45,11 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// The most often moves are reported, in the journal and the event log.
 pub const REPORT_EVERY: Duration = Duration::from_secs(300);
+
+/// How often the list of RVU mailbox IRQs is re-read. Listing them walks
+/// every IRQ directory, a few hundred on an RVU host; they only change
+/// when a driver registers its vectors again.
+pub const MAILBOX_RESCAN: Duration = Duration::from_secs(60);
 
 /// The guard: where to read and write, VPP's cores, and what it has not
 /// reported yet.
@@ -64,6 +76,16 @@ pub struct IrqGuard {
     /// refused, no CPU left to move to), so it is warned once per error,
     /// not every pass.
     failing: Option<String>,
+    /// VPP's main core, where the RVU mailbox IRQs are kept; `None`
+    /// until [`Self::mailbox_core`] names it.
+    mailbox_core: Option<u16>,
+    /// The RVU mailbox IRQs as last listed, and when.
+    mailbox_irqs: Vec<u32>,
+    mailbox_listed: Option<Instant>,
+    /// Mailbox IRQs re-pinned since the last report.
+    pending_mailbox: usize,
+    /// The last mailbox re-pin the kernel refused, warned once.
+    mailbox_failing: Option<String>,
 }
 
 /// What one check did, for tests and the caller's log.
@@ -71,6 +93,8 @@ pub struct IrqGuard {
 pub struct Checked {
     pub moved: usize,
     pub stuck: usize,
+    /// RVU mailbox IRQs put back on VPP's main core.
+    pub mailbox_moved: usize,
     /// Whether this check reported (logged and recorded) its moves.
     pub reported: bool,
     /// Whether the check could not run or a move was refused.
@@ -106,7 +130,58 @@ impl IrqGuard {
             pending_ifaces: BTreeSet::new(),
             stuck: BTreeSet::new(),
             failing: None,
+            mailbox_core: None,
+            mailbox_irqs: Vec::new(),
+            mailbox_listed: None,
+            pending_mailbox: 0,
+            mailbox_failing: None,
         }
+    }
+
+    /// Keep the RVU mailbox IRQs on `main`, VPP's main core, from the
+    /// next pass on ([`crate::mailbox_irqs`]).
+    pub fn mailbox_core(mut self, main: u16) -> Self {
+        self.mailbox_core = Some(main);
+        self
+    }
+
+    /// Re-pin the mailbox IRQs that drifted off the main core. Skipped
+    /// while VPP runs somewhere that is not its derived map (an adopted
+    /// predecessor observed elsewhere): its main core is not known.
+    fn keep_mailbox(&mut self, now: Instant) -> usize {
+        let Some(cpu) = self.mailbox_core else {
+            return 0;
+        };
+        if !self.vpp_cores.contains(&cpu) {
+            return 0;
+        }
+        if self
+            .mailbox_listed
+            .is_none_or(|t| now.saturating_duration_since(t) >= MAILBOX_RESCAN)
+        {
+            self.mailbox_irqs =
+                crate::mailbox_irqs::mailbox_irqs(&self.proc_irq).unwrap_or_default();
+            self.mailbox_listed = Some(now);
+        }
+        let p = crate::mailbox_irqs::pin(&self.proc_irq, &self.mailbox_irqs, cpu);
+        if p.refused.is_empty() {
+            self.mailbox_failing = None;
+        } else {
+            let error = p.refused.join(", ");
+            if self.mailbox_failing.as_deref() != Some(error.as_str()) {
+                tracing::warn!(
+                    cpu,
+                    refused = %error,
+                    "the kernel refused to put NIC mailbox IRQs back on VPP's main core"
+                );
+                self.mailbox_failing = Some(error);
+            }
+        }
+        for (irq, was) in &p.moved {
+            tracing::debug!(irq, was = %was, cpu, "moved a NIC mailbox IRQ back onto VPP's main core");
+        }
+        self.pending_mailbox += p.moved.len();
+        p.moved.len()
     }
 
     /// This loop spawned VPP: it runs on the derived map, and the cores
@@ -148,7 +223,10 @@ impl IrqGuard {
             return None;
         }
         self.last_check = Some(now);
-        let mut out = Checked::default();
+        let mut out = Checked {
+            mailbox_moved: self.keep_mailbox(now),
+            ..Checked::default()
+        };
         let ifaces = match cores::nic_ifaces(&self.sysfs_net) {
             Ok(i) => i,
             Err(e) => {
@@ -201,7 +279,7 @@ impl IrqGuard {
         let due = self
             .last_report
             .is_none_or(|t| now.saturating_duration_since(t) >= REPORT_EVERY);
-        if self.pending_moves > 0 && due {
+        if (self.pending_moves > 0 || self.pending_mailbox > 0) && due {
             self.report(now);
             out.reported = true;
         }
@@ -219,15 +297,19 @@ impl IrqGuard {
         tracing::info!(
             irqs = self.pending_moves,
             ifaces = %ifaces,
+            mailbox_irqs = self.pending_mailbox,
             cores = ?self.vpp_cores,
-            "NIC queue IRQs had been put back on VPP's cores (a port re-opened); moved them off again"
+            "NIC IRQs had drifted (a port re-opened, a VF was re-created): queue IRQs moved off \
+             VPP's cores again, mailbox IRQs back onto its main core"
         );
         event_log::Event::info(crate::MODULE_NAME, event_kind::NIC_IRQS_MOVED)
             .field("irqs", self.pending_moves as u64)
             .field("ifaces", ifaces)
+            .field("mailbox_irqs", self.pending_mailbox as u64)
             .field("vpp_cores", cores::format_cpu_list(&self.vpp_cores))
             .emit();
         self.pending_moves = 0;
+        self.pending_mailbox = 0;
         self.pending_ifaces.clear();
         self.last_report = Some(now);
     }
@@ -383,6 +465,55 @@ mod tests {
         assert!(c.failed);
         assert_eq!(fx.cpu_of(800), "5");
         assert!(g.failing.is_some(), "warned, once");
+    }
+
+    /// A mailbox IRQ, registered on the PF's MSI vectors like a queue
+    /// IRQ, with its handler directory.
+    fn mailbox_on(fx: &Fixture, iface: &str, irq: u32, action: &str, cpu: &str) {
+        fx.irq_on(iface, irq, cpu);
+        std::fs::create_dir_all(fx.irq().join(irq.to_string()).join(action)).unwrap();
+    }
+
+    #[test]
+    fn mailbox_irqs_are_kept_on_the_main_core_and_never_moved_off_it() {
+        let fx = Fixture::new("mbox");
+        mailbox_on(&fx, "eth4", 194, "RVUPFAF Mbox", "0");
+        mailbox_on(&fx, "eth4", 192, "RVUPF1_VF Mbox0", "0");
+        fx.irq_on("eth4", 259, "16");
+        let mut g = fx.guard().mailbox_core(15);
+        let t0 = Instant::now();
+        let c = g.tick(t0).unwrap();
+        assert_eq!(c.mailbox_moved, 2);
+        assert_eq!(c.moved, 1, "the queue IRQ on a worker core is moved off");
+        assert_eq!(fx.cpu_of(194), "15");
+        assert_eq!(fx.cpu_of(192), "15");
+        assert!(off_vpp(&fx.cpu_of(259)));
+
+        // On the main core they are not a conflict: the next pass leaves
+        // them there and writes nothing.
+        let c = g.tick(t0 + CHECK_EVERY).unwrap();
+        assert_eq!((c.moved, c.mailbox_moved), (0, 0));
+        assert_eq!(fx.cpu_of(194), "15");
+
+        // The PF re-registers its vectors on the default mask: put back.
+        mailbox_on(&fx, "eth4", 194, "RVUPFAF Mbox", "0");
+        let c = g.tick(t0 + CHECK_EVERY * 2).unwrap();
+        assert_eq!(c.mailbox_moved, 1);
+        assert_eq!(fx.cpu_of(194), "15");
+    }
+
+    #[test]
+    fn without_a_main_core_or_off_the_derived_map_mailbox_irqs_stay_put() {
+        let fx = Fixture::new("mbox-off");
+        mailbox_on(&fx, "eth4", 194, "RVUPFAF Mbox", "0");
+        let mut g = fx.guard();
+        assert_eq!(g.tick(Instant::now()).unwrap().mailbox_moved, 0);
+        assert_eq!(fx.cpu_of(194), "0");
+
+        // A main core VPP is not on (adopted elsewhere): not pinned.
+        let mut g = fx.guard().mailbox_core(3);
+        assert_eq!(g.tick(Instant::now()).unwrap().mailbox_moved, 0);
+        assert_eq!(fx.cpu_of(194), "0");
     }
 
     #[test]

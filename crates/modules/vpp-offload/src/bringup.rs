@@ -852,6 +852,14 @@ pub fn bring_up_waiting(
         ));
     }
     clear_other_nic_irqs(paths, &member_ifaces, &vpp_cores);
+    // The RVU mailbox/FLR IRQs go the other way: ONTO VPP's main core,
+    // the one CPU kept free of NIC softirq, before VPP opens its VFs
+    // (`crate::mailbox_irqs`). Left on cpu0 they starve while a fresh
+    // load runs the transit load as softirq there, and a starved mailbox
+    // fails buffer-pool setup for a port VPP then brings up dead. The
+    // IRQ guard keeps them there afterwards. Same write discipline as
+    // the clearing above: harmless if VPP never starts, idempotent.
+    crate::mailbox_irqs::place(&paths.proc_irq, core_map.main);
 
     // VFIO must be IOMMU-isolated. With no active IOMMU the vfio-pci
     // bind either fails outright (no viable iommu_group) or — with the
@@ -1610,6 +1618,7 @@ fn finish(
         paths.proc_irq.clone(),
         paths.sysfs_cpu.clone(),
         vacate.clone(),
+        core_map.main,
     );
     let fence_inputs = (
         paths.sys.state_dir.clone(),
@@ -1783,13 +1792,16 @@ fn finish(
         // moved off again, for as long as this loop runs
         // (`crate::irq_guard`). Every core VPP is on, observed included.
         #[cfg(target_os = "linux")]
-        runtime.irq_guard(crate::irq_guard::IrqGuard::new(
-            irq_guard_inputs.0.clone(),
-            irq_guard_inputs.1.clone(),
-            irq_guard_inputs.2.clone(),
-            irq_guard_inputs.3.clone(),
-            fence_inputs.1.clone(),
-        ));
+        runtime.irq_guard(
+            crate::irq_guard::IrqGuard::new(
+                irq_guard_inputs.0.clone(),
+                irq_guard_inputs.1.clone(),
+                irq_guard_inputs.2.clone(),
+                irq_guard_inputs.3.clone(),
+                fence_inputs.1.clone(),
+            )
+            .mailbox_core(irq_guard_inputs.4),
+        );
         #[cfg(target_os = "linux")]
         match crate::process::boot_id() {
             Ok(boot) => {
