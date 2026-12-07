@@ -26,7 +26,11 @@
 //!   port is dropped at enqueue. One full reading is not enough — a
 //!   burst can fill a healthy queue for a moment — so a full queue is
 //!   read again before it is called stuck; a healthy one at line rate
-//!   sits at a few dozen descriptors.
+//!   sits at a few dozen descriptors. Full means `n_enq` equal to
+//!   `sq_nb_desc`, never above it: the octeon driver's count can run
+//!   below zero on a healthy port and prints unsigned, so a working
+//!   queue has been read at 4294958846 of 1024 (and that reading, judged
+//!   as full, restarted a healthy VPP on 0.6.12).
 //!
 //! Only what the driver prints is judged. A driver that prints neither
 //! line (anything but octeon today) is simply not checked, and a VPP
@@ -68,7 +72,8 @@ pub enum Queue {
         aura: Option<Aura>,
     },
     /// `n_enq 0 sq_nb_desc 1024`: descriptors enqueued and not yet
-    /// completed, out of the queue's size.
+    /// completed, out of the queue's size. `n_enq` above the size is the
+    /// driver's count gone below zero, printed unsigned: not a fill level.
     Tx {
         id: u32,
         enq: Option<(u32, u32)>,
@@ -187,8 +192,10 @@ pub fn parse(text: &str) -> Vec<DeviceQueues> {
     out
 }
 
+/// Exactly at the queue's size. Above it is a count that went below
+/// zero (see the module docs), which says nothing about the ring.
 fn full((enq, size): (u32, u32)) -> bool {
-    size > 0 && enq >= size
+    size > 0 && enq == size
 }
 
 /// Whether any send queue reads full: the cue to read again after
@@ -351,6 +358,20 @@ device 'pci/0002:03:00.1':
         let drained = INCIDENT.replace("n_enq 1024 sq_nb_desc", "n_enq 12 sq_nb_desc");
         let f = faults(&d, Some(&parse(&drained)));
         assert_eq!(f.len(), 1, "only the dead receive pool: {f:?}");
+    }
+
+    #[test]
+    fn a_count_above_the_queue_size_is_not_a_full_queue() {
+        // Two healthy ports as a working VPP printed them: the driver's
+        // count below zero, printed unsigned, and moving between readings.
+        let healthy = INCIDENT.replace("count 0 limit 0 avail 0", "count 32 limit 1024 avail 992");
+        let first = healthy.replace("n_enq 1024 sq_nb_desc", "n_enq 4294958846 sq_nb_desc");
+        let second = healthy.replace("n_enq 1024 sq_nb_desc", "n_enq 4294958188 sq_nb_desc");
+        let (a, b) = (parse(&first), parse(&second));
+        assert!(!tx_suspect(&a));
+        assert!(faults(&a, Some(&b)).is_empty());
+        // Even read the same twice.
+        assert!(faults(&a, Some(&a)).is_empty());
     }
 
     #[test]
