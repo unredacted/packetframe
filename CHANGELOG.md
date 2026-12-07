@@ -28,13 +28,44 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.13] - UNRELEASED
+## [0.6.13] - 2026-12-07
+
+A fix release for 0.6.12. Its new send-queue check read a healthy OCTEON port's wrapped queue count as a full queue, failed verify and restarted a working VPP, including one adopted at a `--keep-vpp` start. Anyone on 0.6.12 should upgrade; 0.6.11 users should skip 0.6.12 and come straight here. Configs and route ledgers carry over unchanged.
+
+### Upgrading from 0.6.11 or 0.6.12
+
+1. Install the 0.6.13 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`. VPP, its steering and its routes stay up, and the adopted VPP is kept.
+
+- **From 0.6.11**, everything in the 0.6.12 notes below applies: the NIC mailbox interrupts move at step 2, and verify reads `show device debug`.
+- **Rolling back** to 0.6.11 needs no config change. Do not roll back to 0.6.12.
 
 ### Changes
 
 **vpp-offload**
 
 - Verify's send-queue check counts a queue as full only when `n_enq` equals the queue size. On OCTEON the driver's count can run below zero on a healthy port and prints as a number near 2^32, which 0.6.12 read as a full queue: verify failed and a healthy VPP was restarted, including the one adopted at a `--keep-vpp` start. [#478](https://github.com/unredacted/packetframe/pull/478)
+
+**fast-path**
+
+- The route-ledger replica's HMAC is built on hmac 0.13 and sha2 0.11. The tag is the same HMAC-SHA256 as before, now pinned by a known-answer test, so a primary and a standby on different releases still accept each other's pushes. [#479](https://github.com/unredacted/packetframe/pull/479)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.13/packetframe_0.6.13_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.13/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.13_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.12...v0.6.13
 
 ## [0.6.12] - 2026-12-07
 
