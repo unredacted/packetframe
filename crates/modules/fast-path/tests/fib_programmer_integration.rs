@@ -6856,7 +6856,7 @@ fn a_box_whose_route_source_went_down_has_nothing_to_push() {
 #[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
 fn a_box_still_loading_its_table_has_nothing_to_push() {
     use ledger::*;
-    use packetframe_fast_path::fib::replica::NOTHING_LOADING;
+    use packetframe_fast_path::fib::replica::{NOTHING_LOADING, NOTHING_UNCONFIRMED};
     let (h, _sink, _st) = ProgrammerHarness::with_seed(None);
     let snap = |h: &ProgrammerHarness| {
         h.run(async { h.handle.replica_snapshot(IDENTITY.into(), now_unix()).await })
@@ -6891,11 +6891,10 @@ fn a_box_still_loading_its_table_has_nothing_to_push() {
     assert!(!encode(&h).loading);
     // The session drops and comes back: re-confirming the old routes is
     // not the new session's whole table.
+    h.run(async { h.handle.apply_route_event(RouteEvent::Resync).await })
+        .unwrap();
+    assert_eq!(snap(&h).unwrap_err(), NOTHING_UNCONFIRMED);
     h.run(async {
-        h.handle
-            .apply_route_event(RouteEvent::Resync)
-            .await
-            .unwrap();
         for p in [quarter(0), quarter(1)] {
             h.handle.apply_route_event(add(p, nh_a())).await.unwrap();
         }
