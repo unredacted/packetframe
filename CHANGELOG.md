@@ -34,8 +34,8 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- On RVU (OCTEON) NICs, the NIC mailbox, FLR and ME interrupts are pinned onto VPP's main core before VPP opens its VFs, and kept there by the IRQ guard, instead of sharing cpu0 with every port's queue-0 IRQ. A mailbox starved during a fresh load failed buffer-pool setup for a port that VPP then brought up dead. The guard's `nic_irqs_moved` event gains `mailbox_irqs`. [#PR](https://github.com/unredacted/packetframe/pull/PR)
-- Verify reads every port's queues (`show device debug`) and fails restart-worthy on a receive queue whose buffer pool never initialised (aura limit 0) or a send queue stuck full on two readings, so a port that is up and routed but passes nothing is no longer steered into: a fresh VPP is started instead. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+- On RVU (OCTEON) NICs, the NIC mailbox, FLR and ME interrupts are pinned onto VPP's main core before VPP opens its VFs, and kept there by the IRQ guard, instead of sharing cpu0 with every port's queue-0 IRQ. A mailbox starved during a fresh load failed buffer-pool setup for a port that VPP then brought up dead. The guard's `nic_irqs_moved` event gains `mailbox_irqs`. [#473](https://github.com/unredacted/packetframe/pull/473)
+- Verify reads every port's queues (`show device debug`) and fails restart-worthy on a receive queue whose buffer pool never initialised (aura limit 0) or a send queue stuck full on two readings, so a port that is up and routed but passes nothing is no longer steered into: a fresh VPP is started instead. [#473](https://github.com/unredacted/packetframe/pull/473)
 
 ## [0.6.11] - 2026-12-07
 
