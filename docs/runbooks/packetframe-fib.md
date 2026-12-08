@@ -1922,7 +1922,13 @@ adopts. A box pushes only while its route source feeds it: a passive box
 has nothing to push (no route-source routes), and neither has a box
 whose route source has gone down (it keeps its last session's routes for
 the next one, unconfirmed) until a new session has confirmed every route
-again. Its row says which, and that is not a failure.
+again. Nor has a box whose route source is still delivering its table: a
+cold start, or a session back after a drop, pushes nothing until that
+session's End-of-RIB (`InitiationComplete`), and a stop in that window
+pushes nothing either, so a primary restarting under a full table never
+replaces the standby's whole replica with the part loaded so far (before
+0.6.14 it did, for up to one push interval). Its row says which, and
+that is not a failure.
 
 ```
 # on box A (198.51.100.1), its peer B is 198.51.100.2; mirrored on B

@@ -1032,11 +1032,12 @@ impl RouteController {
             encoded.attested,
         );
         // The standby gets this one too, the freshest it can have, unless
-        // this box is not the one being fed (see `replica_snapshot`).
+        // this box is not the one being fed or is still loading its table
+        // (see `replica_snapshot`): the standby keeps the replica it has.
         let replica = self
             .replica_push
             .as_ref()
-            .filter(|_| !encoded.unconfirmed)
+            .filter(|_| !encoded.unconfirmed && !encoded.loading)
             .map(|_| crate::fib::replica::Snapshot {
                 bytes: encoded.bytes.clone(),
                 counts,
