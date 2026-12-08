@@ -28,13 +28,41 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.14] - UNRELEASED
+## [0.6.14] - 2026-12-08
+
+A point release on 0.6.13 for HA route-ledger replicas. A primary no longer pushes its table to the standby while its route source is still delivering it, so a restart under a full table cannot replace the standby's whole attested replica with the part loaded so far. Configs, route ledgers and the replica format carry over unchanged, and a 0.6.13 standby accepts a 0.6.14 primary's pushes and the other way round.
+
+### Upgrading from 0.6.13
+
+1. Install the 0.6.14 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.13. VPP, its steering and its routes stay up.
+
+- **The first push after a start now waits for the route source's End-of-RIB.** Until then the `route-ledger-replica` row reads `nothing to push (route source still loading its table)`, and the standby keeps the replica it has.
+- **Rolling back** to 0.6.13 needs no config change. Do not roll back to 0.6.12.
 
 ### Changes
 
 **fast-path**
 
 - A `route-ledger-replica push` box pushes nothing while its route source is still delivering its table: from the start, and after the session drops and comes back, until that session's End-of-RIB. A stop in that window pushes nothing either. Before, a primary restarting under a full table pushed the part loaded so far, unattested, and the standby kept it in place of the whole attested replica until the next push. The status row reads `nothing to push (route source still loading its table)` meanwhile. [#481](https://github.com/unredacted/packetframe/pull/481)
+- The replica listener records each push in its status before it answers the primary, so a status read once the push has returned shows that push. [#481](https://github.com/unredacted/packetframe/pull/481)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.14/packetframe_0.6.14_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.14/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.14_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.13...v0.6.14
 
 ## [0.6.13] - 2026-12-07
 
