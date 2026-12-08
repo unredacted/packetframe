@@ -1017,35 +1017,46 @@ fn listen_loop(cfg: ListenConfig, status: SharedReplicaStatus, stop: Arc<AtomicB
             tracing::debug!(%peer, from = %cfg.from, "route-ledger replica connection from another address; closed");
             continue;
         }
-        let outcome = serve(stream, &cfg);
-        let kept = outcome.is_ok();
-        record_receive(&status, outcome);
+        let kept = serve(stream, &cfg, &status);
         if !kept {
             std::thread::sleep(REJECT_BACKOFF);
         }
     }
 }
 
-/// One connection, start to verdict.
-fn serve(mut stream: TcpStream, cfg: &ListenConfig) -> Result<HeldReplica, Rejection> {
+/// One connection, start to verdict; whether the replica was kept.
+///
+/// The outcome is recorded in `status` before the primary is told it, so
+/// whatever reads the status once the push returns (the primary's own
+/// tooling, a test) sees this push and not the one before.
+fn serve(mut stream: TcpStream, cfg: &ListenConfig, status: &SharedReplicaStatus) -> bool {
     let started = Instant::now();
     let setup = stream
         .set_nonblocking(false)
         .and_then(|()| stream.set_read_timeout(Some(IO_TIMEOUT)))
         .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)));
     if let Err(e) = setup {
-        return Err(Rejection::Wire(io(e)));
+        record_receive(status, Err(Rejection::Wire(io(e))));
+        return false;
     }
     // Without a key, refuse in place of the greeting, so the primary
     // hears why rather than timing out.
     let key = match Key::load(&cfg.key).map_err(Rejection::Key) {
         Ok(k) => k,
         Err(r) => {
-            let _ = refuse_over(&mut stream, &r.describe());
-            return Err(r);
+            let why = r.describe();
+            record_receive(status, Err(r));
+            let _ = refuse_over(&mut stream, &why);
+            return false;
         }
     };
-    let nonce = random_nonce().map_err(|e| Rejection::Wire(io(e)))?;
+    let nonce = match random_nonce() {
+        Ok(n) => n,
+        Err(e) => {
+            record_receive(status, Err(Rejection::Wire(io(e))));
+            return false;
+        }
+    };
     let received = receive_over(
         &mut stream,
         &key,
@@ -1062,16 +1073,18 @@ fn serve(mut stream: TcpStream, cfg: &ListenConfig) -> Result<HeldReplica, Rejec
         Err(r) => Err(r.describe()),
     };
     // Over a connection that failed there is nobody to tell.
-    if !matches!(
+    let tell = !matches!(
         outcome,
         Err(Rejection::Wire(WireError::Io(_) | WireError::Deadline))
-    ) {
+    );
+    record_receive(status, outcome);
+    if tell {
         let _ = send_verdict(
             &mut stream,
             verdict.as_ref().map(|_| ()).map_err(|s| s.as_str()),
         );
     }
-    outcome
+    verdict.is_ok()
 }
 
 fn record_receive(status: &SharedReplicaStatus, outcome: Result<HeldReplica, Rejection>) {
