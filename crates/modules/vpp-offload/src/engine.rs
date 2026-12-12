@@ -5737,8 +5737,11 @@ impl ConvergenceEngine {
     /// ([`crate::queue_health`]): ONE `show device debug`, and a second
     /// [`crate::queue_health::TX_RECHECK`] later only when a send queue
     /// reads full, since one full reading can be a burst. A VPP that
-    /// refuses the command (no device CLI) judges nothing.
-    fn queue_fault_scan(&mut self) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
+    /// refuses the command (no device CLI) judges nothing. Verify's read,
+    /// and the steady-state watch's ([`crate::queue_health::QueueWatch`]).
+    pub(crate) fn queue_fault_scan(
+        &mut self,
+    ) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
         use crate::queue_health;
         let Some(first) = self.device_debug()? else {
             return Ok(Vec::new());

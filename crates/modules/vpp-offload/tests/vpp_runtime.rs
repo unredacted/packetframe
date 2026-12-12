@@ -9709,3 +9709,92 @@ fn a_dst_port_steers_before_the_table_is_in_and_the_rest_follows_the_verify() {
         assert_eq!(rt.status().counts.installed, total);
     }
 }
+
+/// `show device debug` with one port's send queue stuck at its size and
+/// its receive pool healthy: the 2026-12-12 shape, on a VPP that had
+/// forwarded for days.
+const STUCK_TX: &str = "device 'pci/0002:03:00.1':\n\
+                        \x20 Port 0:\n\
+                        \x20   Interface assigned, primary interface name is 'octeon1/0', RX node is 'octeon1/0-rx'\n\
+                        \x20   RX queue 0:\n\
+                        \x20     n_enq 1008 cq_nb_desc 1024\n\
+                        \x20     aura: id 0xe count 16 limit 1024 avail 1008\n\
+                        \x20   TX queue 0:\n\
+                        \x20     n_enq 1024 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n";
+
+fn connected(rt: &Runtime) {
+    let (mut obs, _) = rt.views();
+    use packetframe_vpp_offload::driver::Observe as _;
+    assert!(obs.api_ready(), "the fake must answer the handshake");
+}
+
+/// A send queue that stays full under a steered VPP is read every
+/// `WATCH_EVERY`, called stuck once it has been full at every scan for
+/// `WATCH_PERSIST`, and asked to be replaced ONCE; inside the restart gap
+/// it is reported and left alone, and taking VPP off traffic forgets it.
+#[test]
+fn a_send_queue_stuck_while_steered_asks_for_one_fresh_vpp() {
+    use packetframe_vpp_offload::queue_health::{WATCH_EVERY, WATCH_PERSIST};
+    let fake = Fake::start_behaving(
+        "stuck-tx",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+
+    assert_eq!(rt.queue_tick(t0, true), None, "one scan is not enough");
+    assert!(rt.status().queues_stuck.is_empty());
+    assert_eq!(
+        rt.queue_tick(t0 + WATCH_EVERY / 2, true),
+        None,
+        "not due: nothing read"
+    );
+    assert_eq!(rt.queue_tick(t0 + WATCH_EVERY, true), None);
+    let why = rt
+        .queue_tick(t0 + WATCH_PERSIST, true)
+        .expect("stuck for the persist time: replace VPP");
+    assert!(
+        why.contains("octeon1/0") && why.contains("tx queue 0 is full"),
+        "{why}"
+    );
+    assert_eq!(rt.status().queues_stuck.len(), 1);
+
+    // The fresh VPP fills it again inside the gap: reported, not
+    // restarted again.
+    assert_eq!(rt.queue_tick(t0 + WATCH_PERSIST + WATCH_EVERY, true), None);
+    assert_eq!(rt.status().queues_stuck.len(), 1, "still on the ports row");
+
+    // Off traffic: what was seen belonged to a VPP not forwarding.
+    assert_eq!(rt.queue_tick(t0 + 2 * WATCH_PERSIST, false), None);
+    assert!(rt.status().queues_stuck.is_empty());
+}
+
+/// A healthy box's queues are read and never judged.
+#[test]
+fn moving_queues_never_ask_for_a_restart() {
+    use packetframe_vpp_offload::queue_health::WATCH_EVERY;
+    let fake = Fake::start_behaving(
+        "moving-tx",
+        Behaviour {
+            show_device_debug: "device 'pci/0002:02:00.1':\n\
+                                \x20 Port 0:\n\
+                                \x20   Interface assigned, primary interface name is 'octeon0/0', RX node is 'octeon0/0-rx'\n\
+                                \x20   RX queue 0:\n\
+                                \x20     aura: id 0x6 count 151 limit 1024 avail 873\n\
+                                \x20   TX queue 0:\n\
+                                \x20     n_enq 61 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n",
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+    for i in 0..6 {
+        assert_eq!(rt.queue_tick(t0 + WATCH_EVERY * i, true), None);
+    }
+    assert!(rt.status().queues_stuck.is_empty());
+}

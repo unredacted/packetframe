@@ -6557,6 +6557,46 @@ A restart that keeps failing this way means the mailbox is still
 starved: check the mailbox IRQs above, and what else is saturating
 cpu0 and VPP's main core during the load.
 
+### A port stops passing traffic while steered: `PORT QUEUES STUCK`
+
+Verify reads the queues only when a VPP is new. A send queue can also
+stop on a VPP that has forwarded for days: the link stays up, every
+route stays right, and everything routed out of the port is dropped at
+enqueue. VPP's error counters show it as `<port>-tx no free tx slots`
+climbing by thousands a second.
+
+So while steered, the daemon reads `show device debug` again every
+10 s, with the same rules as verify (a receive aura at limit 0, or a
+send queue full on two readings 250 ms apart). One faulty scan is not
+acted on, because a saturated port can read full at both looks. A queue
+faulty at every scan for **20 s** is stuck:
+
+- the `ports` row turns Unhealthy and reads `PORT QUEUES STUCK:
+  <port> (<device>) tx queue 0 is full and not draining …`, and overall
+  health is Unhealthy;
+- the daemon replaces VPP the way `packetframe vpp restart` does. The
+  event log records a `vpp_restart` with a request id starting
+  `queues-`, and the restart's milestones follow as for an operator
+  restart. Traffic is on the eBPF tier while the fresh VPP loads, and
+  that VPP's verify reads its queues before anything is steered back.
+
+It restarts **at most once every 15 min**. A queue that sticks again
+inside that gap is reported on the `ports` row and the journal (`PORT
+QUEUES STUCK again within the restart gap`) and left alone: a restart
+did not keep it moving, so another one would only add the reload's
+interruption to the drops. Look at the port by hand then:
+
+```bash
+vppctl -s /run/packetframe/vpp/api.sock.cli show device debug | grep -E "^device|primary interface|aura:|n_enq"
+vppctl -s /run/packetframe/vpp/api.sock.cli show errors | grep -i "no free tx"
+ethtool -S <port> | grep -iE "pause|cgx_txstat"
+dmesg | grep -E "AF not responding|NPA_AQ_ENQ|NIX_AF"
+```
+
+Taking the port out of steering moves its traffic to the kernel path
+until the cause is found. `packetframe vpp restart` by hand is allowed
+at any time, gap or not.
+
 ## Constraints worth knowing before you debug
 
 - **`packetframe feasibility` does not attach anything.** It used to,

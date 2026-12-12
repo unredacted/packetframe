@@ -772,6 +772,9 @@ struct Core {
     load_progress: Option<std::time::Instant>,
     /// NIC queue IRQs kept off VPP's cores after attach ([`crate::irq_guard`]).
     irq_guard: Option<crate::irq_guard::IrqGuard>,
+    /// A steered VPP's port queues, read again every few seconds
+    /// ([`crate::queue_health::QueueWatch`]).
+    queue_watch: crate::queue_health::QueueWatch,
     /// The member ports' admin state, and the ports out of the ntuple
     /// work while down ([`crate::port_wait`]).
     port_watch: Option<crate::port_wait::PortWatch>,
@@ -2790,6 +2793,7 @@ impl Runtime {
                 sender_watch: None,
                 load_progress: None,
                 irq_guard: None,
+                queue_watch: crate::queue_health::QueueWatch::default(),
                 port_watch: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
@@ -3160,6 +3164,75 @@ impl Runtime {
     pub fn irq_tick(&self, now: std::time::Instant) {
         if let Some(g) = self.core.borrow_mut().irq_guard.as_mut() {
             g.tick(now);
+        }
+    }
+
+    /// Once per supervision pass: read a steered VPP's port queues when a
+    /// scan is due ([`crate::queue_health::QueueWatch`]), and say why VPP
+    /// should be replaced when a queue has stopped moving for good.
+    ///
+    /// `steered` is whether the queues are carrying traffic now and
+    /// nothing else is replacing VPP; otherwise the watch starts over, as
+    /// what it saw belongs to a VPP that is not forwarding. A scan that
+    /// cannot reach VPP judges nothing: the API is the loop's business,
+    /// and an unanswered read is not evidence about the ring.
+    pub fn queue_tick(&self, now: std::time::Instant, steered: bool) -> Option<String> {
+        use crate::queue_health::WatchVerdict;
+        let mut c = self.core.borrow_mut();
+        if !steered {
+            c.queue_watch.reset();
+            return None;
+        }
+        if !c.queue_watch.due(now) || !c.engine.is_connected() {
+            return None;
+        }
+        let faults = match c.engine.queue_fault_scan() {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!(error = %e, "port queue scan could not reach VPP");
+                return None;
+            }
+        };
+        let was = c.queue_watch.stuck().to_vec();
+        let named = |f: &[crate::queue_health::QueueFault]| {
+            f.iter()
+                .map(|q| q.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        match c.queue_watch.observe(now, faults) {
+            WatchVerdict::Clear => {
+                if !was.is_empty() {
+                    tracing::info!("port queues moving again");
+                }
+                None
+            }
+            WatchVerdict::Restart(f) => {
+                let why = format!(
+                    "port queues stopped moving on a steered VPP for {}s or more: {}",
+                    crate::queue_health::WATCH_PERSIST.as_secs(),
+                    named(&f)
+                );
+                tracing::warn!(
+                    faults = %named(&f),
+                    "PORT QUEUES STUCK on a steered VPP; replacing it with a fresh one, which \
+                     creates the queues again"
+                );
+                Some(why)
+            }
+            WatchVerdict::Held(f) => {
+                if was != f {
+                    tracing::warn!(
+                        faults = %named(&f),
+                        gap_secs = crate::queue_health::WATCH_RESTART_GAP.as_secs(),
+                        "PORT QUEUES STUCK again within the restart gap; not restarting VPP \
+                         again, as a restart did not keep them moving. Packets routed out of \
+                         these ports are dropped: take the port out of steering, or restart \
+                         VPP by hand once the cause is found"
+                    );
+                }
+                None
+            }
         }
     }
 
@@ -3743,6 +3816,12 @@ impl Runtime {
             kernel_path: c
                 .kernel_watch
                 .report(&c.steering.keep_forms(), &c.kernel_path.queue0_irqs()),
+            queues_stuck: c
+                .queue_watch
+                .stuck()
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
             neighbours_unplaced: c
                 .engine
                 .unplaced_neighbours()
@@ -4090,6 +4169,10 @@ pub struct RuntimeStatus {
     /// exempt traffic to: keep form, queue-0 IRQ placement, counters.
     /// See [`crate::kernel_path`].
     pub kernel_path: Vec<crate::kernel_path::PortReport>,
+    /// Port queues a steered VPP has had stopped for
+    /// [`crate::queue_health::WATCH_PERSIST`] or more, as last scanned
+    /// ([`crate::queue_health::QueueWatch`]). Empty when all move.
+    pub queues_stuck: Vec<String>,
     /// Bridge neighbours the FDB has never placed behind a member port,
     /// `"<nexthop> on <device>"` each: their routes are unresolvable.
     pub neighbours_unplaced: Vec<String>,

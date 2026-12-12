@@ -552,6 +552,10 @@ pub struct StatusSnapshot {
     /// it does `neighbour_counters`. Empty means nothing was observed,
     /// which renders no row and no gauge.
     pub kernel_path: Vec<crate::kernel_path::PortReport>,
+    /// Port queues a steered VPP has had stopped long enough to call
+    /// stuck ([`crate::queue_health::QueueWatch`]). Set by the service,
+    /// like `kernel_path`; the `ports` row reports them.
+    pub queues_stuck: Vec<String>,
     /// Bridge neighbours the FDB has never placed behind a member port
     /// (`"<nexthop> on <device>"`): VPP cannot reach them, so their
     /// routes are unresolvable. Degraded, neighbour named.
@@ -790,6 +794,7 @@ impl StatusSnapshot {
             null_drops,
             neighbour_counters: None,
             kernel_path: Vec::new(),
+            queues_stuck: Vec::new(),
             neighbours_unplaced,
             neighbour_moves,
             neighbours_flooded,
@@ -872,6 +877,7 @@ impl StatusSnapshot {
         snap.awaiting_reconciliation = rs.awaiting_reconciliation;
         snap.neighbour_counters = rs.neighbour_counters;
         snap.kernel_path = rs.kernel_path;
+        snap.queues_stuck = rs.queues_stuck;
         snap.drift_scan_ms = rs.drift_scan_ms;
         snap.unresolvable_named = rs.unresolvable_named;
         snap.ix_waiting_named = rs.ix_waiting_named;
@@ -984,7 +990,11 @@ impl StatusSnapshot {
                 // landed, whatever the full verify said: what they divert
                 // follows a covering route the wrong way.
                 || self.inbound_holes().is_some()
-                || !self.blackhole_ports().is_empty())
+                || !self.blackhole_ports().is_empty()
+                // A port whose queues stopped: link up, routes right,
+                // and everything routed out of it dropped at enqueue
+                // (`crate::queue_health`, "While steered").
+                || !self.queues_stuck.is_empty())
     }
 
     /// Structured report for `packetframe status`, circuit breakers and
@@ -2826,6 +2836,25 @@ impl StatusSnapshot {
                 _ => msg,
             };
             (st, Some(msg))
+        };
+        // Queues that stopped moving outrank everything above: a port
+        // whose send queue is stuck drops every packet routed out of it
+        // while its link reads up and every route is right
+        // (`crate::queue_health`, "While steered").
+        let (state, message) = if self.queues_stuck.is_empty() {
+            (state, message)
+        } else {
+            let stuck = format!(
+                "PORT QUEUES STUCK: {}; packets routed out of them are dropped",
+                self.queues_stuck.join("; ")
+            );
+            (
+                HealthState::Unhealthy,
+                Some(match message {
+                    Some(m) => format!("{stuck}; {m}"),
+                    None => stuck,
+                }),
+            )
         };
         SubsystemHealth {
             name: SUBSYS_PORTS.into(),
@@ -5557,6 +5586,43 @@ mod tests {
     /// UNHEALTHY` (2026-08-14) — a page for a box forwarding everything
     /// correctly. A dark-idle member deliberately carries nothing;
     /// verify already draws this exact line at `DeadInterface::in_use`.
+    /// A send queue stuck on a steered VPP (the 2026-12-12 shape): every
+    /// link up, every route right, and the port drops all it is given.
+    /// The `ports` row is the one place that says so.
+    #[test]
+    fn stuck_port_queues_make_the_ports_row_unhealthy_and_name_them() {
+        let mut s = snap_of(
+            &steered_supervisor(),
+            &ledger_with(10, 0, 0),
+            ApiHealth::Answering {
+                silent_for: Duration::ZERO,
+            },
+            verified(1),
+            ports_up(),
+        );
+        let row = |s: &StatusSnapshot| {
+            s.report()
+                .subsystems
+                .into_iter()
+                .find(|r| r.name == SUBSYS_PORTS)
+                .expect("ports row")
+        };
+        assert_eq!(row(&s).state, HealthState::Healthy);
+        s.queues_stuck = vec![
+            "octeon1/0 (pci/0002:03:00.1) tx queue 0 is full and not draining (1024/1024 \
+             descriptors, twice 250 ms apart)"
+                .into(),
+        ];
+        let r = row(&s);
+        assert_eq!(r.state, HealthState::Unhealthy);
+        let msg = r.message.unwrap_or_default();
+        assert!(
+            msg.starts_with("PORT QUEUES STUCK: octeon1/0") && msg.contains("dropped"),
+            "{msg}"
+        );
+        assert_eq!(s.report().overall, HealthState::Unhealthy);
+    }
+
     #[test]
     fn a_down_member_port_escalates_only_when_steered_and_in_use() {
         let api = || ApiHealth::Answering {
