@@ -9798,3 +9798,36 @@ fn moving_queues_never_ask_for_a_restart() {
     }
     assert!(rt.status().queues_stuck.is_empty());
 }
+
+/// A scan whose answer never comes judges nothing and leaves no reply in
+/// flight: the connection is dropped and opened again at once, and the
+/// next scan reads the queues on the new one (review finding, PR #483).
+#[test]
+fn a_queue_scan_that_loses_the_socket_reconnects_and_judges_nothing() {
+    use packetframe_vpp_offload::queue_health::{WATCH_EVERY, WATCH_PERSIST};
+    let fake = Fake::start_behaving(
+        "scan-hangup",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            hangup_on_device_debug: true,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+
+    assert_eq!(rt.queue_tick(t0, true), None, "no answer: no verdict");
+    assert!(rt.status().queues_stuck.is_empty());
+    {
+        let (mut obs, _) = rt.views();
+        use packetframe_vpp_offload::driver::Observe as _;
+        assert!(obs.api_ready(), "reconnected, and the new stream answers");
+    }
+    // The failed scan started no run: the stuck queue needs its full
+    // persist time from the first scan that answered.
+    let t1 = t0 + WATCH_EVERY;
+    assert_eq!(rt.queue_tick(t1, true), None);
+    assert_eq!(rt.queue_tick(t1 + WATCH_EVERY, true), None);
+    assert!(rt.queue_tick(t1 + WATCH_PERSIST, true).is_some());
+}

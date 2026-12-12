@@ -3190,6 +3190,14 @@ impl Runtime {
             Ok(f) => f,
             Err(e) => {
                 tracing::debug!(error = %e, "port queue scan could not reach VPP");
+                // As verify does on the same scan: a reply still in flight
+                // would be read by the next request and desynchronise the
+                // stream, so the connection goes. Reconnected now, as after
+                // a failed verify re-run: left for the next tick, the pings
+                // in between would fail on a socket that is gone and count
+                // toward a wedge VPP is not in.
+                c.engine.disconnect();
+                let _ = c.engine.api_ready();
                 return None;
             }
         };
