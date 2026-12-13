@@ -636,11 +636,14 @@ struct BatchPaths {
     // Exact scoped input, including order and repeats: the wire cap
     // applies to resolved paths BEFORE the ledger sorts and deduplicates.
     ids: std::collections::HashMap<Box<[IpAddr]>, Option<PathSetId>>,
+    // Low bits of the last hop in each cached list. A clear bit rules
+    // out a hit without hashing the list. Collisions only cost a lookup.
+    suffixes: [u64; 32],
 }
 
 impl BatchPaths {
-    // Bound both the number and size of owned keys. Once a batch has
-    // this many distinct lists, stop paying even for hash lookups.
+    // Bound both the number and size of owned keys. A full cache still
+    // serves hits, including negative results, for the rest of the batch.
     const MAX_SETS: usize = 256;
     const MAX_HOPS: usize = 16;
 
@@ -649,14 +652,26 @@ impl BatchPaths {
         nexthops: &[IpAddr],
         compute: impl FnOnce() -> Option<PathSetId>,
     ) -> Option<PathSetId> {
-        if self.ids.len() >= Self::MAX_SETS || nexthops.len() > Self::MAX_HOPS {
+        if nexthops.len() > Self::MAX_HOPS {
             return compute();
         }
-        if let Some(&id) = self.ids.get(nexthops) {
-            return id;
+        let suffix = match nexthops.last() {
+            Some(IpAddr::V4(ip)) => ip.to_bits() as usize,
+            Some(IpAddr::V6(ip)) => ip.to_bits() as usize,
+            None => 0,
+        };
+        let word = (suffix >> 6) % self.suffixes.len();
+        let bit = 1u64 << (suffix & 63);
+        if self.suffixes[word] & bit != 0 {
+            if let Some(&id) = self.ids.get(nexthops) {
+                return id;
+            }
         }
         let id = compute();
-        self.ids.insert(nexthops.into(), id);
+        if self.ids.len() < Self::MAX_SETS {
+            self.suffixes[word] |= bit;
+            self.ids.insert(nexthops.into(), id);
+        }
         id
     }
 }
@@ -7588,7 +7603,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_paths_reuse_exact_lists_and_bypass_diverse_or_wide_inputs() {
+    fn batch_paths_reuse_exact_lists_up_to_the_width_limit() {
         let mut paths = BatchPaths::default();
         let pair = [nh(1), nh(2)];
         assert_eq!(paths.lookup(&pair, || Some(3)), Some(3));
@@ -7599,13 +7614,42 @@ mod tests {
             paths.lookup(&[nh(1), nh(1), nh(2)], || unreachable!()),
             None
         );
-        paths.lookup(&[nh(1); BatchPaths::MAX_HOPS + 1], || None);
-        assert_eq!(paths.ids.len(), 3);
-        for i in 0..BatchPaths::MAX_SETS {
-            paths.lookup(&[IpAddr::from(Ipv4Addr::from(i as u32))], || None);
+        let widest = [nh(1); BatchPaths::MAX_HOPS];
+        assert_eq!(paths.lookup(&widest, || Some(5)), Some(5));
+        assert_eq!(paths.lookup(&widest, || unreachable!()), Some(5));
+        let wide = [nh(1); BatchPaths::MAX_HOPS + 1];
+        assert_eq!(paths.lookup(&wide, || None), None);
+        assert_eq!(paths.lookup(&wide, || Some(6)), Some(6));
+        assert_eq!(paths.ids.len(), 4);
+    }
+
+    #[test]
+    fn full_batch_paths_still_serve_hits_and_never_admit_another_key() {
+        let mut paths = BatchPaths::default();
+        let key = |i: usize| [IpAddr::from(Ipv4Addr::from(i as u32))];
+        for i in 0..BatchPaths::MAX_SETS - 1 {
+            assert_eq!(paths.lookup(&key(i), || Some(i as u32)), Some(i as u32));
+        }
+        let last = key(BatchPaths::MAX_SETS - 1);
+        assert_eq!(paths.lookup(&last, || None), None);
+        assert_eq!(paths.lookup(&key(0), || unreachable!()), Some(0));
+        assert_eq!(paths.lookup(&last, || unreachable!()), None);
+
+        // Same final hop as the cached negative result, different list.
+        let pair = [nh(1), last[0]];
+        assert_eq!(paths.lookup(&pair, || Some(9)), Some(9));
+        assert_eq!(paths.lookup(&pair, || None), None);
+
+        // Repeated misses beyond capacity must neither grow the cache
+        // nor evict the positive or negative results already in it.
+        for result in [None, Some(7)] {
+            for i in BatchPaths::MAX_SETS..4096 {
+                assert_eq!(paths.lookup(&key(i), || result), result);
+            }
         }
         assert_eq!(paths.ids.len(), BatchPaths::MAX_SETS);
-        assert_eq!(paths.lookup(&pair, || Some(5)), Some(5), "bypassed");
+        assert_eq!(paths.lookup(&key(0), || unreachable!()), Some(0));
+        assert_eq!(paths.lookup(&last, || unreachable!()), None);
     }
 
     #[test]
@@ -7736,7 +7780,7 @@ mod tests {
         const BATCH: usize = 4096;
         const ROUNDS: usize = 330;
         for width in [1, 2] {
-            for distinct in [129, BATCH] {
+            for distinct in [1, 129, 255, 256, 257, 512, 1024, 2048, 3072, BATCH] {
                 let mut e = engine_carrying(FamilyPolicy::Both);
                 e.port_index.insert("eth4", None, 3);
                 let mut routes = Vec::new();
