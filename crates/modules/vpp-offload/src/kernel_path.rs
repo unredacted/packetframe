@@ -380,9 +380,14 @@ pub type RqDropsReader<'a> = dyn FnMut(&[u32]) -> Result<Vec<(u32, u64)>, String
 /// from the NIC ([`KernelPath::rq_drops`]), and a window counts as
 /// evidence only if that queue's own drop count rose. On a healthy box
 /// nothing is nominated and nothing is read. A queue is dead after
-/// [`DEAD_QUEUE_PERSIST`] of evidence. It is alive again the moment it
+/// [`DEAD_QUEUE_PERSIST`] of evidence in every window, unbroken: a
+/// window that gives none (its count did not rise, the port stopped
+/// dropping, the NIC could not be read) ends the run of a queue not yet
+/// dead, so a brief buffer shortage on a queue that then sits idle is
+/// never called dead. Once dead, a queue is alive again the moment it
 /// takes a frame, and no longer reported after [`DEAD_EVIDENCE_TTL`]
-/// without fresh evidence.
+/// without fresh evidence (it was taken out of RSS, or its flows
+/// ended).
 #[derive(Debug, Default, Clone)]
 pub struct DeadQueueWatch {
     /// Each candidate's NIC drop count at its last read.
@@ -452,10 +457,17 @@ impl DeadQueueWatch {
             // confirm" is not current any more.
             self.unconfirmed = None;
         }
+        // A queue not yet dead keeps its run only with evidence from this
+        // window; the evidence TTL is for holding one already found dead.
+        let was_dead = &self.dead;
+        self.runs
+            .retain(|(q, _, last)| was_dead.contains(q) || *last == now);
         let mut dead: Vec<u32> = self
             .runs
             .iter()
-            .filter(|(_, first, _)| now.saturating_duration_since(*first) >= DEAD_QUEUE_PERSIST)
+            .filter(|(q, first, _)| {
+                was_dead.contains(q) || now.saturating_duration_since(*first) >= DEAD_QUEUE_PERSIST
+            })
             .map(|(q, ..)| *q)
             .collect();
         dead.sort_unstable();
@@ -1851,6 +1863,74 @@ mod tests {
             after >= DEAD_EVIDENCE_TTL && after <= DEAD_EVIDENCE_TTL + SAMPLE_EVERY,
             "{after:?}"
         );
+    }
+
+    /// One window in which a silent queue's NIC drop count rose, then
+    /// none: a brief buffer shortage on a queue that then sits idle. Its
+    /// run ends at the first window without evidence, whether the port
+    /// still drops, stopped dropping, or the NIC cannot be read, so it is
+    /// never called dead.
+    #[test]
+    fn one_window_of_evidence_is_not_a_dead_queue() {
+        fn at(n: u64) -> impl FnMut(&[u32]) -> Result<Vec<(u32, u64)>, String> {
+            move |qs| Ok(qs.iter().map(|q| (*q, n)).collect())
+        }
+        for after in ["flat", "quiet port", "unreadable"] {
+            let t0 = Instant::now();
+            let mut w = DeadQueueWatch::default();
+            w.observe(t0, &window(&[11]), true, &mut at(100));
+            w.observe(t0 + SAMPLE_EVERY, &window(&[11]), true, &mut at(200));
+            let mut t = t0 + SAMPLE_EVERY * 2;
+            while t <= t0 + DEAD_QUEUE_PERSIST * 3 {
+                let r = match after {
+                    "flat" => w.observe(t, &window(&[11]), true, &mut at(200)),
+                    "quiet port" => w.observe(t, &window(&[11]), false, &mut at(200)),
+                    _ => w.observe(t, &window(&[11]), true, &mut |_| {
+                        Err("no RVU debugfs".into())
+                    }),
+                };
+                assert_eq!(r, None, "{after}");
+                t += SAMPLE_EVERY;
+            }
+            assert!(w.dead().is_empty(), "{after}");
+        }
+    }
+
+    /// A run broken by a single window without evidence starts over: the
+    /// persist time is counted from the new run.
+    #[test]
+    fn a_gap_in_the_evidence_starts_the_run_over() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut n = 0_u64;
+        let mut t = t0;
+        // Baseline, then rising for half the persist time.
+        while t < t0 + DEAD_QUEUE_PERSIST / 2 {
+            n += 160;
+            w.observe(t, &window(&[11]), true, &mut |qs| {
+                Ok(qs.iter().map(|q| (*q, n)).collect())
+            });
+            t += SAMPLE_EVERY;
+        }
+        // One window in which the count held.
+        w.observe(t, &window(&[11]), true, &mut |qs| {
+            Ok(qs.iter().map(|q| (*q, n)).collect())
+        });
+        t += SAMPLE_EVERY;
+        let restart = t;
+        let mut dead_at = None;
+        while dead_at.is_none() {
+            n += 160;
+            if w.observe(t, &window(&[11]), true, &mut |qs| {
+                Ok(qs.iter().map(|q| (*q, n)).collect())
+            })
+            .is_some()
+            {
+                dead_at = Some(t);
+            }
+            t += SAMPLE_EVERY;
+        }
+        assert_eq!(dead_at.unwrap().duration_since(restart), DEAD_QUEUE_PERSIST);
     }
 
     #[test]

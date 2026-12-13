@@ -6145,7 +6145,10 @@ candidate's NIC receive-queue context is then read from the RVU admin
 function's debugfs (`nix/rq_ctx`, the PF's NIX LF from `rsrc_alloc`),
 and the window counts only if that queue's own `drop_pkts` rose, so an
 idle queue on a busy port is never called dead. A healthy box has no
-candidates and reads nothing from debugfs. After a minute of evidence:
+candidates and reads nothing from debugfs. After a minute of evidence
+in every window (one window without it starts the minute over, so a
+brief buffer shortage on a queue that then sits idle is never called
+dead):
 
 - the `kernel-path` row turns Unhealthy and reads `KERNEL QUEUES DEAD:
   <port> rx queues <n>, <m> take no frames and the NIC drops every
