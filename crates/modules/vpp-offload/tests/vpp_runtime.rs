@@ -3860,13 +3860,15 @@ fn a_backlog_blocks_the_release_and_an_empty_sample_never_tears_down() {
     );
 }
 
-/// The kernel rx-mode kick runs for each member port as soon as its VF
-/// has settled, then once more after the attach pass — the PF-side half
-/// of bringing a VF up on a shared LMAC.
+/// The kernel rx-mode kick runs for each member port after a fresh
+/// VPP's attach pass — once, after the whole pass, because a kick in the
+/// middle of it shares the PF's NIC mailbox with VPP's pool setup for
+/// the later ports (`attach::MailboxReport`). A quick pass waits no
+/// longer than itself.
 ///
-/// w8 (primary, 2026-08-13) is the evidence this encodes: a single
-/// stable VPP — zero `VerifyFailed`, promisc vote acknowledged — and
-/// eth4's `rx_drops` froze within a second of device attach anyway,
+/// w8 (primary, 2026-08-13) is the evidence the kick itself encodes: a
+/// single stable VPP — zero `VerifyFailed`, promisc vote acknowledged —
+/// and eth4's `rx_drops` froze within a second of device attach anyway,
 /// with the AF's channel-default entries 2004/2005 `enabled: no` at
 /// tFAIL. Only a PF-side rx-mode event re-installs them (five-for-five
 /// in the w6 kick cycles), so the module must issue that event itself,
@@ -3890,6 +3892,9 @@ fn the_rx_mode_kick_runs_per_member_after_the_device_attach() {
     let rt = runtime_for(&fake, 2);
     let kicks = Rc::new(RefCell::new(Vec::new()));
     rt.rx_mode_kick(Box::new(Recording(Rc::clone(&kicks))));
+    let slept = Rc::new(RefCell::new(Vec::new()));
+    let s2 = Rc::clone(&slept);
+    rt.mailbox_sleeper(Box::new(move |d| s2.borrow_mut().push(d)));
 
     let mut d = Driver::new();
     let t0 = Instant::now();
@@ -3905,8 +3910,13 @@ fn the_rx_mode_kick_runs_per_member_after_the_device_attach() {
     let (_, _) = run_until(&mut d, &rt, t0, |d| d.state() == State::Ready);
     assert_eq!(
         kicks.borrow().as_slice(),
-        ["eth4", "eth4"],
-        "per member port: one kick once its VF settles, one after the pass"
+        ["eth4"],
+        "per member port, once, after the pass: none while devices open"
+    );
+    assert!(
+        slept.borrow().is_empty(),
+        "a quick pass waits for nothing: {:?}",
+        slept.borrow()
     );
 }
 
@@ -9708,4 +9718,194 @@ fn a_dst_port_steers_before_the_table_is_in_and_the_rest_follows_the_verify() {
         assert_eq!(*installed.lock().unwrap(), targets);
         assert_eq!(rt.status().counts.installed, total);
     }
+}
+
+/// `show device debug` with one port's send queue stuck at its size and
+/// its receive pool healthy: the 2026-12-12 shape, on a VPP that had
+/// forwarded for days.
+const STUCK_TX: &str = "device 'pci/0002:03:00.1':\n\
+                        \x20 Port 0:\n\
+                        \x20   Interface assigned, primary interface name is 'octeon1/0', RX node is 'octeon1/0-rx'\n\
+                        \x20   RX queue 0:\n\
+                        \x20     n_enq 1008 cq_nb_desc 1024\n\
+                        \x20     aura: id 0xe count 16 limit 1024 avail 1008\n\
+                        \x20   TX queue 0:\n\
+                        \x20     n_enq 1024 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n";
+
+fn connected(rt: &Runtime) {
+    let (mut obs, _) = rt.views();
+    use packetframe_vpp_offload::driver::Observe as _;
+    assert!(obs.api_ready(), "the fake must answer the handshake");
+}
+
+/// A send queue that stays full under a steered VPP is read every
+/// `WATCH_EVERY`, called stuck once it has been full at every scan for
+/// `WATCH_PERSIST`, and asked to be replaced ONCE; inside the restart gap
+/// it is reported and left alone, and taking VPP off traffic forgets it.
+#[test]
+fn a_send_queue_stuck_while_steered_asks_for_one_fresh_vpp() {
+    use packetframe_vpp_offload::queue_health::{WATCH_EVERY, WATCH_PERSIST};
+    let fake = Fake::start_behaving(
+        "stuck-tx",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+
+    assert_eq!(rt.queue_tick(t0, true), None, "one scan is not enough");
+    assert!(rt.status().queues_stuck.is_empty());
+    assert_eq!(
+        rt.queue_tick(t0 + WATCH_EVERY / 2, true),
+        None,
+        "not due: nothing read"
+    );
+    assert_eq!(rt.queue_tick(t0 + WATCH_EVERY, true), None);
+    let why = rt
+        .queue_tick(t0 + WATCH_PERSIST, true)
+        .expect("stuck for the persist time: replace VPP");
+    assert!(
+        why.contains("octeon1/0") && why.contains("tx queue 0 is full"),
+        "{why}"
+    );
+    assert_eq!(rt.status().queues_stuck.len(), 1);
+
+    // The fresh VPP fills it again inside the gap: reported, not
+    // restarted again.
+    assert_eq!(rt.queue_tick(t0 + WATCH_PERSIST + WATCH_EVERY, true), None);
+    assert_eq!(rt.status().queues_stuck.len(), 1, "still on the ports row");
+
+    // Off traffic: what was seen belonged to a VPP not forwarding.
+    assert_eq!(rt.queue_tick(t0 + 2 * WATCH_PERSIST, false), None);
+    assert!(rt.status().queues_stuck.is_empty());
+}
+
+/// A healthy box's queues are read and never judged.
+#[test]
+fn moving_queues_never_ask_for_a_restart() {
+    use packetframe_vpp_offload::queue_health::WATCH_EVERY;
+    let fake = Fake::start_behaving(
+        "moving-tx",
+        Behaviour {
+            show_device_debug: "device 'pci/0002:02:00.1':\n\
+                                \x20 Port 0:\n\
+                                \x20   Interface assigned, primary interface name is 'octeon0/0', RX node is 'octeon0/0-rx'\n\
+                                \x20   RX queue 0:\n\
+                                \x20     aura: id 0x6 count 151 limit 1024 avail 873\n\
+                                \x20   TX queue 0:\n\
+                                \x20     n_enq 61 sq_nb_desc 1024 io_addr 0x0 lmt_addr 0x0\n",
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+    for i in 0..6 {
+        assert_eq!(rt.queue_tick(t0 + WATCH_EVERY * i, true), None);
+    }
+    assert!(rt.status().queues_stuck.is_empty());
+}
+
+/// A scan whose answer never comes judges nothing and leaves no reply in
+/// flight: the connection is dropped and opened again at once, and the
+/// next scan reads the queues on the new one (review finding, PR #483).
+#[test]
+fn a_queue_scan_that_loses_the_socket_reconnects_and_judges_nothing() {
+    use packetframe_vpp_offload::queue_health::{WATCH_EVERY, WATCH_PERSIST};
+    let fake = Fake::start_behaving(
+        "scan-hangup",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            hangup_on_device_debug: true,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    connected(&rt);
+    let t0 = Instant::now();
+
+    assert_eq!(rt.queue_tick(t0, true), None, "no answer: no verdict");
+    assert!(rt.status().queues_stuck.is_empty());
+    {
+        let (mut obs, _) = rt.views();
+        use packetframe_vpp_offload::driver::Observe as _;
+        assert!(obs.api_ready(), "reconnected, and the new stream answers");
+    }
+    // The failed scan started no run: the stuck queue needs its full
+    // persist time from the first scan that answered.
+    let t1 = t0 + WATCH_EVERY;
+    assert_eq!(rt.queue_tick(t1, true), None);
+    assert_eq!(rt.queue_tick(t1 + WATCH_EVERY, true), None);
+    assert!(rt.queue_tick(t1 + WATCH_PERSIST, true).is_some());
+}
+
+/// Before the watch's restart, the stuck VPP is asked for its view of
+/// the queues — in order, on the live connection — and the report goes
+/// into the diagnostics directory, owner-only, beside VPP's own output.
+/// (The kernel's half reads debugfs and `/dev/kmsg`, which a test host
+/// may not have: it is best effort and may say so in the file.)
+#[test]
+fn a_stuck_queue_is_written_down_before_vpp_is_replaced() {
+    use packetframe_vpp_offload::queue_health::WATCH_PERSIST;
+    use packetframe_vpp_offload::queue_report::VPP_COMMANDS;
+    let fake = Fake::start_behaving(
+        "stuck-report",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    let diag = std::env::temp_dir()
+        .join(format!("pf-queue-report-{}", std::process::id()))
+        .join("vpp-diag");
+    let _ = std::fs::remove_dir_all(diag.parent().unwrap());
+    rt.diagnostics_dir(diag.clone());
+    connected(&rt);
+    let t0 = Instant::now();
+    rt.queue_tick(t0, true);
+    let why = rt.queue_tick(t0 + WATCH_PERSIST, true).expect("stuck");
+    fake.drain_events();
+
+    let report = rt.queue_report(&why);
+
+    let asked: Vec<String> = fake
+        .drain_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            fake_vpp::Event::Msg(m) => m.strip_prefix("cli ").map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked, VPP_COMMANDS,
+        "VPP's view, in order, while it still runs"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = report.expect("written into the diagnostics directory");
+        assert!(path.starts_with(&diag), "{}", path.display());
+        let text = std::fs::read_to_string(&path).expect("readable");
+        assert!(
+            text.starts_with("# PacketFrame stuck port queue report\n"),
+            "{text}"
+        );
+        assert!(text.contains("# stuck: octeon1/0 (pci/0002:03:00.1) tx queue 0 is full"));
+        assert!(text.contains("===== vpp: show device debug =====\n"));
+        assert!(
+            text.contains("n_enq 1024 sq_nb_desc 1024"),
+            "the stuck reading itself"
+        );
+        assert!(text.contains("===== kernel log ====="));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "owner-only, like VPP's own output");
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(report.is_none(), "no diagnostics directory off Linux");
+    let _ = std::fs::remove_dir_all(diag.parent().unwrap());
 }

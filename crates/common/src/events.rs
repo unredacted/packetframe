@@ -173,6 +173,17 @@ pub mod kind {
     /// (`port`, `drops_per_second`, `queue0_share`, `dropping`).
     /// Rate-limited at the source.
     pub const KERNEL_PATH_DROPPING: &str = "kernel_path_dropping";
+    /// A steered port's kernel receive queues were found dead: they take
+    /// no frames while the NIC drops every frame RSS hashes to them
+    /// (`port`, `queues`, `dead: true`), or none is any more (`dead:
+    /// false`).
+    pub const KERNEL_QUEUE_DEAD: &str = "kernel_queue_dead";
+    /// PacketFrame took a steered port's dead kernel receive queues out
+    /// of its RSS indirection table, or put the table back (`port`,
+    /// `queues`, `action`: `applied`, `failed`, `leaking`, `restored`,
+    /// `restore_failed`, `left` when the table was someone else's by
+    /// then and nothing was written).
+    pub const KERNEL_QUEUE_AVOID: &str = "kernel_queue_avoid";
     /// An adopted resync's deferred diff ran: `door` says what released
     /// it (`quiet`, the route source loaded and quiet; `seeded`, the
     /// seeded-mirror door), with `path`, `steered`, `routes` (the mirror
@@ -206,6 +217,14 @@ pub mod kind {
     /// subset verify disagreed, a dark member carries routes, or the
     /// steering could not be narrowed (`reason`). Retried on its own.
     pub const INBOUND_FIRST_HELD: &str = "inbound_first_held";
+    /// The kernel PF rx-mode kicks of an attach pass that opened devices
+    /// were held until the pass was over, so no PF-side message shared the
+    /// NIC mailbox with VPP's pool setup (`ports` kicked after it,
+    /// `opened` devices, `held_ms` since the first was held, and
+    /// `slowest_step` / `slowest_ms`). A warning when a step was slow
+    /// enough to be a timed-out VF message and the kicks also waited out
+    /// the kernel's relay of it (`waited_ms`).
+    pub const PF_MAILBOX_HELD: &str = "pf_mailbox_held";
     /// The full verify of a load that armed the inbound-first steer ran
     /// (`verdict`, `load_ms`, `routes`, `steered`, and `ready_ms` /
     /// `steered_ms` when the gate opened or the steer landed: how much of
