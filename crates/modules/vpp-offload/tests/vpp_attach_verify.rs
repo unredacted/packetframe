@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
 use packetframe_vpp_offload::attach::{
-    attach_ports, attach_ports_with, AttachError, AttachMode, PortAttach,
+    attach_ports, attach_ports_with, AttachError, AttachMode, MailboxReport, PortAttach,
 };
 use packetframe_vpp_offload::cores::creation_order;
 use packetframe_vpp_offload::fib_sync::{to_prefix, PortIndex};
@@ -957,17 +957,17 @@ fn attach_sends_every_message_a_forwarding_port_needs_in_order() {
     );
 }
 
-/// Each freshly attached port is reported settled right after its own
-/// promisc vote and before the next port's `dev_attach`, so the runtime
-/// restores its kernel PF there instead of after the whole pass.
+/// A pass that opens devices reports no port settled while it runs:
+/// every port is held, in order, for the caller to kick after the pass.
 ///
-/// A VF's port start disables the AF's channel-default MCAM entries for
-/// its LMAC; until the PF-side kick, its kernel PF hears only its own
-/// MAC. Held back to the end of the pass, the kick left each bridge
-/// member deaf while every later port attached (over a second on a
-/// gateway with five member ports).
+/// VPP's octeon driver creates every later port's buffer pools through
+/// the first opened port's VF, and so through that port's kernel PF. A
+/// kick there in the middle of the pass (#451) shared the PF-to-AF
+/// mailbox with that pool setup, and on the reference deployment a
+/// stalled mailbox at that point misdelivered pool inits into the kernel
+/// PF's own pool LF (see `MailboxReport`).
 #[test]
-fn each_port_is_reported_settled_before_the_next_port_attaches() {
+fn a_fresh_pass_holds_every_settle_until_it_is_over() {
     let fake = Fake::start(
         "settled-order",
         AttachBehaviour {
@@ -979,45 +979,67 @@ fn each_port_is_reported_settled_before_the_next_port_attaches() {
     );
     let mut t = fake.connect();
     let ports = planned_ports(&[("eth2", 1), ("eth4", 1)]);
-    let mut log: Vec<String> = Vec::new();
-    {
-        let mut settled = |port: &str| {
-            // Every request so far has been answered, so the fake has
-            // already recorded it: the log interleaves exactly.
-            log.extend(fake.observed());
-            log.push(format!("settled {port}"));
-        };
-        attach_ports_with(
-            &mut t,
-            &ports,
-            &[],
-            AttachMode::Fresh,
-            TEST_LOOP_IDX,
-            &mut settled,
-        )
-        .expect("attach");
-    }
-    log.extend(fake.observed());
+    let mut settled: Vec<String> = Vec::new();
+    let mut report = MailboxReport::default();
+    attach_ports_with(
+        &mut t,
+        &ports,
+        &[],
+        AttachMode::Fresh,
+        TEST_LOOP_IDX,
+        &mut |port: &str| settled.push(port.to_string()),
+        &mut report,
+    )
+    .expect("attach");
 
-    let at = |needle: &str, from: usize| -> usize {
-        from + log[from..]
-            .iter()
-            .position(|s| s == needle)
-            .unwrap_or_else(|| panic!("`{needle}` after {from} in {log:?}"))
-    };
-    let first = ports[0].port.clone();
-    let second = ports[1].port.clone();
-    let attach1 = at("dev_attach", 0);
-    let promisc1 = at("sw_interface_set_promisc", attach1);
-    let settled1 = at(&format!("settled {first}"), promisc1);
-    let attach2 = at("dev_attach", settled1);
-    let promisc2 = at("sw_interface_set_promisc", attach2);
-    let _ = at(&format!("settled {second}"), promisc2);
-    assert_eq!(
-        log.iter().filter(|s| s.starts_with("settled ")).count(),
-        2,
-        "once per port: {log:?}"
+    let order: Vec<String> = ports.iter().map(|p| p.port.clone()).collect();
+    assert!(
+        settled.is_empty(),
+        "no kick while devices open: {settled:?}"
     );
+    assert_eq!(report.held, order, "every port held, in attach order");
+    assert_eq!(report.opened, order, "both devices were opened");
+    assert!(report.held_since.is_some());
+    let (_, step, _) = report.slowest.as_ref().expect("the steps were timed");
+    assert!(!step.is_empty());
+    assert_eq!(
+        fake.observed()
+            .iter()
+            .filter(|s| *s == "dev_attach")
+            .count(),
+        2
+    );
+}
+
+/// A pass that fails partway still says which device it opened: the
+/// open may have reached the AF, and the ports held so far are owed
+/// their kick by the caller.
+#[test]
+fn a_failed_open_is_still_reported_opened() {
+    let fake = Fake::start(
+        "openfail",
+        AttachBehaviour {
+            dev_index: 1,
+            sw_if_index: 0,
+            ..Default::default()
+        },
+        LookupBehaviour::Missing,
+    );
+    let mut t = fake.connect();
+    let mut report = MailboxReport::default();
+    let err = attach_ports_with(
+        &mut t,
+        &ports(),
+        &[],
+        AttachMode::Fresh,
+        TEST_LOOP_IDX,
+        &mut |_| panic!("nothing settles in a pass that opens devices"),
+        &mut report,
+    )
+    .expect_err("index 0 is refused");
+    assert!(matches!(err, AttachError::LocalZero { .. }), "{err:?}");
+    assert_eq!(report.opened, ["eth3"]);
+    assert!(report.held.is_empty(), "it failed before its promisc vote");
 }
 
 /// A reused port is reported settled too, once, right after the reuse
@@ -1038,6 +1060,7 @@ fn a_reused_port_is_reported_settled_after_its_promisc_vote() {
     );
     let mut t = fake.connect();
     let mut log: Vec<String> = Vec::new();
+    let mut report = MailboxReport::default();
     {
         let mut settled = |port: &str| {
             // Every request so far has been answered, so the fake has
@@ -1052,9 +1075,12 @@ fn a_reused_port_is_reported_settled_after_its_promisc_vote() {
             AttachMode::Adopted,
             TEST_LOOP_IDX,
             &mut settled,
+            &mut report,
         )
         .expect("reuse");
     }
+    assert!(report.opened.is_empty(), "the reuse path opens nothing");
+    assert!(report.held.is_empty(), "nothing held: {:?}", report.held);
     log.extend(fake.observed());
 
     assert!(
