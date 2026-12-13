@@ -527,6 +527,8 @@ impl ProgrammerHarness {
         let sink = Arc::new(RecordingSink::default());
         programmer.set_route_sink(sink.clone());
         let status = packetframe_fast_path::fib::route_ledger::shared_status();
+        // This harness seeds and replays a single BGP session.
+        programmer.set_bgp_peer(ledger::PEER);
         programmer.set_ledger_status(status.clone());
         // The scope the harness's authority attests under, when it has one.
         let scope = completeness.as_ref().map(|_| ledger::SCOPE.to_string());
@@ -3189,6 +3191,11 @@ fn a_failed_peer_down_recompute_is_owed_until_it_reconciles() {
             .contains(&SinkCall::Resolved(target, vec![nh_a, nh_b])),
         "the narrowed set cannot have been announced — the recompute failed"
     );
+    assert_eq!(
+        h.run(async { h.handle.session_families().await.unwrap() }),
+        (false, false),
+        "the remaining debt is not a live advertisement"
+    );
     assert!(
         h.run(async { h.handle.has_session_routes().await.expect("query") }),
         "the target still forwards over the departed session's nexthop, so the session \
@@ -4542,6 +4549,109 @@ fn a_seed_is_confirmed_by_the_replay_and_collected_by_the_gc() {
     let s = st.seed.as_ref().unwrap();
     assert_eq!(s.unconfirmed, 0);
     assert_eq!(s.reconciled.map(|(_, removed)| removed), Some(2));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn bgp_families_follow_paths_through_seed_replay_and_last_withdrawal() {
+    use ledger::*;
+    let local = PeerId::local_arp(33);
+    let default = IpPrefix::V4 {
+        addr: [0; 4],
+        prefix_len: 0,
+    };
+    let mut v4 = route(default, nh_a());
+    v4.adverts.push(advert(Some(1), 100, &[nh_b()]));
+    let seed = ledger(&[v4, route(v6_48(), nh6())], now_unix());
+    let (h, _, _) = ProgrammerHarness::with_seed(Some(seed));
+    let apply = |event| h.run(h.handle.apply_route_event(event)).expect("apply");
+    let families = || h.run(h.handle.session_families()).unwrap();
+    let counts = || h.run(h.handle.session_route_counts()).unwrap();
+    let path = |peer_id, path_id| RouteEvent::Add {
+        peer_id,
+        prefix: default,
+        nexthops: vec![nh_b()],
+        path_id,
+        local_pref: None,
+        origin_asn: None,
+    };
+    assert_eq!(families(), (true, true));
+    assert!(h.run(h.handle.has_session_routes()).unwrap());
+    apply(path(local, None));
+    apply(add(default, nh_a()));
+    apply(path(PEER, Some(1)));
+    apply(RouteEvent::InitiationComplete);
+    assert_eq!(families(), (true, false), "GC collected the seeded v6 path");
+    assert_eq!(
+        counts(),
+        SessionRouteCounts {
+            v4: 1,
+            v6: 0,
+            unsourced: 0
+        }
+    );
+
+    apply(RouteEvent::Resync);
+    assert_eq!(families(), (true, false), "unseen paths still count");
+    apply(path(PEER, Some(1)));
+    apply(path(PEER, Some(2)));
+    apply(RouteEvent::InitiationComplete); // retire the old path without an id
+    for id in [1, 1] {
+        apply(RouteEvent::Del {
+            peer_id: PEER,
+            prefix: default,
+            path_id: Some(id),
+        });
+        assert_eq!(families(), (true, false), "the second path remains");
+    }
+    apply(RouteEvent::Del {
+        peer_id: PEER,
+        prefix: default,
+        path_id: Some(2),
+    });
+    assert_eq!(families(), (false, false));
+    assert!(!h.run(h.handle.has_session_routes()).unwrap());
+    assert_eq!(
+        counts(),
+        SessionRouteCounts {
+            v4: 0,
+            v6: 0,
+            unsourced: 1
+        }
+    );
+    assert!(has(&h, default), "local fallback remains");
+    apply(RouteEvent::PeerDown { peer_id: local });
+    assert!(!has(&h, default));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn peer_down_for_the_bgp_peer_drains_only_its_paths() {
+    use ledger::*;
+    let mut shared = route(quarter(0), nh_a());
+    shared.adverts.push(advert(Some(1), 100, &[nh_b()]));
+    let seed = ledger(&[shared, route(v6_48(), nh6())], now_unix());
+    let (h, _, _) = ProgrammerHarness::with_seed(Some(seed));
+    let apply = |event| h.run(h.handle.apply_route_event(event)).expect("apply");
+    let other = PeerId(42);
+    for prefix in [quarter(0), quarter(1)] {
+        apply(RouteEvent::Add {
+            peer_id: other,
+            prefix,
+            nexthops: vec![nh_a()],
+            path_id: None,
+            local_pref: None,
+            origin_asn: None,
+        });
+    }
+    apply(RouteEvent::PeerDown { peer_id: PEER });
+    assert_eq!(h.run(h.handle.session_families()).unwrap(), (true, false));
+    assert_eq!(h.run(h.handle.mirror_counts()).unwrap(), (2, 0));
+    assert!(has(&h, quarter(0)) && has(&h, quarter(1)));
+    assert!(!has(&h, v6_48()));
+    apply(RouteEvent::PeerDown { peer_id: other });
+    assert_eq!(h.run(h.handle.mirror_counts()).unwrap(), (0, 0));
+    assert!(!h.run(h.handle.has_session_routes()).unwrap());
 }
 
 /// A live session whose only UPDATE is an empty End-of-RIB — or a BMP

@@ -19,9 +19,10 @@
 //!     bird didn't re-announce → stale).
 //!
 //! `Resync` and `InitiationComplete` walk the whole mirror, and
-//! `PeerDown` the departed peer's prefixes, a [`WALK_CHUNK`] at a time,
-//! with commands held until the walk is done. A shutdown finishes a GC
-//! or a `PeerDown` still under way in one go.
+//! `PeerDown` the departed peer's prefixes (the whole mirror for the
+//! single BGP peer), a [`WALK_CHUNK`] at a time. Commands wait for the
+//! walk to finish. A shutdown finishes a GC or a `PeerDown` still under
+//! way in one go.
 //!
 //! ECMP groups are deduplicated by a sorted-NH-id signature so one
 //! set of upstream transits announcing 200K prefixes allocates one
@@ -304,6 +305,9 @@ fn family_index(prefix: &IpPrefix) -> usize {
 struct FamilyBudget {
     limit: usize,
     adverts: usize,
+    /// Live route-source advertisements, including unseen ones until GC.
+    /// Counts paths, not distinct prefixes. FIB repair debt is separate.
+    session_adverts: usize,
 }
 
 impl FamilyBudget {
@@ -311,29 +315,42 @@ impl FamilyBudget {
         Self {
             limit: limit as usize,
             adverts: 0,
+            session_adverts: 0,
         }
     }
 
     /// Reserve only growth: a prefix that already holds a slot (`slots`
     /// counts it) and an advertisement that already exists cost nothing.
+    /// `new_advert` is the owner of a new path, or `None` for a refresh.
     fn reserve(
         &mut self,
         slots: usize,
         new_prefix: bool,
-        new_advert: bool,
+        new_advert: Option<PeerId>,
         paths: usize,
     ) -> Result<(), &'static str> {
         if new_prefix && slots >= self.limit {
             return Err("prefix budget exhausted");
         }
-        if new_advert
-            && (self.adverts >= self.limit.saturating_mul(MAX_ECMP_PATHS)
-                || paths >= MAX_ADVERTS_PER_PREFIX)
-        {
-            return Err("advertisement budget exhausted");
+        if let Some(peer) = new_advert {
+            if self.adverts >= self.limit.saturating_mul(MAX_ECMP_PATHS)
+                || paths >= MAX_ADVERTS_PER_PREFIX
+            {
+                return Err("advertisement budget exhausted");
+            }
+            self.adverts += 1;
+            if is_session_peer(peer) {
+                self.session_adverts += 1;
+            }
         }
-        self.adverts += usize::from(new_advert);
         Ok(())
+    }
+
+    fn release(&mut self, peer: PeerId, paths: usize) {
+        self.adverts -= paths;
+        if is_session_peer(peer) {
+            self.session_adverts -= paths;
+        }
     }
 }
 
@@ -343,38 +360,61 @@ mod admission_tests {
 
     #[test]
     fn a_prefix_that_holds_a_slot_is_never_refused_one() {
+        let peer = Some(PeerId(1));
         let mut budget = FamilyBudget::new(2);
-        budget.reserve(0, true, true, 0).unwrap();
-        budget.reserve(1, true, true, 0).unwrap();
-        assert!(budget.reserve(2, true, true, 0).is_err());
+        budget.reserve(0, true, peer, 0).unwrap();
+        budget.reserve(1, true, peer, 0).unwrap();
+        assert!(budget.reserve(2, true, peer, 0).is_err());
         // A refresh, and a new path on a prefix that holds a slot.
-        budget.reserve(2, false, false, 1).unwrap();
-        budget.reserve(2, false, true, 1).unwrap();
+        budget.reserve(2, false, None, 1).unwrap();
+        budget.reserve(2, false, peer, 1).unwrap();
         assert_eq!(budget.adverts, 3);
+        assert_eq!(budget.session_adverts, 3);
     }
 
     #[test]
     fn add_path_and_backup_tiers_have_finite_ownership() {
+        let peer = Some(PeerId(1));
         let mut budget = FamilyBudget::new(1);
         for count in 0..MAX_ECMP_PATHS {
             budget
-                .reserve(usize::from(count > 0), count == 0, true, count)
+                .reserve(usize::from(count > 0), count == 0, peer, count)
                 .unwrap();
         }
-        assert!(budget.reserve(1, false, true, MAX_ECMP_PATHS).is_err());
-        assert!(budget.reserve(1, false, false, MAX_ECMP_PATHS).is_ok());
+        assert!(budget.reserve(1, false, peer, MAX_ECMP_PATHS).is_err());
+        assert!(budget.reserve(1, false, None, MAX_ECMP_PATHS).is_ok());
         assert_eq!(budget.adverts, MAX_ECMP_PATHS);
+        assert_eq!(budget.session_adverts, MAX_ECMP_PATHS);
         let mut larger = FamilyBudget::new(500);
         for count in 0..MAX_ADVERTS_PER_PREFIX {
             larger
-                .reserve(usize::from(count > 0), count == 0, true, count)
+                .reserve(usize::from(count > 0), count == 0, peer, count)
                 .unwrap();
         }
         assert!(larger
-            .reserve(1, false, true, MAX_ADVERTS_PER_PREFIX)
+            .reserve(1, false, peer, MAX_ADVERTS_PER_PREFIX)
             .is_err());
         // Room for another prefix even though this prefix reached its own cap.
-        assert!(larger.reserve(1, true, true, 0).is_ok());
+        assert!(larger.reserve(1, true, peer, 0).is_ok());
+    }
+
+    #[test]
+    fn only_live_session_paths_count_toward_family_presence() {
+        let mut budget = FamilyBudget::new(1);
+        let local = PeerId::local_arp(33);
+        let peer = PeerId(1);
+        budget.reserve(0, true, Some(local), 0).unwrap();
+        assert_eq!(budget.session_adverts, 0);
+        for paths in 1..=3 {
+            budget.reserve(1, false, Some(peer), paths).unwrap();
+        }
+        budget.reserve(1, false, None, 4).unwrap();
+        budget.release(peer, 1);
+        assert_eq!(budget.session_adverts, 2);
+        budget.release(peer, 2);
+        assert_eq!((budget.adverts, budget.session_adverts), (1, 0));
+        budget.release(local, 1);
+        assert_eq!((budget.adverts, budget.session_adverts), (0, 0));
     }
 
     #[test]
@@ -625,11 +665,8 @@ impl FibProgrammerHandle {
     /// then revokes, stickily, for a family nobody forgot to declare
     /// (review finding, PR #234).
     ///
-    /// Booleans rather than counts because counts would have to be
-    /// deduplicated: a prefix several sessions advertise sits in every
-    /// one of their sets, so a per-peer sum is an upper bound that
-    /// reads like a measurement. The question being asked is only
-    /// "is this family present at all".
+    /// Each path counts toward presence. For distinct prefixes across
+    /// paths and peers use [`Self::session_route_counts`].
     pub async fn session_families(&self) -> Result<(bool, bool), ProgrammerError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -1315,9 +1352,11 @@ pub struct FibProgrammer {
     /// `None` (the directive absent) forms ECMP at every tier. Fixed for
     /// the process's life ([`Self::set_ecmp_max_local_pref`]).
     ecmp_max_local_pref: Option<u32>,
-    /// Per-peer index for O(1) PeerDown traversal. Values are keys
-    /// into `routes_v4` / `routes_v6`, the bool discriminates.
-    /// `true` = v4, `false` = v6.
+    /// The one listener peer that disconnects with Resync, never PeerDown.
+    /// Its prefixes need no reverse index, even during a ledger seed.
+    bgp_peer: Option<PeerId>,
+    /// PeerDown index for every other peer, including the resolver's.
+    /// Values are keys into `routes_v4` / `routes_v6` (`true` = v4).
     routes_by_peer: HashMap<PeerId, HashSet<(bool, [u8; 16], u8)>>,
 
     /// Indexed by address family (v4 first). No retry key for a refused prefix.
@@ -1349,8 +1388,8 @@ pub struct FibProgrammer {
     ///   over a prefix still installed with the withdrawn stream's
     ///   nexthops — which a second tier reads as "the GC finished, the
     ///   mirror is current".
-    /// - a `PeerDown` takes the peer's key out of `routes_by_peer`
-    ///   when its walk begins, so after a failure nothing else
+    /// - a `PeerDown` drains the peer's advertisements before
+    ///   recomputing, so after a failure nothing else
     ///   records that the prefix may still forward over the departed
     ///   peer's nexthops — which it does whenever another
     ///   advertisement (a `local_arp` /32) keeps the record alive and
@@ -1597,10 +1636,10 @@ struct PendingWalk {
     /// Every prefix the walk visits, fixed when it began: for a `Resync`
     /// or a GC the mirror's, and for a GC also each owed prefix
     /// ([`FibProgrammer::recompute_owed`]) the mirror no longer holds; for
-    /// a `PeerDown` the departed peer's, out of `routes_by_peer`. Commands
-    /// wait for the walk and nothing served between its chunks adds or
-    /// removes a record, so the list stays current: a walk removes
-    /// records only at its own cursor.
+    /// a `PeerDown` the departed peer's (or the whole mirror for the
+    /// unindexed BGP peer). Commands wait for the walk and nothing
+    /// served between its chunks adds or removes a record, so the list
+    /// stays current: a walk removes records only at its own cursor.
     prefixes: Vec<IpPrefix>,
     next: usize,
     started: Instant,
@@ -1621,9 +1660,8 @@ enum WalkKind {
         /// The first failed recompute. The GC still visits every prefix.
         first_err: Option<ProgrammerError>,
     },
-    /// `PeerDown`: the departed peer, whose advertisements leave every
-    /// prefix visited.
-    PeerDown { peer_id: PeerId },
+    /// `PeerDown`: prefixes that lost one or more of the peer's paths.
+    PeerDown { peer_id: PeerId, removed: usize },
 }
 
 /// A snapshot of the mirror as a ledger, ready to write.
@@ -1793,6 +1831,7 @@ impl FibProgrammer {
                 routes_v4: HashMap::new(),
                 routes_v6: HashMap::new(),
                 ecmp_max_local_pref: None,
+                bgp_peer: None,
                 routes_by_peer: HashMap::new(),
                 route_budgets,
                 replay: ReplayState::Complete,
@@ -1847,6 +1886,14 @@ impl FibProgrammer {
         )
     }
 
+    /// Before [`Self::run`], identify the configured BGP listener's
+    /// stable peer across seed, replay and reconnect. Never infer it
+    /// from the first route: a BMP station can also have just one peer.
+    pub fn set_bgp_peer(&mut self, peer: PeerId) {
+        assert!(is_session_peer(peer));
+        self.bgp_peer = Some(peer);
+    }
+
     /// Seed the mirror from a route ledger before serving anything else.
     ///
     /// Same window as [`Self::set_route_sink`], for a stronger reason: the
@@ -1899,8 +1946,7 @@ impl FibProgrammer {
                 "seeded-at-start",
                 "this start seeded the route mirror from its own route ledger",
             ))
-        } else if self.session_event_seen || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
-        {
+        } else if self.session_event_seen || self.has_session_advertisements() {
             Some((
                 "mirror-not-empty",
                 "the route source had already sent this process routes",
@@ -2288,42 +2334,11 @@ impl FibProgrammer {
                 let _ = reply.send(self.session_route_counts());
             }
             Command::HasSessionRoutes { reply } => {
-                // `routes_by_peer` drops a peer's entry when its last
-                // prefix goes, so a present key means live
-                // advertisements. Local-arp peers are the resolver's
-                // synthetic /32s, not any session's.
-                // Surviving advertisement owners are not the whole
-                // answer. A recompute that failed leaves the RECORD —
-                // and so the second tier — holding the departed
-                // session's nexthops, while its `PeerDown` has
-                // already removed that peer's key here (review
-                // finding). Anything owed a repair counts as session
-                // state until the repair lands.
                 let _ = reply.send(self.has_session_routes());
             }
             Command::SessionFamilies { reply } => {
-                // Early-exit per family: O(session peers), not O(routes),
-                // and it stops as soon as both answers are known.
-                let (mut v4, mut v6) = (false, false);
-                for (peer, keys) in &self.routes_by_peer {
-                    if !is_session_peer(*peer) {
-                        continue;
-                    }
-                    for (is_v4, _, _) in keys {
-                        if *is_v4 {
-                            v4 = true;
-                        } else {
-                            v6 = true;
-                        }
-                        if v4 && v6 {
-                            break;
-                        }
-                    }
-                    if v4 && v6 {
-                        break;
-                    }
-                }
-                let _ = reply.send((v4, v6));
+                let [v4, v6] = &self.route_budgets;
+                let _ = reply.send((v4.session_adverts != 0, v6.session_adverts != 0));
             }
             Command::SetCacheEnabled { on } => self.set_cache_enabled(on),
             Command::SetNexthopPin { ip, pin } => self.set_nexthop_pin(ip, pin),
@@ -2366,12 +2381,17 @@ impl FibProgrammer {
         }
     }
 
-    /// Whether the mirror holds route-source state: see
-    /// [`Command::HasSessionRoutes`]'s arm.
+    fn has_session_advertisements(&self) -> bool {
+        self.route_budgets.iter().any(|b| b.session_adverts != 0)
+    }
+
+    /// A failed recompute can leave the departed session's nexthops
+    /// installed after its last advertisement went away. Count that
+    /// debt until the repair lands, even with neither family present.
     fn has_session_routes(&self) -> bool {
         self.replay != ReplayState::Complete
             || !self.recompute_owed.is_empty()
-            || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
+            || self.has_session_advertisements()
     }
 
     // --- Route ledger ---
@@ -2509,10 +2529,6 @@ impl FibProgrammer {
                 seen_this_session: false,
             },
         );
-        self.routes_by_peer
-            .entry(a.peer)
-            .or_default()
-            .insert(prefix_peer_key(&prefix));
         self.unseen_session += 1;
         Ok(true)
     }
@@ -3978,7 +3994,13 @@ impl FibProgrammer {
                 if self.replay == ReplayState::Missed {
                     self.recovery.request();
                 }
-                return self.start_walk(WalkKind::PeerDown { peer_id }, reply);
+                return self.start_walk(
+                    WalkKind::PeerDown {
+                        peer_id,
+                        removed: 0,
+                    },
+                    reply,
+                );
             }
             RouteEvent::Add {
                 peer_id,
@@ -4054,9 +4076,8 @@ impl FibProgrammer {
     // --- Resync, InitiationComplete and PeerDown walks ---
 
     /// Begin a walk, owing `reply` until it is done: over the mirror for a
-    /// `Resync` or a GC, over the departed peer's prefixes for a
-    /// `PeerDown`. A `PeerDown` for a peer with nothing in the mirror is
-    /// answered at once.
+    /// `Resync` or a GC, over the departed peer's prefixes for an
+    /// indexed `PeerDown`, with a mirror walk for the BGP peer.
     ///
     /// The prefixes are copied out up front because a `HashMap` or
     /// `HashSet` walk cannot be resumed across the run loop's passes. That
@@ -4064,7 +4085,20 @@ impl FibProgrammer {
     /// second-tier call, no allocation per prefix.
     fn start_walk(&mut self, kind: WalkKind, reply: oneshot::Sender<Result<(), ProgrammerError>>) {
         let mut prefixes = match &kind {
-            WalkKind::Mark { .. } | WalkKind::Gc { .. } => {
+            WalkKind::PeerDown { peer_id, .. } if Some(*peer_id) != self.bgp_peer => {
+                let Some(keys) = self.routes_by_peer.remove(peer_id) else {
+                    let _ = reply.send(Ok(()));
+                    return;
+                };
+                keys.into_iter().map(peer_key_prefix).collect()
+            }
+            // BGP sends Resync. If a generic caller sends PeerDown for
+            // that peer, visit the mirror in the usual chunks and drain
+            // only matching paths. Keep the unchunked copy keys-only.
+            WalkKind::Mark { .. } | WalkKind::Gc { .. } | WalkKind::PeerDown { .. } => {
+                debug_assert!(self
+                    .bgp_peer
+                    .is_none_or(|p| !self.routes_by_peer.contains_key(&p)));
                 let mut all = Vec::with_capacity(self.routes_v4.len() + self.routes_v6.len());
                 all.extend(
                     self.routes_v4
@@ -4078,15 +4112,6 @@ impl FibProgrammer {
                 );
                 all
             }
-            // The peer's whole index entry goes here rather than prefix by
-            // prefix: `drain_peer_advertisements` leaves it to the caller.
-            WalkKind::PeerDown { peer_id } => match self.routes_by_peer.remove(peer_id) {
-                Some(keys) => keys.into_iter().map(peer_key_prefix).collect(),
-                None => {
-                    let _ = reply.send(Ok(()));
-                    return;
-                }
-            },
         };
         if matches!(kind, WalkKind::Gc { .. }) {
             // Carry forward whatever a previous GC left unreconciled — see
@@ -4128,7 +4153,9 @@ impl FibProgrammer {
                     *removed += gone;
                     *unseen += left;
                 }
-                WalkKind::PeerDown { peer_id } => self.drop_peer_prefix(*peer_id, prefix),
+                WalkKind::PeerDown { peer_id, removed } => {
+                    *removed += usize::from(self.drop_peer_prefix(*peer_id, prefix));
+                }
             }
         }
         w.next = end;
@@ -4211,20 +4238,20 @@ impl FibProgrammer {
     /// Drop every advertisement `peer_id` contributed to `prefix` and
     /// recompute it: torn down when they were its only ones, otherwise
     /// kept, possibly with a narrower nexthop set, for the other peers'.
-    fn drop_peer_prefix(&mut self, peer_id: PeerId, prefix: IpPrefix) {
+    fn drop_peer_prefix(&mut self, peer_id: PeerId, prefix: IpPrefix) -> bool {
         if self.drain_peer_advertisements(peer_id, &prefix) == 0 {
-            return;
+            return false;
         }
         if let Err(e) = self.recompute_fib_entry(prefix) {
-            // Owed, not merely logged. The peer's key left
-            // `routes_by_peer` when the walk began, so once the
-            // recompute fails nothing else records that this prefix
+            // Owed, not merely logged. The advertisements are gone,
+            // so nothing else records that this prefix
             // may still be forwarding over the departed peer's
             // nexthops — and it does, whenever another advertisement
             // (a `local_arp` /32) keeps the record alive and the
             // mirror keeps its pre-failure `nexthop_ips`.
             warn!(?peer_id, ?prefix, error = %e, "recompute after PeerDown failed");
         }
+        true
     }
 
     /// The walk's last chunk is done: its bookkeeping, its log line and
@@ -4289,10 +4316,10 @@ impl FibProgrammer {
             // `Ok` whatever a recompute did: a failed one is owed, and the
             // BMP station asks the mirror rather than this reply whether
             // the wipe left anything.
-            WalkKind::PeerDown { peer_id } => {
+            WalkKind::PeerDown { peer_id, removed } => {
                 info!(
                     ?peer_id,
-                    prefix_count = w.prefixes.len(),
+                    prefix_count = removed,
                     took_ms,
                     "PeerDown: withdrew peer's advertisements"
                 );
@@ -4327,7 +4354,7 @@ impl FibProgrammer {
         } else if nexthops.len() > MAX_ECMP_PATHS {
             Err("advertisement exceeds the supported nexthop width")
         } else {
-            budget.reserve(slots, new_prefix, new_advert, paths)
+            budget.reserve(slots, new_prefix, new_advert.then_some(peer), paths)
         };
         if let Err(reason) = admitted {
             // A replacement confirms the key still exists, even if its new
@@ -4365,13 +4392,20 @@ impl FibProgrammer {
             }
             return Err(ProgrammerError::Admission(reason));
         }
+        // Both seed and live updates insert immediately after admission.
+        // A replacement already owns its prefix, including on replay.
+        if new_advert && Some(peer) != self.bgp_peer {
+            self.routes_by_peer
+                .entry(peer)
+                .or_default()
+                .insert(prefix_peer_key(&prefix));
+        }
         nexthops.shrink_to_fit();
         Ok(nexthops)
     }
 
     /// Insert or replace `advertisements[(peer_id, path_id)]` on
-    /// `prefix`'s record, creating the record if absent. Keeps the
-    /// `routes_by_peer` index in sync. Recompute is the caller's
+    /// `prefix`'s record after admission. Recompute is the caller's
     /// responsibility.
     fn upsert_advertisement(
         &mut self,
@@ -4390,10 +4424,6 @@ impl FibProgrammer {
         };
         let rec = self.upsert_empty_record(prefix);
         let prior = rec.advertisements.insert(key, adv);
-        self.routes_by_peer
-            .entry(peer_id)
-            .or_default()
-            .insert(prefix_peer_key(&prefix));
         self.note_unseen_cleared(peer_id, prior.is_some_and(|p| !p.seen_this_session));
     }
 
@@ -4414,16 +4444,18 @@ impl FibProgrammer {
         let Some(removed) = removed else {
             return false;
         };
-        self.route_budgets[family_index(prefix)].adverts -= 1;
-        self.maybe_clear_peer_index(peer_id, prefix);
+        self.route_budgets[family_index(prefix)].release(peer_id, 1);
+        if Some(peer_id) != self.bgp_peer {
+            self.maybe_clear_peer_index(peer_id, prefix);
+        }
         self.note_unseen_cleared(peer_id, !removed.seen_this_session);
         true
     }
 
     /// Remove every advertisement on `prefix` that originated from
     /// `peer_id`. Returns the number removed. `routes_by_peer`
-    /// cleanup is the caller's responsibility (a `PeerDown` takes the
-    /// peer's whole entry when its walk begins).
+    /// cleanup is the caller's responsibility (a `PeerDown` takes an
+    /// indexed peer's whole entry when its walk begins).
     fn drain_peer_advertisements(&mut self, peer_id: PeerId, prefix: &IpPrefix) -> usize {
         let (drained, unseen) = match self.lookup_mirror_mut(prefix) {
             Some(rec) => {
@@ -4440,7 +4472,7 @@ impl FibProgrammer {
             }
             None => (0, 0),
         };
-        self.route_budgets[family_index(prefix)].adverts -= drained;
+        self.route_budgets[family_index(prefix)].release(peer_id, drained);
         if unseen > 0 && is_session_peer(peer_id) {
             self.unseen_session = self.unseen_session.saturating_sub(unseen as u64);
             self.publish_unconfirmed();
