@@ -8,6 +8,9 @@
 //! `crates/common/src/fib/` (Phase 1 Slice 1C). Concrete impls of
 //! those traits live here.
 
+#[cfg(any(target_os = "linux", test))]
+mod advertisements;
+
 pub mod hash;
 pub mod types;
 

@@ -610,6 +610,42 @@ fn a_successful_spawn_persist_clears_an_earlier_store_failure() {
     );
 }
 
+fn feed_runtime(
+    fake: &Fake,
+    feed: std::sync::Arc<packetframe_vpp_offload::feed::RouteFeed>,
+    dev: String,
+) -> Runtime {
+    let engine = ConvergenceEngine::new(
+        &fake.path,
+        vec![PortAttach {
+            port: dev.clone(),
+            pci_addr: "0002:07:00.1".into(),
+            port_id: 0,
+            num_rx_queues: 1,
+            pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            accept_macs: vec![],
+            mtu: None,
+            vlans: vec![],
+        }],
+        vec![dev],
+        1_000_000,
+        FamilyPolicy::V4Only,
+        packetframe_common::config::Ipv4Prefix {
+            addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
+            prefix_len: 32,
+        },
+    );
+    Runtime::new(
+        engine,
+        Box::new(feed),
+        Box::new(SteeringUnavailable),
+        Box::new(NullStore),
+        Box::new(NoResources),
+        "/usr/bin/vpp",
+        "/tmp/startup.conf",
+    )
+}
+
 /// A route learned **after** convergence reaches VPP.
 ///
 /// The regression this exists for is a silent one. `drain_batch` used to
@@ -640,36 +676,7 @@ fn a_route_learned_after_convergence_still_reaches_vpp() {
     feed.neighbour_resolved(fake_vpp::nh(), MAC, ifindex);
     feed.route_resolved(fake_vpp::v4(0, 1), &[fake_vpp::nh()]);
 
-    let engine = ConvergenceEngine::new(
-        &fake.path,
-        vec![PortAttach {
-            port: dev.clone(),
-            pci_addr: "0002:07:00.1".into(),
-            port_id: 0,
-            num_rx_queues: 1,
-            pf_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-            accept_macs: vec![],
-            mtu: None,
-            vlans: vec![],
-        }],
-        vec![dev],
-        1_000_000,
-        FamilyPolicy::V4Only,
-        packetframe_common::config::Ipv4Prefix {
-            addr: std::net::Ipv4Addr::new(198, 51, 100, 1),
-            prefix_len: 32,
-        },
-    );
-    let rt = Runtime::new(
-        engine,
-        Box::new(feed.clone()),
-        Box::new(SteeringUnavailable),
-        Box::new(NullStore),
-        Box::new(NoResources),
-        "/usr/bin/vpp",
-        "/tmp/startup.conf",
-    );
-
+    let rt = feed_runtime(&fake, feed.clone(), dev);
     let mut d = Driver::new();
     let t0 = Instant::now();
     {
@@ -737,6 +744,66 @@ fn a_route_learned_after_convergence_still_reaches_vpp() {
         "and the module stayed Ready — a live delta is ordinary work, \
          not a reason to resync, unsteer, or re-verify"
     );
+}
+
+/// Each pull exactly fits one engine drain. Both the unchanged pass
+/// (no writes) and the replacements must keep the service awake until
+/// the feed, too, is empty.
+#[test]
+fn full_feed_batches_keep_draining_even_when_the_engine_goes_idle() {
+    use packetframe_common::fib::ResolvedRouteSink as _;
+    use packetframe_vpp_offload::engine::DRAIN_BATCH;
+    use packetframe_vpp_offload::feed::RouteFeed;
+    use std::sync::Arc;
+
+    let (ifindex, dev) = local_interface();
+    let fake = Fake::start("feed-burst");
+    let feed = Arc::new(RouteFeed::new());
+    let other = "192.0.2.2".parse().unwrap();
+    feed.neighbour_resolved(fake_vpp::nh(), MAC, ifindex);
+    feed.neighbour_resolved(other, MAC, ifindex);
+    let table = first_steer_hold::table(2 * DRAIN_BATCH);
+    for p in &table {
+        feed.route_resolved(*p, &[fake_vpp::nh()]);
+    }
+    let rt = feed_runtime(&fake, feed.clone(), dev);
+    first_steer_hold::handshake(&rt);
+    let (mut obs, mut fx) = rt.views();
+    let mut d = Driver::new();
+    let t0 = Instant::now();
+    d.inject(t0, Event::Adopted { steered: false }, &mut fx);
+    let (mut now, _) = run_until(&mut d, &rt, t0, |d| d.state() == State::Ready);
+    let _ = fake.drain_events();
+
+    for replace in [false, true] {
+        if replace {
+            for p in &table {
+                feed.route_resolved(*p, &[other]);
+            }
+        } else {
+            feed.requeue_via(&[fake_vpp::nh()]);
+        }
+        assert_eq!(feed.backlog(), table.len() as u64);
+        for left in [DRAIN_BATCH, 0] {
+            let t = d.tick(now, &mut obs, &mut fx);
+            now += Duration::from_millis(1);
+            let status = rt.status();
+            assert_eq!(status.source_backlog, left as u64);
+            assert_eq!(status.pending_ops, 0);
+            assert_eq!(status.counts.installed, table.len() as u64);
+            assert_eq!(d.state(), State::Ready);
+            assert_eq!(t.sleep == Some(Duration::ZERO), left > 0, "{t:?}");
+            let writes = fake
+                .drain_events()
+                .into_iter()
+                .filter(|e| matches!(e, fake_vpp::Event::Route(_)))
+                .count();
+            assert_eq!(writes, if replace { DRAIN_BATCH } else { 0 });
+        }
+        let idle = d.tick(now, &mut obs, &mut fx);
+        assert_ne!(idle.sleep, Some(Duration::ZERO));
+        now += Duration::from_millis(1);
+    }
 }
 
 /// A real (ifindex, name) pair from this host.
@@ -3757,6 +3824,43 @@ fn a_fresh_convergence_holds_verify_until_the_authority_confirms_the_table() {
         "no teardown anywhere in the whole convergence: {events:?}"
     );
     assert_eq!(rt.status().counts.installed, 5);
+}
+
+#[test]
+fn a_fresh_hold_drains_a_feed_burst_but_waits_when_progress_stops() {
+    use first_steer_hold::{handshake, table, Reload, Shared};
+    use packetframe_common::fib::TableCompleteness;
+    use packetframe_vpp_offload::engine::DRAIN_BATCH;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let fake = Fake::start("fresh-burst");
+    let reload = Reload::new(Vec::new());
+    let rt = runtime_with_source(&fake, Box::new(Shared(reload.clone())));
+    rt.require_table_complete(Arc::new(TableCompleteness::new()));
+    handshake(&rt);
+    let (mut obs, mut fx) = rt.views();
+    let mut d = Driver::new();
+    let now = Instant::now();
+    d.inject(now, Event::Adopted { steered: false }, &mut fx);
+    reload.announce(table(DRAIN_BATCH + 1));
+    reload.allow.store(DRAIN_BATCH, Ordering::SeqCst);
+
+    let first = d.tick(now, &mut obs, &mut fx);
+    assert_eq!(rt.status().source_backlog, 1);
+    assert_eq!(first.sleep, Some(Duration::ZERO));
+    assert_eq!(d.state(), State::Syncing);
+
+    let stalled = d.tick(now + Duration::from_millis(1), &mut obs, &mut fx);
+    assert_eq!(rt.status().source_backlog, 1);
+    assert_ne!(stalled.sleep, Some(Duration::ZERO));
+    assert_eq!(d.state(), State::Syncing);
+
+    reload.allow.store(1, Ordering::SeqCst);
+    let held = d.tick(now + Duration::from_millis(2), &mut obs, &mut fx);
+    assert_eq!(rt.status().source_backlog, 0);
+    assert_ne!(held.sleep, Some(Duration::ZERO));
+    assert_eq!(d.state(), State::Syncing, "still waiting for the authority");
 }
 
 /// The two release conditions are AND, and the verdict backstop holds
@@ -8621,6 +8725,9 @@ fn measure_steered_seeded_release_at_full_table() {
         }
         fn drain_batch(&mut self, now: Instant) -> Result<Drain, StepError> {
             self.timed("drain_batch", |o| o.drain_batch(now))
+        }
+        fn feed_batch_ready(&self) -> bool {
+            self.inner.feed_batch_ready()
         }
         fn last_drain_took(&self) -> Duration {
             self.inner.last_drain_took()

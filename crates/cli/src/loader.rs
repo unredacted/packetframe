@@ -225,17 +225,14 @@ fn run_with(config: Config, config_path: &Path) -> Result<(), RunError> {
 
     // Pins a gone daemon left behind are cleared as `detach --keep-vpp`
     // would, after the breaker check above (a trip stays sticky) and
-    // before the trial attach below, which would meet the old programs.
+    // before loading the modules, which would meet the old programs.
     #[cfg(all(target_os = "linux", feature = "fast-path"))]
     clear_pins_of_a_gone_daemon(&config, config_path).map_err(RunError::Startup)?;
 
-    // Feasibility gate: refuse to attach if any required capability is
-    // missing. The per-interface trial-attach probe (§2.3) runs here
-    // too, if a specific iface can't receive an XDP program at all,
-    // the user finds out before we try to actually attach.
-    let attach_ifaces = crate::feasibility::attach_ifaces_from_config(&config);
+    // Keep the required kernel probes. Only `feasibility --config` does
+    // advisory XDP trials: each loads the full object and can bounce a
+    // link. The module's real attach determines the effective mode.
     let report = run_probes(&config.global.bpffs_root);
-    let iface_report = trial_attach_probes(&attach_ifaces);
     if !report.passed {
         let fails: Vec<&str> = report
             .capabilities
@@ -247,9 +244,6 @@ fn run_with(config: Config, config_path: &Path) -> Result<(), RunError> {
             "required kernel capabilities missing: {}",
             fails.join(", ")
         )));
-    }
-    for (iface, verdict) in &iface_report {
-        tracing::info!(iface, %verdict, "per-interface trial attach");
     }
 
     // Dispatch to platform-specific runner. On non-Linux we'd have
@@ -647,6 +641,10 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
         crate::feasibility::neigh_snoop_ix_nets_from_config(&config),
     ));
 
+    // The sampler needs the full ring even without an ASN source or
+    // IPFIX collector. Only the loader sees both module sections.
+    let has_flow_export = config.modules.iter().any(|m| m.name == "flow-export");
+
     // Origin ASes for flow export's IPFIX records, published by the
     // FibProgrammer: built when flow export runs and fast-path learns
     // routes from BGP or BMP. With or without an IPFIX collector yet,
@@ -654,9 +652,8 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
     // programmer fills the table only as it programs routes: one built
     // later would stay empty until each route changed.
     #[cfg(feature = "flow-export")]
-    let asn_table = (config.modules.iter().any(|m| m.name == "flow-export")
-        && config.has_asn_source())
-    .then(|| std::sync::Arc::new(packetframe_common::fib::asn::AsnTable::new()));
+    let asn_table = (has_flow_export && config.has_asn_source())
+        .then(|| std::sync::Arc::new(packetframe_common::fib::asn::AsnTable::new()));
 
     // How complete the route mirror is, published by the fast-path's
     // integrity checker and read by vpp-offload before it diverts
@@ -693,8 +690,8 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
     for section in &config.modules {
         match section.name.as_str() {
             "fast-path" => {
-                #[allow(unused_mut)]
                 let mut m = FastPathModule::new();
+                m.set_flow_export_configured(has_flow_export);
                 #[cfg(feature = "neigh-snoop")]
                 if !ix_ifaces.is_empty() {
                     m.set_ix_mode_ifaces(ix_ifaces.clone());
@@ -749,7 +746,7 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
                     m.set_feed_session(h.clone());
                 }
                 #[cfg(feature = "flow-export")]
-                if config.modules.iter().any(|s| s.name == "flow-export") {
+                if has_flow_export {
                     vpp_sampler_ports = Some(m.sampler_for_flow_export());
                 }
                 modules.push((section.name.clone(), Box::new(m) as Box<dyn Module>));
@@ -4255,36 +4252,6 @@ fn print_fib_status(bpffs_root: &Path) {
         "  FIB_V4 / FIB_V6 occupancy:  not shown (LpmTrie walk is O(N); \
          infer from fib_hit / fib_miss counters below)"
     );
-}
-
-#[cfg(all(target_os = "linux", feature = "fast-path"))]
-fn trial_attach_probes(ifaces: &[String]) -> Vec<(String, String)> {
-    use packetframe_fast_path::{trial_attach_native, TrialResult};
-    ifaces
-        .iter()
-        .map(|iface| {
-            let r = trial_attach_native(iface);
-            let verdict = match r {
-                TrialResult::NativeOk => "native OK".to_string(),
-                TrialResult::GenericOnly { .. } => "native failed, generic OK".to_string(),
-                TrialResult::Neither {
-                    native_error,
-                    generic_error,
-                } => {
-                    format!("native+generic both failed: {native_error}; {generic_error}")
-                }
-                TrialResult::NoSuchInterface(e) => format!("no such interface: {e}"),
-                TrialResult::LoadFailed(e) => format!("load failed: {e}"),
-                TrialResult::NoBpfBinary => "no BPF ELF embedded".to_string(),
-            };
-            (iface.clone(), verdict)
-        })
-        .collect()
-}
-
-#[cfg(not(all(target_os = "linux", feature = "fast-path")))]
-fn trial_attach_probes(_ifaces: &[String]) -> Vec<(String, String)> {
-    Vec::new()
 }
 
 #[cfg(all(test, feature = "vpp-offload"))]

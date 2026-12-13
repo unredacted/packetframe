@@ -55,13 +55,13 @@ use network_types::{
 };
 
 use crate::datapath::{
-    bump_match_subset, decrement_ipv4_ttl, decrement_ipv6_hop_limit, icmpv6_type,
-    is_link_local_v4, is_link_local_v6, mss_clamp_tcp, tcp_syn_flag_set,
+    allow_v4, allow_v6, bump_match_subset, decrement_ipv4_ttl, decrement_ipv6_hop_limit,
+    icmpv6_type, is_link_local_v4, is_link_local_v6, mss_clamp_tcp, tcp_syn_flag_set,
 };
 use crate::maps::{
-    bump, stats_base, StatIdx, StatsPtr, ALLOW_V4, ALLOW_V6, BLOCK_V4, BLOCK_V6, CFG,
-    FP_CFG_FLAG_BLOCK_PRESENT, FP_CFG_FLAG_MSS_CLAMP_PRESENT, FP_CFG_FLAG_PACKETFRAME_FIB,
-    FP_CFG_FLAG_VLAN_PRESENT, MUTATION_CTX, TC_MUTATION_PROGS, TC_REDIRECT_TARGETS, VLAN_RESOLVE,
+    bump, stats_base, StatIdx, StatsPtr, BLOCK_V4, BLOCK_V6, CFG, FP_CFG_FLAG_BLOCK_PRESENT,
+    FP_CFG_FLAG_MSS_CLAMP_PRESENT, FP_CFG_FLAG_PACKETFRAME_FIB, FP_CFG_FLAG_VLAN_PRESENT,
+    MUTATION_CTX, TC_MUTATION_PROGS, TC_REDIRECT_TARGETS, VLAN_RESOLVE,
 };
 use crate::{
     fib, sample, ICMPV6_ND_TYPE_MAX, ICMPV6_ND_TYPE_MIN, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP,
@@ -262,17 +262,16 @@ fn tc_handle_ipv4(
     let dst_bytes = unsafe { (*ip).dst_addr };
     let proto = unsafe { (*ip).proto };
 
-    let src_key = Key::new(32, src_bytes);
-    let dst_key = Key::new(32, dst_bytes);
-    let src_hit = ALLOW_V4.get(&src_key).is_some();
-    let dst_hit = ALLOW_V4.get(&dst_key).is_some();
+    let (src_hit, dst_hit) = allow_v4(src_bytes, dst_bytes);
     if !(src_hit || dst_hit) {
         return Ok(TC_ACT_OK as i32);
     }
     bump(stats, StatIdx::MatchedV4);
     bump_match_subset(stats, src_hit, dst_hit);
 
-    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V4.get(&dst_key).is_some() {
+    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0
+        && BLOCK_V4.get(&Key::new(32, dst_bytes)).is_some()
+    {
         bump(stats, StatIdx::BogonDropped);
         return Ok(TC_ACT_SHOT as i32);
     }
@@ -356,17 +355,16 @@ fn tc_handle_ipv6(
 
     let src_bytes = unsafe { (*ip).src_addr };
     let dst_bytes = unsafe { (*ip).dst_addr };
-    let src_key = Key::new(128, src_bytes);
-    let dst_key = Key::new(128, dst_bytes);
-    let src_hit = ALLOW_V6.get(&src_key).is_some();
-    let dst_hit = ALLOW_V6.get(&dst_key).is_some();
+    let (src_hit, dst_hit) = allow_v6(src_bytes, dst_bytes);
     if !(src_hit || dst_hit) {
         return Ok(TC_ACT_OK as i32);
     }
     bump(stats, StatIdx::MatchedV6);
     bump_match_subset(stats, src_hit, dst_hit);
 
-    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V6.get(&dst_key).is_some() {
+    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0
+        && BLOCK_V6.get(&Key::new(128, dst_bytes)).is_some()
+    {
         bump(stats, StatIdx::BogonDropped);
         return Ok(TC_ACT_SHOT as i32);
     }

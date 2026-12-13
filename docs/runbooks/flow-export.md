@@ -40,6 +40,10 @@ Telemetry never affects forwarding. A failure to start degrades the
 module and leaves the rest running. Every later failure is a status
 row. Stopping the module stops every sampler.
 
+Fast-path allocates the full 16 MiB `SAMPLES` ring whenever the config
+includes `module flow-export`. Without that section the ring stays pinned
+with one page of data capacity. Adding the module requires a restart.
+
 ## Config in one screen
 
 ```

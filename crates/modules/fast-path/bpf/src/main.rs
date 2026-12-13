@@ -29,6 +29,7 @@ use network_types::{
     ip::{IpProto, Ipv4Hdr, Ipv6Hdr},
 };
 
+mod allow;
 mod datapath;
 mod fib;
 mod finalize;
@@ -37,14 +38,14 @@ mod sample;
 mod tc;
 
 use datapath::{
-    bump_match_subset, bytes_to_u32x4, decrement_ipv4_ttl, decrement_ipv6_hop_limit, icmpv6_type,
-    is_link_local_v4, is_link_local_v6, l4_ports,
+    allow_v4, allow_v6, bump_match_subset, bytes_to_u32x4, decrement_ipv4_ttl,
+    decrement_ipv6_hop_limit, icmpv6_type, is_link_local_v4, is_link_local_v6, l4_ports,
 };
 use maps::{
-    bump, stats_base, RxMacKey, StatIdx, StatsPtr, ALLOW_V4, ALLOW_V6, BLOCK_V4, BLOCK_V6, CFG,
-    FIB_LOOKUP_SCRATCH, FP_CFG_FLAG_BLOCK_PRESENT, FP_CFG_FLAG_COMPARE_MODE,
-    FP_CFG_FLAG_HEAD_SHIFT_128, FP_CFG_FLAG_PACKETFRAME_FIB, FP_CFG_FLAG_VLAN_PRESENT,
-    MUTATION_CTX, MUTATION_PROGS, REDIRECT_DEVMAP, RX_MACS, VLAN_RESOLVE,
+    bump, stats_base, RxMacKey, StatIdx, StatsPtr, BLOCK_V4, BLOCK_V6, CFG, FIB_LOOKUP_SCRATCH,
+    FP_CFG_FLAG_BLOCK_PRESENT, FP_CFG_FLAG_COMPARE_MODE, FP_CFG_FLAG_HEAD_SHIFT_128,
+    FP_CFG_FLAG_PACKETFRAME_FIB, FP_CFG_FLAG_VLAN_PRESENT, MUTATION_CTX, MUTATION_PROGS,
+    REDIRECT_DEVMAP, RX_MACS, VLAN_RESOLVE,
 };
 
 const AF_INET: u8 = 2;
@@ -287,10 +288,7 @@ fn handle_ipv4(
     let dst_bytes = unsafe { (*ip).dst_addr };
     let proto = unsafe { (*ip).proto };
 
-    let src_key = Key::new(32, src_bytes);
-    let dst_key = Key::new(32, dst_bytes);
-    let src_hit = ALLOW_V4.get(&src_key).is_some();
-    let dst_hit = ALLOW_V4.get(&dst_key).is_some();
+    let (src_hit, dst_hit) = allow_v4(src_bytes, dst_bytes);
 
     if !(src_hit || dst_hit) {
         return Ok(xdp_action::XDP_PASS);
@@ -322,7 +320,9 @@ fn handle_ipv4(
     // Gated on BLOCK_PRESENT: with no `block-prefix` configured the
     // trie is empty and can never hit, so skipping the lookup is
     // semantics-free and saves one LPM helper call per matched packet.
-    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V4.get(&dst_key).is_some() {
+    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0
+        && BLOCK_V4.get(&Key::new(32, dst_bytes)).is_some()
+    {
         bump(stats, StatIdx::BogonDropped);
         return Ok(xdp_action::XDP_DROP);
     }
@@ -524,10 +524,7 @@ fn handle_ipv6(
     let src_bytes = unsafe { (*ip).src_addr };
     let dst_bytes = unsafe { (*ip).dst_addr };
 
-    let src_key = Key::new(128, src_bytes);
-    let dst_key = Key::new(128, dst_bytes);
-    let src_hit = ALLOW_V6.get(&src_key).is_some();
-    let dst_hit = ALLOW_V6.get(&dst_key).is_some();
+    let (src_hit, dst_hit) = allow_v6(src_bytes, dst_bytes);
 
     if !(src_hit || dst_hit) {
         return Ok(xdp_action::XDP_PASS);
@@ -544,7 +541,9 @@ fn handle_ipv6(
 
     // v0.2.1 issue #33: bogon block (IPv6 side). Gated on
     // BLOCK_PRESENT, see handle_ipv4.
-    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0 && BLOCK_V6.get(&dst_key).is_some() {
+    if cfg_flags & FP_CFG_FLAG_BLOCK_PRESENT != 0
+        && BLOCK_V6.get(&Key::new(128, dst_bytes)).is_some()
+    {
         bump(stats, StatIdx::BogonDropped);
         return Ok(xdp_action::XDP_DROP);
     }

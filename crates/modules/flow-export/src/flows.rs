@@ -332,12 +332,8 @@ impl FlowCache {
     fn switch(&mut self, domain: Domain, rate: u32) {
         let cap = self.queue_cap();
         let d = self.domains.entry(domain).or_default();
-        let keys: Vec<Key> = d.by_start.values().cloned().collect();
-        for k in keys {
-            if Self::export(d, &k, d.rate, &mut self.counts, cap) {
-                self.counts.flushed += 1;
-            }
-        }
+        let flushed = Self::export_all(d, &mut self.counts, cap);
+        self.counts.flushed += flushed;
         d.out.push_back(Export::Rate(rate));
         d.rate = rate;
     }
@@ -385,7 +381,7 @@ impl FlowCache {
         // brought down by `expire`, a budget at a time.
         if d.flows.len() >= entries {
             if let Some(oldest) = d.by_start.first_key_value().map(|(_, v)| v.clone()) {
-                if Self::export(d, &oldest, d.rate, &mut self.counts, cap) {
+                if Self::export(d, &oldest, &mut self.counts, cap) {
                     self.counts.evicted_full += 1;
                 }
             }
@@ -410,12 +406,30 @@ impl FlowCache {
     /// Remove a flow and queue its record, if the queue has room: whether
     /// it did. A record with no room is counted dropped, and the caller
     /// counts only what was queued, so no record reads as both.
-    fn export(d: &mut DomainCache, key: &Key, rate: u32, counts: &mut Counts, cap: usize) -> bool {
+    fn export(d: &mut DomainCache, key: &Key, counts: &mut Counts, cap: usize) -> bool {
         let Some(f) = d.flows.remove(key) else {
             return false;
         };
         d.by_start.remove(&(f.start_ms, f.id));
         d.by_last.remove(&(f.last_ms, f.id));
+        Self::queue(d, key, f, counts, cap)
+    }
+
+    /// Empty one domain in (start time, flow id) order, returning the
+    /// number queued. No timeout survives, so release the idle index
+    /// before growing the queue and consume the start index directly.
+    fn export_all(d: &mut DomainCache, counts: &mut Counts, cap: usize) -> u64 {
+        let before = d.out.len();
+        d.by_last.clear();
+        for key in std::mem::take(&mut d.by_start).into_values() {
+            if let Some(f) = d.flows.remove(&key) {
+                Self::queue(d, &key, f, counts, cap);
+            }
+        }
+        (d.out.len() - before) as u64
+    }
+
+    fn queue(d: &mut DomainCache, key: &Key, f: Flow, counts: &mut Counts, cap: usize) -> bool {
         if d.out.len() >= cap {
             counts.queue_dropped += 1;
             return false;
@@ -434,20 +448,15 @@ impl FlowCache {
             octets: f.octets,
             start_ms: f.start_wall_ms,
             end_ms: f.end_wall_ms,
-            sampling_interval: rate,
+            sampling_interval: d.rate,
         }));
         true
     }
 
     /// Export every flow, timed out or not: the export is stopping.
     pub fn drain(&mut self) {
-        let cap = usize::MAX;
         for d in self.domains.values_mut() {
-            let keys: Vec<Key> = d.by_start.values().cloned().collect();
-            let rate = d.rate;
-            for k in keys {
-                Self::export(d, &k, rate, &mut self.counts, cap);
-            }
+            Self::export_all(d, &mut self.counts, usize::MAX);
         }
     }
 
@@ -473,8 +482,7 @@ impl FlowCache {
                 let Some(oldest) = d.by_start.first_key_value().map(|(_, v)| v.clone()) else {
                     break;
                 };
-                let rate = d.rate;
-                if Self::export(d, &oldest, rate, &mut self.counts, cap) {
+                if Self::export(d, &oldest, &mut self.counts, cap) {
                     self.counts.evicted_full += 1;
                 }
                 left -= 1;
@@ -495,8 +503,7 @@ impl FlowCache {
                     (None, Some(k)) => (k, false),
                     (None, None) => break,
                 };
-                let rate = d.rate;
-                if Self::export(d, &key, rate, &mut self.counts, cap) {
+                if Self::export(d, &key, &mut self.counts, cap) {
                     if idle {
                         self.counts.expired_inactive += 1;
                     } else {
@@ -740,6 +747,75 @@ mod tests {
         assert_eq!(c.rate(Domain::FastPath), 100);
         // VPP's domain is its own.
         assert_eq!(c.rate(Domain::Vpp), 0);
+    }
+
+    #[test]
+    fn a_rate_change_fills_the_remaining_queue_in_start_order() {
+        let mut c = FlowCache::new(Limits {
+            entries: 3,
+            ..Limits::default()
+        });
+        let domain = Domain::FastPath;
+        // The initial rate and three evictions leave room for two records.
+        let batch: Vec<_> = (1..=6).map(|p| sampled(p, 1000)).collect();
+        ingest(&mut c, domain, &batch, at(10));
+        // The last flow started first. Of the two tied at 10, the older
+        // id wins even though its last packet was later.
+        ingest(&mut c, domain, &[sampled(6, 1000)], at(5));
+        ingest(&mut c, domain, &[sampled(4, 1000)], at(20));
+        ingest(&mut c, domain, &[sampled(4, 100)], at(1000));
+
+        let out = c.take(domain, 10);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0], Export::Rate(1000));
+        let old = records(&out);
+        assert_eq!(
+            old.iter().map(|r| r.dst_port).collect::<Vec<_>>(),
+            [1, 2, 3, 6, 4]
+        );
+        assert!(old.iter().all(|r| r.sampling_interval == 1000));
+        assert_eq!((old[3].packets, old[4].octets), (2, 2000));
+        assert_eq!(out[6], Export::Rate(100), "the marker still goes last");
+        assert_eq!(c.counts.evicted_full, 3);
+        assert_eq!((c.counts.flushed, c.counts.queue_dropped), (2, 1));
+
+        // No old timeout may expire the new flow with the same key.
+        c.expire(at(15_999), 10);
+        assert_eq!(c.active(), 1);
+        c.expire(at(16_000), 1);
+        assert_eq!(c.counts.expired_inactive, 1);
+        assert_eq!(records(&c.take(domain, 10))[0].sampling_interval, 100);
+    }
+
+    #[test]
+    fn stopping_appends_every_active_flow_even_to_a_full_queue() {
+        let mut c = FlowCache::new(Limits {
+            entries: 2,
+            ..Limits::default()
+        });
+        let domains = [(Domain::FastPath, 1000), (Domain::Vpp, 100)];
+        for (domain, rate) in domains {
+            let batch: Vec<_> = (1..=5).map(|p| sampled(p, rate)).collect();
+            ingest(&mut c, domain, &batch, at(10));
+            ingest(&mut c, domain, &[sampled(5, rate)], at(5));
+        }
+        c.drain();
+        c.drain();
+        assert_eq!(c.active(), 0);
+        assert_eq!((c.counts.flushed, c.counts.queue_dropped), (0, 0));
+        for (domain, rate) in domains {
+            let out = c.take(domain, 10);
+            assert_eq!(out.len(), 6);
+            assert_eq!(out[0], Export::Rate(rate));
+            let flows = records(&out);
+            assert_eq!(
+                flows.iter().map(|r| r.dst_port).collect::<Vec<_>>(),
+                [1, 2, 3, 5, 4]
+            );
+            assert!(flows.iter().all(|r| r.sampling_interval == rate));
+            assert!(c.domains[&domain].by_start.is_empty());
+            assert!(c.domains[&domain].by_last.is_empty());
+        }
     }
 
     #[test]

@@ -2819,6 +2819,7 @@ pub struct Runtime {
 /// The `Observe` half. See the module docs for why this is a view.
 pub struct ObserveView {
     core: Rc<RefCell<Core>>,
+    feed_batch_ready: bool,
 }
 
 /// The `Effects` half.
@@ -3604,6 +3605,7 @@ impl Runtime {
         (
             ObserveView {
                 core: Rc::clone(&self.core),
+                feed_batch_ready: false,
             },
             EffectsView {
                 core: Rc::clone(&self.core),
@@ -6372,6 +6374,7 @@ impl Observe for ObserveView {
         // see `Observe::last_drain_took`. Around the WHOLE call, because
         // the call that blocks longest (an adopted dump) is inside it.
         let started = std::time::Instant::now();
+        self.feed_batch_ready = false;
         let r = self.drain_once(now, started);
         let mut c = self.core.borrow_mut();
         c.last_drain_took = started.elapsed();
@@ -6381,6 +6384,10 @@ impl Observe for ObserveView {
         }
         c.log_unresolvable(now);
         r
+    }
+
+    fn feed_batch_ready(&self) -> bool {
+        self.feed_batch_ready
     }
 
     fn poll_reverify(&mut self, now: std::time::Instant) {
@@ -6992,16 +6999,19 @@ impl ObserveView {
         // `?`-equivalent: a failed neighbour programming must not be
         // followed by a route drain that installs paths through the
         // adjacency that just failed to land.
-        let r = match engine.apply_changes(source.as_ref(), DELTA_BATCH) {
-            Err(e) => Err(e),
-            Ok(_) => engine.drain_batch().map(|(done, _stats)| {
+        let applied = engine.apply_changes(source.as_ref(), DELTA_BATCH);
+        // Count consumed changes, including unchanged paths that need no
+        // write. A trickle arriving behind each pull should stay paced.
+        let full_batch = matches!(&applied, Ok(n) if *n >= DELTA_BATCH as u64);
+        let r = applied
+            .and_then(|_| engine.drain_batch())
+            .map(|(done, _stats)| {
                 if done {
                     crate::driver::Drain::Idle
                 } else {
                     crate::driver::Drain::More
                 }
-            }),
-        };
+            });
         // Every re-queued route of a moved neighbour has gone out once the
         // drain is idle with nothing left in the source: only now does
         // the old adjacency stop carrying traffic, so only now is it
@@ -7055,9 +7065,12 @@ impl ObserveView {
         // mirror, and VPP has to hold all of it before verify samples it.
         let mut release_hold = false;
         if let Ok(d) = &r {
-            let loading = *d == crate::driver::Drain::More
-                || (*d == crate::driver::Drain::Idle && source.backlog() > 0);
-            if loading {
+            // The engine can empty a whole pull in one pass. Keep its
+            // idle proof and the hold/release decisions below independent
+            // of the request to pull again.
+            let feed_pending = *d == crate::driver::Drain::Idle && source.backlog() > 0;
+            self.feed_batch_ready = full_batch && feed_pending;
+            if *d == crate::driver::Drain::More || feed_pending {
                 *load_progress = Some(std::time::Instant::now());
             }
         }
@@ -7129,10 +7142,9 @@ impl ObserveView {
                     .as_ref()
                     .and_then(|h| h.latest_verdict().0)
                     .map_or(0, |rep| rep.authority_routes);
-                // IPv6 still loading behind a drained IPv4 is progress, and
-                // asked for at once: `AwaitingSource` would leave it to one
-                // batch a tick while the authority is waited on.
-                if v4_drained {
+                // Keep sending queued IPv6 while waiting for the authority.
+                // If only the feed has work, its own progress paces the pull.
+                if v4_drained && !idle {
                     return Ok(crate::driver::Drain::More);
                 }
                 return Ok(crate::driver::Drain::AwaitingSource { have, want });
