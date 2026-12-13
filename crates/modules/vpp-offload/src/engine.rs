@@ -48,7 +48,7 @@ use crate::fib_sync::{
     ResolvedPath, DEFAULT_WINDOW,
 };
 use crate::fib_sync::{from_prefix, to_address};
-use crate::sink::{Capacity, NexthopMap, PendingMap, RouteLedger, SinkCounts};
+use crate::sink::{Capacity, NexthopMap, PathSetId, PendingMap, RouteLedger, SinkCounts};
 use crate::status::PortLink;
 use crate::verify::{verify_paths, VerifyOutcome, DEFAULT_SAMPLE};
 use crate::vpp_api::generated::{
@@ -628,6 +628,39 @@ pub struct Disturbance {
     pub additions: u64,
 }
 
+/// Desired path IDs for one route loop. Placement, port indices and the
+/// ledger are stable after the batch's neighbours land and within one
+/// resync slice. Never carry these IDs across either boundary.
+#[derive(Default)]
+struct BatchPaths {
+    // Exact scoped input, including order and repeats: the wire cap
+    // applies to resolved paths BEFORE the ledger sorts and deduplicates.
+    ids: std::collections::HashMap<Box<[IpAddr]>, Option<PathSetId>>,
+}
+
+impl BatchPaths {
+    // Bound both the number and size of owned keys. Once a batch has
+    // this many distinct lists, stop paying even for hash lookups.
+    const MAX_SETS: usize = 256;
+    const MAX_HOPS: usize = 16;
+
+    fn lookup(
+        &mut self,
+        nexthops: &[IpAddr],
+        compute: impl FnOnce() -> Option<PathSetId>,
+    ) -> Option<PathSetId> {
+        if self.ids.len() >= Self::MAX_SETS || nexthops.len() > Self::MAX_HOPS {
+            return compute();
+        }
+        if let Some(&id) = self.ids.get(nexthops) {
+            return id;
+        }
+        let id = compute();
+        self.ids.insert(nexthops.into(), id);
+        id
+    }
+}
+
 /// One op a resync walk owes the pending map.
 enum WalkOp {
     /// An older intent for a prefix VPP already holds as the walk found
@@ -699,8 +732,8 @@ pub struct ResyncWalk {
     stage: WalkStage,
     plan: ResyncPlan,
     /// The source's prefixes this walk has visited, so the ledger half can
-    /// withdraw everything else.
-    seen: HashSet<IpPrefix>,
+    /// withdraw everything else. Absent only on a pristine immediate load.
+    seen: Option<HashSet<IpPrefix>>,
     ops: WalkOps,
     /// What the walk rebuilds of the engine's own view, kept here between
     /// slices and swapped in while one runs ([`Rebuilt`]).
@@ -4942,6 +4975,7 @@ impl ConvergenceEngine {
         self.fib_match_budget = FIB_MATCH_BUDGET_DELTA;
         self.fib_match_spent = Duration::ZERO;
         self.fib_match_halted = None;
+        let mut paths = BatchPaths::default();
         for (prefix, nhs) in changes.routes {
             // The delta door's half of the route family filter (see
             // `begin_resync`): never queued, so never pending.
@@ -4978,13 +5012,17 @@ impl ConvergenceEngine {
                         // loss hands back every route through it, and the
                         // ones VPP never stopped holding cost this check,
                         // not an API call each.
-                        Some(scoped) if self.installed_unchanged(prefix, &scoped) => {
+                        Some(scoped) if self.installed_unchanged(prefix, &scoped, &mut paths) => {
                             self.link_local_refused.remove(&prefix);
                             self.pending.discard(prefix);
                         }
                         Some(scoped) => {
                             self.link_local_refused.remove(&prefix);
-                            self.pending.upsert(prefix, scoped.into_owned());
+                            let hops = match scoped {
+                                std::borrow::Cow::Borrowed(_) => v,
+                                std::borrow::Cow::Owned(global) => global,
+                            };
+                            self.pending.upsert(prefix, hops);
                         }
                         // Only link-local next hops: refused, and withdrawn
                         // in case an earlier update installed it.
@@ -5221,15 +5259,18 @@ impl ConvergenceEngine {
             }
             self.nexthops.set_device(nh, dev);
         }
+        // A fresh, synchronous walk can only add its own upserts. There
+        // is no ledger to diff and no older work for retain to prune.
+        // Held walks can yield to the caller, so always keep their diff.
+        let pristine = matches!(ops, WalkOps::Pending)
+            && self.ledger.is_empty()
+            && self.pending.is_empty()
+            && self.pending.withheld_len() == 0
+            && self.pending.rejected_len() == 0;
         let walk = ResyncWalk {
             stage: WalkStage::Source(None),
             plan: ResyncPlan::default(),
-            // The source's prefix set, so withdrawals are everything the
-            // ledger holds that is not in it. ~50 MB transient at full
-            // table, which is the unavoidable cost of a correct diff — the
-            // alternative is an add-only resync that black-holes withdrawn
-            // routes.
-            seen: HashSet::with_capacity(1 << 20),
+            seen: (!pristine).then(|| HashSet::with_capacity(1 << 20)),
             ops,
             // Rebuilt from this walk, so a prefix the mirror dropped while
             // we were not looking leaves the count too.
@@ -5274,13 +5315,11 @@ impl ConvergenceEngine {
             }
             match walk.stage {
                 WalkStage::Source(after) => {
-                    let ResyncWalk {
-                        plan, seen, ops, ..
-                    } = &mut walk;
+                    let mut paths = BatchPaths::default();
                     let mut visited = 0usize;
                     let next = src.for_each_route_from(after, left, &mut |prefix, nexthops| {
                         visited += 1;
-                        self.walk_route(plan, seen, ops, prefix, nexthops);
+                        self.walk_route(&mut walk, &mut paths, prefix, nexthops);
                     });
                     left = left.saturating_sub(visited);
                     walk.stage = match next {
@@ -5289,10 +5328,13 @@ impl ConvergenceEngine {
                     };
                 }
                 WalkStage::Ledger(after) => {
+                    let Some(seen) = &walk.seen else {
+                        break true;
+                    };
                     let prefixes = self.ledger.known_prefixes_after(after, left);
                     left -= prefixes.len();
                     for prefix in &prefixes {
-                        if !walk.seen.contains(prefix) {
+                        if !seen.contains(prefix) {
                             walk.ops.put(&mut self.pending, WalkOp::Withdraw(*prefix));
                             walk.plan.withdrawals += 1;
                             walk.plan.family_mut(prefix).withdrawals += 1;
@@ -5370,9 +5412,11 @@ impl ConvergenceEngine {
         // VPP never received them, and a withdrawal for a route that was
         // never installed is a wasted round trip inside the convergence
         // budget.
-        let ledger = &self.ledger;
-        self.pending
-            .retain(|p| seen.contains(p) || ledger.state_of(*p).is_some());
+        if let Some(seen) = seen {
+            let ledger = &self.ledger;
+            self.pending
+                .retain(|p| seen.contains(p) || ledger.state_of(*p).is_some());
+        }
 
         // Anything parked at the high-water mark gets another chance:
         // withdrawals in this same plan may have freed the headroom.
@@ -5406,12 +5450,14 @@ impl ConvergenceEngine {
     /// One route of a resync walk's source half.
     fn walk_route(
         &mut self,
-        plan: &mut ResyncPlan,
-        seen: &mut HashSet<IpPrefix>,
-        ops: &mut WalkOps,
+        walk: &mut ResyncWalk,
+        paths: &mut BatchPaths,
         prefix: IpPrefix,
         nexthops: &[IpAddr],
     ) {
+        let ResyncWalk {
+            plan, seen, ops, ..
+        } = walk;
         // A family VPP does not carry never enters the diff — the
         // route-side twin of the neighbour filter
         // ([`Self::carried_neighbours`]). Dropped by the drainer
@@ -5447,13 +5493,14 @@ impl ConvergenceEngine {
             plan.link_local_refused += 1;
             return;
         };
-        let nexthops: &[IpAddr] = &scoped;
-        seen.insert(prefix);
+        if let Some(seen) = seen {
+            seen.insert(prefix);
+        }
         // Unchanged: VPP holds this prefix through exactly the paths
         // it resolves to now, so re-sending it would replace a route
         // with itself. Anything owed for it from before this walk is
         // an OLDER intent, and goes.
-        if self.installed_unchanged(prefix, nexthops) {
+        if self.installed_unchanged(prefix, &scoped, paths) {
             ops.put(&mut self.pending, WalkOp::Discard(prefix));
             plan.unchanged += 1;
             return;
@@ -5471,7 +5518,10 @@ impl ConvergenceEngine {
         } else {
             plan.family_mut(&prefix).additions += 1;
         }
-        ops.put(&mut self.pending, WalkOp::Upsert(prefix, nexthops.to_vec()));
+        ops.put(
+            &mut self.pending,
+            WalkOp::Upsert(prefix, scoped.into_owned()),
+        );
         plan.upserts += 1;
     }
 
@@ -5485,12 +5535,30 @@ impl ConvergenceEngine {
     /// unresolvable nexthop, an interface without an index yet, paths the
     /// ledger never observed — answers no, which costs a re-send and
     /// nothing else.
-    fn installed_unchanged(&self, prefix: IpPrefix, nexthops: &[IpAddr]) -> bool {
+    fn installed_unchanged(
+        &self,
+        prefix: IpPrefix,
+        nexthops: &[IpAddr],
+        paths: &mut BatchPaths,
+    ) -> bool {
         let Some(via) = self.ledger.installed_via(prefix) else {
             return false;
         };
-        self.wire_paths(nexthops)
-            .is_some_and(|paths| self.ledger.find_paths(&path_set_of(&paths)) == Some(via))
+        paths.lookup(nexthops, || self.desired_path_id(nexthops)) == Some(via)
+    }
+
+    fn desired_path_id(&self, nexthops: &[IpAddr]) -> Option<PathSetId> {
+        // A singleton is already canonical and below the cap. Use the
+        // same wire key without allocating three intermediate vectors.
+        if let &[nh] = nexthops {
+            let target = self.nexthops.resolve(&nh)?;
+            let index = self.port_index.get(&target)?;
+            return self
+                .ledger
+                .find_paths(&[crate::fib_sync::installed_path_key(nh, index)]);
+        }
+        self.ledger
+            .find_paths(&path_set_of(&self.wire_paths(nexthops)?))
     }
 
     /// The wire paths `nexthops` would be installed through right now, or
@@ -6414,6 +6482,32 @@ mod tests {
         assert_eq!(plan.withdrawals, 0);
         assert_eq!(e.pending().len(), 5);
         assert_eq!(e.phase(), Some(Phase::Resync));
+    }
+
+    #[test]
+    fn only_a_pristine_immediate_walk_can_omit_the_diff() {
+        use crate::sink::PendingOp;
+        let mut e = engine();
+        let src = mirror(0);
+        let p = v4(192, 0, 2, 0, 24);
+        let needs_diff =
+            |e: &mut ConvergenceEngine| e.start_walk(&src, WalkOps::Pending).seen.is_some();
+        assert!(!needs_diff(&mut e));
+        assert!(e.start_resync_walk(&src).seen.is_some());
+        e.pending.withhold(p, PendingOp::Withdraw);
+        assert!(needs_diff(&mut e));
+        e.pending.discard(p);
+        let refused = v6("2001:db8::", 32);
+        e.pending.reject(refused, PendingOp::Withdraw);
+        assert!(needs_diff(&mut e));
+        e.begin_resync(&src);
+        assert!(!e.pending.owes(refused), "prune a stale refusal");
+        e.pending.withdraw(p);
+        assert!(needs_diff(&mut e));
+        e.pending.discard(p);
+        e.ledger.adopt_installed(p);
+        assert!(needs_diff(&mut e));
+        assert_eq!(e.begin_resync(&src).withdrawals, 1);
     }
 
     /// The failure the plan names: an add-only resync leaves a withdrawn
@@ -7413,6 +7507,192 @@ mod tests {
             vec![moved, unknown, new],
             "`same` owes nothing, stale op included"
         );
+    }
+
+    #[test]
+    fn batch_paths_reuse_exact_lists_and_bypass_diverse_or_wide_inputs() {
+        let mut paths = BatchPaths::default();
+        let pair = [nh(1), nh(2)];
+        assert_eq!(paths.lookup(&pair, || Some(3)), Some(3));
+        assert_eq!(paths.lookup(&pair, || unreachable!()), Some(3));
+        assert_eq!(paths.lookup(&[nh(2), nh(1)], || Some(4)), Some(4));
+        assert_eq!(paths.lookup(&[nh(1), nh(1), nh(2)], || None), None);
+        assert_eq!(
+            paths.lookup(&[nh(1), nh(1), nh(2)], || unreachable!()),
+            None
+        );
+        paths.lookup(&[nh(1); BatchPaths::MAX_HOPS + 1], || None);
+        assert_eq!(paths.ids.len(), 3);
+        for i in 0..BatchPaths::MAX_SETS {
+            paths.lookup(&[IpAddr::from(Ipv4Addr::from(i as u32))], || None);
+        }
+        assert_eq!(paths.ids.len(), BatchPaths::MAX_SETS);
+        assert_eq!(paths.lookup(&pair, || Some(5)), Some(5), "bypassed");
+    }
+
+    #[test]
+    fn unchanged_uses_resolved_order_before_the_cap_and_checks_every_index() {
+        use crate::fib_sync::{installed_path_key, MAX_FIB_PATHS};
+        let mut e = engine();
+        e.nexthops = NexthopMap::new(vec!["eth4".into(), "eth5".into()]);
+        e.port_index.insert("eth4", None, 3);
+        e.nexthops.set_device(nh(1), "eth4");
+        e.nexthops.set_device(nh(2), "eth4");
+        e.nexthops.set_device(nh(3), "eth5"); // missing index
+        let p = v4(192, 0, 2, 0, 24);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        e.ledger.adopt_recorded(p, Some(via));
+        let mut paths = BatchPaths::default();
+        let mut unchanged = |hops: &[IpAddr]| e.installed_unchanged(p, hops, &mut paths);
+        assert!(unchanged(&[nh(9), nh(1), nh(1)]), "partial resolution");
+        assert!(!unchanged(&[nh(9)]));
+        assert!(!unchanged(&[nh(3)]));
+        let mut long = vec![nh(1); MAX_FIB_PATHS];
+        long.push(nh(2));
+        assert!(unchanged(&long));
+        long.swap(0, MAX_FIB_PATHS);
+        assert!(!unchanged(&long));
+        long.swap(0, MAX_FIB_PATHS);
+        long[MAX_FIB_PATHS] = nh(3);
+        assert!(!unchanged(&long), "even a truncated path needs an index");
+    }
+
+    #[test]
+    fn deltas_recheck_placement_policy_neighbours_and_ledger_each_batch() {
+        use crate::fib_sync::installed_path_key;
+        use crate::sink::Placement;
+        use crate::topology::DevKind;
+        let p = v4(192, 0, 2, 0, 24);
+        let mut e = engine();
+        e.port_index.insert("eth4", None, 3);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        e.ledger.adopt_recorded(p, Some(via));
+        let feed = Feed::of(vec![(p, vec![nh(1)])]);
+        let unchanged = |e: &mut ConvergenceEngine| {
+            feed.queue_where(|_, _| true);
+            assert_eq!(e.apply_changes(&feed, 1).unwrap(), 1);
+            !e.pending.owes(p)
+        };
+        e.nexthops.set_kind(
+            "br0",
+            Some(DevKind::BridgeVlan {
+                bridge: "br0".into(),
+                vid: 1,
+            }),
+        );
+        e.nexthops.set_device(nh(1), "br0");
+        e.nexthops.set_port_untagged("eth4", vec![1]);
+        assert!(!unchanged(&mut e));
+        e.nexthops.place(
+            nh(1),
+            Placement {
+                bridge: "br0".into(),
+                vid: 1,
+                port: "eth4".into(),
+            },
+        );
+        assert!(unchanged(&mut e));
+        e.nexthops.set_port_untagged("eth4", vec![]);
+        assert!(!unchanged(&mut e));
+        e.nexthops.set_device(nh(1), "eth4");
+        assert!(unchanged(&mut e));
+        e.nexthops.forget_device(&nh(1));
+        assert!(!unchanged(&mut e));
+        e.nexthops.set_device(nh(1), "eth4");
+        assert!(unchanged(&mut e));
+        e.discard_ledger();
+        let other = e.ledger.intern_paths(&[installed_path_key(nh(2), 3)]);
+        assert_eq!(other, via, "new ledger reused the numeric ID");
+        e.ledger.adopt_recorded(p, Some(other));
+        assert!(!unchanged(&mut e));
+    }
+
+    #[test]
+    fn sliced_walk_rechecks_the_port_index_and_each_recorded_path_set() {
+        use crate::fib_sync::installed_path_key;
+        use packetframe_common::fib::ResolvedRouteSink;
+        let mut e = engine_carrying(FamilyPolicy::Both);
+        let feed = crate::feed::RouteFeed::new();
+        let hop = "2001:db8::1".parse().unwrap();
+        let link_local = "fe80::1".parse().unwrap();
+        let via = e.ledger.intern_paths(&[installed_path_key(hop, 3)]);
+        let other = e.ledger.intern_paths(&[installed_path_key(hop, 4)]);
+        for (i, id) in [via, other, via].into_iter().enumerate() {
+            let p = v6(&format!("2001:db8:{}::", i + 1), 64);
+            feed.route_resolved(p, &[link_local, hop]);
+            e.ledger.adopt_recorded(p, Some(id));
+        }
+        let walk = e.start_resync_walk(&feed);
+        e.nexthops.set_device(hop, "eth4");
+        e.nexthops.set_device(link_local, "eth4");
+        e.port_index.insert("eth4", None, 3);
+        let WalkSlice::More(walk) = e.walk_resync_slice(walk, &feed, 2) else {
+            panic!("the third route must be in the next slice");
+        };
+        assert_eq!((walk.plan.unchanged, walk.plan.upserts), (1, 1));
+        e.port_index.insert("eth4", None, 4);
+        let walked = e.walk_to_end(walk, &feed);
+        let plan = e.finish_resync_walk(walked, None).unwrap();
+        assert_eq!((plan.unchanged, plan.upserts), (1, 2));
+        let upsert = || crate::sink::PendingOp::Upsert {
+            nexthops: vec![hop],
+        };
+        assert_eq!(
+            e.pending.drain_batch(3),
+            vec![
+                (v6("2001:db8:2::", 64), upsert()),
+                (v6("2001:db8:3::", 64), upsert())
+            ]
+        );
+    }
+
+    /// Time the delta loop, including prefix lookups, with no transport or
+    /// producer cost. Each batch starts with the same installed routes.
+    #[test]
+    #[ignore = "run in release mode with --ignored --nocapture"]
+    fn unchanged_batch_bench() {
+        use crate::fib_sync::installed_path_key;
+        use std::net::Ipv6Addr;
+        use std::time::Instant;
+
+        const BATCH: usize = 4096;
+        const ROUNDS: usize = 330;
+        for width in [1, 2] {
+            for distinct in [129, BATCH] {
+                let mut e = engine_carrying(FamilyPolicy::Both);
+                e.port_index.insert("eth4", None, 3);
+                let mut routes = Vec::new();
+                for i in 0..BATCH {
+                    let addr = |net, n| Ipv6Addr::new(0x2001, 0xdb8, net, 0, 0, 0, 0, n);
+                    let p = IpPrefix::V6 {
+                        addr: addr(1, i as u16).octets(),
+                        prefix_len: 128,
+                    };
+                    let hops: Vec<_> = (0..width)
+                        .map(|j| IpAddr::V6(addr(2 + j, (i % distinct) as u16)))
+                        .collect();
+                    let mut keys = Vec::new();
+                    for &hop in &hops {
+                        e.nexthops.set_device(hop, "eth4");
+                        keys.push(installed_path_key(hop, 3));
+                    }
+                    let via = e.ledger.intern_paths(&keys);
+                    e.ledger.adopt_recorded(p, Some(via));
+                    routes.push((p, Some(hops)));
+                }
+                let feed = Feed::default();
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..ROUNDS {
+                    feed.queued.replace(routes.clone());
+                    let start = Instant::now();
+                    let taken = e.apply_changes(&feed, BATCH).unwrap();
+                    elapsed += start.elapsed();
+                    assert_eq!(taken, BATCH as u64);
+                    assert!(e.pending.is_empty());
+                }
+                eprintln!("{ROUNDS} x {BATCH}, {width} hops, {distinct} sets: {elapsed:?}");
+            }
+        }
     }
 
     fn p4(a: u8, b: u8, c: u8, d: u8, len: u8) -> packetframe_common::config::Ipv4Prefix {
