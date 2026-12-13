@@ -6821,13 +6821,24 @@ impl ObserveView {
         // adjacency that just failed to land.
         let r = match engine.apply_changes(source.as_ref(), DELTA_BATCH) {
             Err(e) => Err(e),
-            Ok(_) => engine.drain_batch().map(|(done, _stats)| {
-                if done {
-                    crate::driver::Drain::Idle
-                } else {
-                    crate::driver::Drain::More
-                }
-            }),
+            Ok(_) => {
+                // Count after importing deltas. A refusal or a missing
+                // interface merely moves the same debt between maps.
+                // Acknowledged work can free parked routes and actually
+                // increase the pending count.
+                let before = engine.pending().len();
+                engine.drain_batch().map(|(done, stats)| {
+                    if done {
+                        crate::driver::Drain::Idle
+                    } else if stats.installed + stats.withdrawn > 0
+                        || engine.pending().len() < before
+                    {
+                        crate::driver::Drain::More
+                    } else {
+                        crate::driver::Drain::Retrying
+                    }
+                })
+            }
         };
         // Every re-queued route of a moved neighbour has gone out once the
         // drain is idle with nothing left in the source: only now does
@@ -6953,7 +6964,7 @@ impl ObserveView {
                 // IPv6 still loading behind a drained IPv4 is progress, and
                 // asked for at once: `AwaitingSource` would leave it to one
                 // batch a tick while the authority is waited on.
-                if v4_drained {
+                if v4_drained && !matches!(r, Ok(crate::driver::Drain::Retrying)) {
                     return Ok(crate::driver::Drain::More);
                 }
                 return Ok(crate::driver::Drain::AwaitingSource { have, want });

@@ -4317,6 +4317,17 @@ the missing prefixes are in none of the `unresolvable`/`withheld`/
 clears as soon as one update lands; look again rather than reconfiguring
 anything.
 
+### `packetframe_vpp_pending_ops` stays nonzero while the API answers
+
+A refused IPv4 route or a path waiting for an interface index stays
+pending. Other routes can still install. The first failure starts a
+100 ms wait for the next retry round. A new interface mapping can wake
+that round early, and a newer update for the same prefix replaces the
+retry immediately. A drain that only requeues work leaves the resync
+deadline running. Check the interface mappings and VPP's route errors
+if the count never falls. IPv6 refusals still appear under `rejected`
+on the `fib-v6` row.
+
 ### After a reboot: "state records VF … but no VF exists"
 
 Builds before the earlier-boot check refused every attach after a

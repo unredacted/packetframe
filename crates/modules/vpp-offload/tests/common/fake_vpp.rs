@@ -934,8 +934,12 @@ fn serve(
                     addr16,
                     is_multipath: r.is_multipath,
                 }));
-                let refuse = (is_ip6 && behaviour.reject_v6_routes)
+                let mut refuse = (is_ip6 && behaviour.reject_v6_routes)
                     || (r.is_add && behaviour.reject_route_add_at == Some(routes_seen));
+                if !refuse && !r.is_add && behaviour.reject_deletes > 0 {
+                    behaviour.reject_deletes -= 1;
+                    refuse = true;
+                }
                 // A real VPP applies before it answers — unless it refuses.
                 if !refuse {
                     if is_ip6 {
@@ -951,21 +955,10 @@ fn serve(
                 if behaviour.hangup_after.is_some_and(|n| routes_seen > n) {
                     return None;
                 }
-                // Reject deletes for a while, so the retry path is
-                // exercised against a per-route refusal rather than a
-                // connection fault.
-                let retval = if refuse {
-                    -1
-                } else if !r.is_add && behaviour.reject_deletes > 0 {
-                    behaviour.reject_deletes -= 1;
-                    -1
-                } else {
-                    0
-                };
                 out = reply_head("ip_route_add_del_reply");
                 IpRouteAddDelReply {
                     context: ctx,
-                    retval,
+                    retval: if refuse { -1 } else { 0 },
                     stats_index: 0,
                 }
                 .encode(&mut out);

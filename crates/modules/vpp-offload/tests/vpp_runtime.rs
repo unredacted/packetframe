@@ -5453,6 +5453,51 @@ mod first_steer_hold {
     }
 }
 
+/// Even an answering VPP can stall. No immediate re-tick, release to
+/// verify, or deadline extension for a drain that only requeues.
+#[test]
+fn refused_route_alone_neither_completes_nor_extends_a_resync() {
+    use first_steer_hold::{handshake, Reload, Shared};
+    use packetframe_vpp_offload::supervisor::CONVERGENCE_BUDGET;
+
+    let fake = Fake::start_behaving(
+        "retry-stall",
+        Behaviour {
+            reject_deletes: usize::MAX,
+            ..Default::default()
+        },
+    );
+    let p = fake_vpp::v4(0, 1);
+    let source = Reload::new(vec![p]);
+    let rt = runtime_with_source(&fake, Box::new(Shared(source.clone())));
+    handshake(&rt);
+    let (mut obs, mut fx) = rt.views();
+    let mut d = Driver::new();
+    let now = Instant::now();
+    d.inject(now, Event::Adopted { steered: false }, &mut fx);
+    source.withdraw(p);
+    let tick = d.tick(now, &mut obs, &mut fx);
+    assert_eq!(d.state(), State::Syncing);
+    assert_ne!(tick.sleep, Some(Duration::ZERO));
+    assert_eq!(rt.status().pending_ops, 1);
+    assert!(fake
+        .drain_events()
+        .iter()
+        .any(|e| matches!(e, fake_vpp::Event::Route(r) if !r.is_add)));
+
+    // Advance the driver's clock while continuing to service pings.
+    for s in 1..=CONVERGENCE_BUDGET.as_secs() + 1 {
+        let t = d.tick(now + Duration::from_secs(s), &mut obs, &mut fx);
+        assert!(!t.events.contains(&Event::SyncComplete));
+        if t.events.contains(&Event::PhaseTimedOut) {
+            return;
+        }
+        assert_eq!(rt.status().pending_ops, 1);
+        assert!(rt.status().last_verify.is_none());
+    }
+    panic!("unresolved debt kept the phase alive");
+}
+
 /// The 2026-10-07 sequence, end to end. A restart adopts an unsteered VPP
 /// the previous daemon left mid-sync; its diff releases before the feed
 /// has connected, and verify runs over ONE route. The feed then reloads
