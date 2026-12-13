@@ -525,6 +525,16 @@ impl DeadQueueWatch {
         })
     }
 
+    /// Forget everything held about `queues`: their runs, their place in
+    /// the dead list, and their last NIC drop counts. For queues whose
+    /// RSS table was just put back: what was seen of them was before the
+    /// repair, so only a fresh run may call them dead again.
+    pub fn forget(&mut self, queues: &[u32]) {
+        self.runs.retain(|(q, ..)| !queues.contains(q));
+        self.dead.retain(|q| !queues.contains(q));
+        self.drop_pkts.retain(|(q, _)| !queues.contains(q));
+    }
+
     /// The queues found dead, as of the last window.
     pub fn dead(&self) -> &[u32] {
         &self.dead
@@ -844,10 +854,17 @@ impl KernelWatch {
         if leaking {
             self.leak_said.push(iface.to_string());
         }
-        // A table put back this window waits a window: the queues get
-        // frames again, and if they are still dead the watch's evidence
-        // says so afresh.
-        if matches!(check, Check::Restored(_) | Check::Moved(_)) {
+        // A table put back (or no longer ours) ends the workaround, and
+        // what the watch held about those queues is from before it: a
+        // repaired queue that sits idle through the next window would
+        // otherwise still read dead, be taken out again with no fresh
+        // evidence, and get a drop baseline of 0 that no repair can fall
+        // below (review finding). Only a fresh, sustained run may take
+        // them out again.
+        if let Check::Restored(qs) | Check::Moved(qs) = &check {
+            if let Some((_, w)) = self.dead.iter_mut().find(|(i, _)| i == iface) {
+                w.forget(qs);
+            }
             self.avoid_failed.retain(|(i, ..)| i != iface);
             return;
         }
@@ -2415,6 +2432,41 @@ mod tests {
         let r = report(&w, &rig);
         assert!(!r.worked_around());
         assert_eq!(rig.applied.len(), 1);
+    }
+
+    /// A port re-opened inside the evidence TTL, whose repaired queues
+    /// then sit idle: the table goes back and stays back. The watch's
+    /// evidence from before the repair is gone, so they are not taken
+    /// out again until a fresh, sustained run says they are dead.
+    #[test]
+    fn a_repair_inside_the_evidence_ttl_clears_the_old_evidence() {
+        let mut rig = Rig::new();
+        let mut w = KernelWatch {
+            avoid: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let t = run(&mut w, &mut rig, t0, DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2);
+        assert_eq!(rig.applied, vec![vec![11, 13]]);
+
+        // Re-opened a minute later, well inside DEAD_EVIDENCE_TTL; the
+        // repaired queues stay idle and their NIC counts stand still.
+        rig.next_check = Some(crate::rss_avoid::Check::Restored(vec![11, 13]));
+        rig.nic = Nic::climbing(&[]);
+        let t = run(&mut w, &mut rig, t, SAMPLE_EVERY * 3);
+        assert_eq!(
+            rig.applied.len(),
+            1,
+            "not taken out again on stale evidence"
+        );
+        let r = report(&w, &rig);
+        assert!(!r.worked_around());
+        assert!(r.dead_queues.is_empty(), "the old evidence is gone");
+
+        // Dead again for real: a fresh minute of evidence takes them out.
+        rig.nic = Nic::climbing(&[11, 13]);
+        run(&mut w, &mut rig, t, DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2);
+        assert_eq!(rig.applied, vec![vec![11, 13], vec![11, 13]]);
     }
 
     /// A refused write is retried when the dead set changes or after
