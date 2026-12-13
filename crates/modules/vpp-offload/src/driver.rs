@@ -126,24 +126,19 @@ use crate::liveness::{budget_for, LoopGap, WedgeDetector, WedgeReport};
 use crate::schedule::Schedule;
 use crate::supervisor::{Event, State, Supervisor};
 
-/// What the world reports. Every one of these is an observation; none
-/// of them requests a state change.
 /// What one `drain_batch` pass accomplished.
 ///
-/// A bool almost sufficed, and the third case is why it could not: an
-/// adopted resync whose route source is still loading is neither "done"
-/// (that would send the supervisor to verify against a diff that never
-/// ran) nor "more to drain" (that asks for an immediate re-tick and
-/// spins a core polling a count that changes at feed speed, not tick
-/// speed). It is its own thing — deliberate waiting — and the driver
-/// treats it as such: no `SyncComplete`, no re-tick, and the phase
-/// deadline is re-armed so `CONVERGENCE_BUDGET` times the convergence
-/// rather than bird's reload.
+/// Both retry backoff and waiting on the source leave the drain on the
+/// ordinary poll cadence. Only a deliberate source wait re-arms the
+/// phase deadline. A VPP that keeps refusing a route can still time out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drain {
+    /// Work is still owed, but the drain only retried or is backing off.
+    /// Poll at the ordinary cadence without extending the phase deadline.
+    Retrying,
     /// Nothing left pending.
     Idle,
-    /// A batch went out, or a slice of a deferred resync's release walk
+    /// A batch made progress, or a slice of a deferred resync's release walk
     /// ran (`runtime`'s `ReleaseWalk`); more remains. Progress either way,
     /// and a pass asked for at once.
     More,
@@ -672,6 +667,7 @@ impl Driver {
                     // rather than assumed after issuing StartResync.
                     Ok(Drain::Idle) if resyncing => events.push(Event::SyncComplete),
                     Ok(Drain::Idle) => drain_proved_idle = true,
+                    Ok(Drain::Retrying) => {}
                     // ACTIVE PROGRESS extends the deadline too, when it
                     // happens during a resync. The phase budget exists
                     // to catch a STALLED convergence, and `More` is

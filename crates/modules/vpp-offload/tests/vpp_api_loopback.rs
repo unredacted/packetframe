@@ -385,6 +385,50 @@ fn a_missing_interface_index_defers_instead_of_installing_a_black_hole() {
 }
 
 #[test]
+fn a_full_batch_waiting_for_an_interface_allows_other_paths_to_install() {
+    use packetframe_vpp_offload::engine::DRAIN_BATCH;
+    let fake = Fake::start("defer-many", vec![Answer::Ok], None);
+    let mut t = fake.connect();
+    let mut pending = PendingMap::new();
+    let mut ledger = RouteLedger::new(Capacity::new(10_000));
+    let mut ports = PortIndex::default();
+    ports.insert("eth3", None, 7);
+    let mut map = NexthopMap::new(vec!["eth3".into(), "eth4".into()]);
+    let waiting = nh(192, 0, 2, 1);
+    let ready = nh(192, 0, 2, 2);
+    map.set_device(waiting, "eth4");
+    map.set_device(ready, "eth3");
+    let resolve = resolver(&map);
+    for i in 0..DRAIN_BATCH {
+        pending.upsert(v4(10, 0, (i / 256) as u8, i as u8, 32), vec![waiting]);
+    }
+    pending.upsert(v4(198, 51, 100, 1, 32), vec![ready]);
+    let drainer = Drainer::default();
+    let mut drain = |ports: &PortIndex, pending: &mut PendingMap| {
+        drainer
+            .drain(pending, &mut ledger, &resolve, ports, &mut t, DRAIN_BATCH)
+            .unwrap()
+    };
+    let first = drain(&ports, &mut pending);
+    assert_eq!((first.deferred, first.attempted()), (DRAIN_BATCH as u64, 0));
+    assert_eq!(drain(&ports, &mut pending).installed, 1);
+    assert_eq!(pending.len(), DRAIN_BATCH);
+    assert_eq!(fake.handled.load(Ordering::SeqCst), 1);
+
+    ports.insert("eth4", None, 8);
+    // A slow first pass may already have started a retry round. Finish
+    // its tail, then the routes that were deferred again in that round.
+    let mut installed = drain(&ports, &mut pending).installed;
+    assert!(installed > 0);
+    if !pending.is_empty() {
+        installed += drain(&ports, &mut pending).installed;
+    }
+    assert_eq!(installed, DRAIN_BATCH as u64);
+    assert!(pending.is_empty());
+    assert_eq!(ledger.counts().installed, DRAIN_BATCH as u64 + 1);
+}
+
+#[test]
 fn a_route_that_loses_all_vpp_nexthops_is_withdrawn_not_just_forgotten() {
     // The silent-stale-route case. An update whose nexthops all move
     // off VPP-owned ports is not a no-op: VPP is still forwarding the

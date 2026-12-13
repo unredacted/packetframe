@@ -615,7 +615,8 @@ impl Drainer {
         max_ops: usize,
     ) -> Result<DrainStats, (DrainStats, TransportError)> {
         let mut stats = DrainStats::default();
-        let batch = pending.drain_batch(max_ops);
+        pending.note_interfaces(ports.idx.len() + ports.bvis.len());
+        let batch = pending.scheduled_batch(max_ops, std::time::Instant::now());
         let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(self.window);
         let mut iter = batch.into_iter();
         // Topped up once half the window is answered, not when all of it
@@ -657,7 +658,7 @@ impl Drainer {
                         // absent from VPP, absent from the pending map,
                         // and absent from verification — a silent hole
                         // that nothing ever reports.
-                        Ok(Begun::Defer) => pending.requeue(prefix, op),
+                        Ok(Begun::Defer) => pending.retry_later(prefix, op),
                         // Parked, not dropped: the ledger keeps only the
                         // prefix and its Withheld state, so these nexthops
                         // are the only record of what the route should
@@ -918,7 +919,7 @@ impl Drainer {
             // instead of leaving a hole nobody notices.
             _ => {
                 ledger.fail_install(f.prefix);
-                pending.requeue(f.prefix, f.original.clone());
+                pending.retry_later(f.prefix, f.original.clone());
                 stats.rejected += 1;
             }
         }

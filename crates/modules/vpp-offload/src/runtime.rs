@@ -7017,6 +7017,9 @@ impl ObserveView {
         // the old adjacency stop carrying traffic, so only now is it
         // removed.
         let r = match r {
+            Ok(crate::driver::Drain::More) if engine.retry_only(source.as_ref()) => {
+                Ok(crate::driver::Drain::Retrying)
+            }
             Ok(crate::driver::Drain::Idle) if source.backlog() == 0 => {
                 engine.settle_moves().map(|()| crate::driver::Drain::Idle)
             }
@@ -7124,6 +7127,9 @@ impl ObserveView {
                 *fresh_last_ask = Some(now);
             }
             if !released {
+                // A drained IPv4 table may still be waiting for authority
+                // while the only IPv6 work is in retry backoff.
+                let v4_drained = v4_drained && !matches!(r, Ok(crate::driver::Drain::Retrying));
                 if !hold.announced {
                     hold.announced = true;
                     tracing::info!(

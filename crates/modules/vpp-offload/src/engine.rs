@@ -1225,6 +1225,8 @@ pub struct ConvergenceEngine {
     port_index: PortIndex,
 
     pending: PendingMap,
+    full_pull_progress: bool,
+    retry_only: bool,
     ledger: RouteLedger,
     nexthops: NexthopMap,
     /// Where kernel devices lead and which bridge port a MAC is behind
@@ -1464,6 +1466,8 @@ impl ConvergenceEngine {
             attached: Vec::new(),
             port_index: PortIndex::default(),
             pending: PendingMap::new(),
+            full_pull_progress: false,
+            retry_only: false,
             ledger: RouteLedger::new(Capacity::new(high_water_routes)),
             nexthops: NexthopMap::new(members).with_port_vlans(port_vlans),
             topology: Box::new(crate::topology::NoTopology),
@@ -4948,9 +4952,13 @@ impl ConvergenceEngine {
             self.reconcile_unacked_neighbours()?;
         }
         let mut changes = src.drain_changes(max);
+        self.full_pull_progress = false;
         if changes.is_empty() {
             return Ok(0);
         }
+        // A full pull can settle changes without a route write. Keep
+        // those distinguishable from a batch of nothing but refusals.
+        let mut settled = !changes.neighbours.is_empty();
         let n = changes.len() as u64;
         // The delta door's half of the family filter
         // ([`Self::carries_neighbour`]). Dropped, not handed back: a
@@ -4980,6 +4988,7 @@ impl ConvergenceEngine {
             // The delta door's half of the route family filter (see
             // `begin_resync`): never queued, so never pending.
             if !families.carries(prefix) {
+                settled = true;
                 continue;
             }
             // Shadowed by a local-route: the mirror's view inside a
@@ -4987,6 +4996,7 @@ impl ConvergenceEngine {
             // on the delta path exactly as at resync. The set tracks
             // presence so health can count what is being suppressed.
             if self.shadows(&prefix) {
+                settled = true;
                 match nhs {
                     Some(_) => self.shadowed.insert(prefix),
                     None => self.shadowed.remove(&prefix),
@@ -5015,6 +5025,7 @@ impl ConvergenceEngine {
                         Some(scoped) if self.installed_unchanged(prefix, &scoped, &mut paths) => {
                             self.link_local_refused.remove(&prefix);
                             self.pending.discard(prefix);
+                            settled = true;
                         }
                         Some(scoped) => {
                             self.link_local_refused.remove(&prefix);
@@ -5047,6 +5058,7 @@ impl ConvergenceEngine {
             let pending = &self.pending;
             src.requeue_via_except(&nexthops, &|p| pending.owes(p));
         }
+        self.full_pull_progress = settled && n >= max as u64;
         Ok(n)
     }
 
@@ -5583,6 +5595,12 @@ impl ConvergenceEngine {
         Some(paths)
     }
 
+    /// Pace a stalled drain unless the source just advanced a full
+    /// batch without writes and there is still more to pull.
+    pub(crate) fn retry_only(&self, source: &dyn RouteSource) -> bool {
+        self.retry_only && !(self.full_pull_progress && source.backlog() > 0)
+    }
+
     /// Push one bounded batch. `Ok(true)` = nothing left pending.
     pub fn drain_batch(&mut self) -> Result<(bool, DrainStats), EngineError> {
         self.arm_timeout();
@@ -5603,6 +5621,10 @@ impl ConvergenceEngine {
         };
 
         let t = self.transport.as_mut().ok_or(EngineError::NotConnected)?;
+        // Count after importing live changes. A refusal or a missing
+        // interface merely moves the same debt between maps. Acknowledged
+        // work can release parked routes and increase the pending count.
+        let before = self.pending.len();
         match self.drainer.drain(
             &mut self.pending,
             &mut self.ledger,
@@ -5611,7 +5633,12 @@ impl ConvergenceEngine {
             t,
             DRAIN_BATCH,
         ) {
-            Ok(stats) => Ok((self.pending.is_empty(), stats)),
+            Ok(stats) => {
+                let done = self.pending.is_empty();
+                self.retry_only =
+                    !done && stats.installed + stats.withdrawn == 0 && self.pending.len() >= before;
+                Ok((done, stats))
+            }
             Err((_, e)) => {
                 // The drainer has already requeued everything it did not
                 // get an acknowledgement for; the socket is what is

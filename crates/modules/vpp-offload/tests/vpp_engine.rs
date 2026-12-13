@@ -93,9 +93,12 @@ fn engine_at(path: &std::path::Path) -> ConvergenceEngine {
 /// regression that never converges fails instead of hanging CI.
 fn drain_to_empty(e: &mut ConvergenceEngine) -> usize {
     for pass in 1..=64 {
-        let (done, _) = e.drain_batch().expect("drain succeeds against the fake");
+        let (done, stats) = e.drain_batch().expect("drain succeeds against the fake");
         if done {
             return pass;
+        }
+        if stats == Default::default() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     panic!("resync did not converge in 64 drains");
@@ -348,6 +351,72 @@ fn a_prefix_that_loses_its_nexthops_is_deleted_and_recorded_unresolvable() {
     assert!(!v.outcome.passed(), "{}", v.outcome.summary());
     assert_eq!(v.outcome.unresolvable, 3);
     assert!(!v.may_steer);
+}
+
+/// The first keys in sort order fill a whole drain and fail twice.
+/// The later half must get through before VPP accepts any deletion.
+#[test]
+fn refused_batches_cannot_starve_later_routes_or_report_completion() {
+    use packetframe_vpp_offload::engine::DRAIN_BATCH;
+    use std::time::Duration;
+
+    let fake = Fake::start_behaving(
+        "retry-batch",
+        Behaviour {
+            reject_deletes: 2 * DRAIN_BATCH,
+            track_routes: true,
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).unwrap();
+    let prefix = |i: usize| v4((i / 256) as u8, i as u8);
+    e.begin_resync(&Mirror {
+        routes: (0..DRAIN_BATCH).map(prefix).collect(),
+    });
+    assert_eq!(drain_to_empty(&mut e), 1);
+    let plan = e.begin_resync(&Mirror {
+        routes: (DRAIN_BATCH..2 * DRAIN_BATCH).map(prefix).collect(),
+    });
+    let n = DRAIN_BATCH as u64;
+    assert_eq!((plan.withdrawals, plan.upserts), (n, n));
+
+    let (done, first) = e.drain_batch().unwrap();
+    assert!(!done);
+    assert_eq!((first.rejected, first.installed), (n, 0));
+    assert_eq!(e.pending().len(), 2 * DRAIN_BATCH);
+    let (done, second) = e.drain_batch().unwrap();
+    assert!(!done);
+    assert!(second.installed >= n / 2, "{second:?}");
+    assert_eq!(second.withdrawn, 0);
+    assert_eq!(
+        fake.routes.lock().unwrap().len() as u64,
+        n + second.installed
+    );
+
+    let mut added = second.installed;
+    let mut refused = first.rejected + second.rejected;
+    let mut removed = 0;
+    for _ in 0..64 {
+        let (done, s) = e.drain_batch().unwrap();
+        refused += s.rejected;
+        added += s.installed;
+        removed += s.withdrawn;
+        assert!(s.attempted() <= n);
+        assert_eq!(e.pending().len() as u64, 2 * n - added - removed);
+        assert_eq!(done, added == n && removed == n);
+        if done {
+            assert_eq!(refused, 2 * n);
+            assert_eq!(e.counts().installed, n);
+            assert_eq!(fake.routes.lock().unwrap().len(), DRAIN_BATCH);
+            return;
+        }
+        if s.attempted() == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    panic!("withdrawals did not recover");
 }
 
 /// A per-route refusal of that derived delete must be retried, not
