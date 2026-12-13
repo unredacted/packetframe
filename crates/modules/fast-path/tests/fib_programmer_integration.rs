@@ -992,6 +992,93 @@ impl OneFreeWorker {
 
 // ========== Tests ==========
 
+/// Exercise the production loader without attaching to a device. The
+/// same pin paths must work across both full and reduced allocations.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn unused_cache_and_sampler_capacity_follows_the_startup_config() {
+    use aya::maps::MapType;
+    use packetframe_common::{
+        config::Config,
+        module::{LoaderCtx, ModuleConfig},
+    };
+    use packetframe_fast_path::{linux_impl, pin, reconcile, sample_ring::SampleRing};
+
+    let pins = PinDirs::setup();
+    let ctx = LoaderCtx {
+        bpffs_root: &pins.dir,
+        state_dir: &pins.dir,
+    };
+    // SAFETY: sysconf takes only the selector and returns a scalar.
+    let page = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    let compare = Config::parse("module fast-path\n  forwarding-mode compare\n").unwrap();
+    let compare_cfg = ModuleConfig::new(&compare.modules[0], &compare.global);
+
+    for (directives, kernel_only) in [
+        ("", true),
+        ("forwarding-mode kernel-fib\n  fib-cache on", true),
+        ("forwarding-mode compare\n  fib-cache off", false),
+        ("forwarding-mode compare\n  fib-cache on", false),
+        ("forwarding-mode packetframe-fib\n  fib-cache off", false),
+        ("forwarding-mode packetframe-fib\n  fib-cache on", false),
+    ] {
+        let config = Config::parse(&format!("module fast-path\n  {directives}\n")).unwrap();
+        let cfg = ModuleConfig::new(&config.modules[0], &config.global);
+        for export in [false, true] {
+            let mut state = linux_impl::load_with_flow_export(&cfg, &ctx, export).unwrap();
+            if kernel_only && !export {
+                // Verify the program against the small maps. A reload
+                // must not be able to start using them as full caches.
+                let xdp: &mut aya::programs::Xdp = state
+                    .ebpf
+                    .program_mut(pin::PROGRAM_NAME)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                xdp.load().unwrap();
+                let err = reconcile::reconcile(&mut state, &compare_cfg).unwrap_err();
+                assert!(err.to_string().contains("restart required"), "{err}");
+            }
+            for name in pin::MAP_NAMES {
+                state
+                    .ebpf
+                    .map(name)
+                    .unwrap()
+                    .pin(pin::map_path(&pins.dir, name))
+                    .unwrap();
+            }
+            drop(state);
+
+            for (name, bytes, full) in [("FIB_CACHE_V4", 24, 65_536), ("FIB_CACHE_V6", 32, 16_384)]
+            {
+                let map = MapData::from_pin(pin::map_path(&pins.dir, name)).unwrap();
+                let info = map.info().unwrap();
+                assert_eq!(info.map_type().unwrap(), MapType::PerCpuArray);
+                assert_eq!(info.value_size(), bytes);
+                assert_eq!(
+                    info.max_entries(),
+                    if kernel_only { 1 } else { full },
+                    "{name}: {directives}"
+                );
+            }
+            let ring = MapData::from_pin(pin::map_path(&pins.dir, "SAMPLES")).unwrap();
+            assert_eq!(
+                ring.info().unwrap().max_entries(),
+                if export { 16 << 20 } else { page }
+            );
+            SampleRing::new(ring).unwrap();
+
+            // A restart cannot silently adopt differently sized pins.
+            let err = linux_impl::load_with_flow_export(&compare_cfg, &ctx, !export)
+                .err()
+                .expect("stale pins");
+            assert!(err.to_string().contains("existing pins"), "{err}");
+            pin::remove_all(&pins.dir).unwrap();
+            assert!(!pin::has_existing_pins(&pins.dir));
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
 fn register_nexthop_seeds_incomplete_entry() {

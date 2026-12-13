@@ -107,6 +107,8 @@ pub const FAST_PATH_BPF_AVAILABLE: bool = !FAST_PATH_BPF.is_empty();
 pub struct FastPathModule {
     #[cfg(target_os = "linux")]
     state: Option<linux_impl::ActiveState>,
+    #[cfg(target_os = "linux")]
+    flow_export_configured: Option<bool>,
     /// A second forwarding tier's sink, if one is configured.
     ///
     /// Set before `attach` and consumed there: the programmer can only
@@ -135,6 +137,13 @@ pub struct FastPathModule {
 impl FastPathModule {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Declare the presence of a `module flow-export` section before
+    /// [`Module::load`], when the kernel allocates the sample ring.
+    #[cfg(target_os = "linux")]
+    pub fn set_flow_export_configured(&mut self, configured: bool) {
+        self.flow_export_configured = Some(configured);
     }
 
     /// Declare the IX-mode interfaces, by name.
@@ -253,7 +262,10 @@ impl Module for FastPathModule {
 
     #[cfg(target_os = "linux")]
     fn load(&mut self, cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<()> {
-        self.state = Some(linux_impl::load(cfg, ctx)?);
+        self.state = Some(match self.flow_export_configured {
+            Some(export) => linux_impl::load_with_flow_export(cfg, ctx, export)?,
+            None => linux_impl::load(cfg, ctx)?,
+        });
         Ok(())
     }
 

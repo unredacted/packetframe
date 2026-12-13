@@ -744,6 +744,12 @@ the walks miss cache on a 2M-entry trie). `fib-cache on` puts a direct-mapped
 per-CPU cache in front of `FIB_V4`/`FIB_V6`: repeat destinations become one array
 probe instead of an LPM walk.
 
+In `compare` and `packetframe-fib`, the two arrays reserve 2 MiB of values
+per possible CPU even with `fib-cache off`, so a reload can enable the cache.
+In `kernel-fib`, each array keeps one slot per possible CPU (56 bytes for
+both). Changing between these groups requires a restart, which recreates
+the maps at the same pin paths.
+
 What it caches, and why the design is safe:
 
 - **The FIB decision (`FibValue`), never the resolved neighbor.** The per-packet
@@ -754,7 +760,7 @@ What it caches, and why the design is safe:
   under sustained BGP churn it is effectively always cold — `fib_cache_stale`
   measures exactly that.
 - **No negative caching**: unroutable destinations are never cached.
-- Direct-mapped, fixed memory (~37 MB total across 18 CPUs), no eviction
+- Direct-mapped, fixed memory, no eviction
   machinery: under adversarial destination spray it degrades to baseline cost
   plus two array probes — not the eviction thrash that killed the Linux route
   cache in kernel 3.6, which is why this ships as an experiment anyway.

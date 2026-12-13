@@ -647,6 +647,10 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
         crate::feasibility::neigh_snoop_ix_nets_from_config(&config),
     ));
 
+    // The sampler needs the full ring even without an ASN source or
+    // IPFIX collector. Only the loader sees both module sections.
+    let has_flow_export = config.modules.iter().any(|m| m.name == "flow-export");
+
     // Origin ASes for flow export's IPFIX records, published by the
     // FibProgrammer: built when flow export runs and fast-path learns
     // routes from BGP or BMP. With or without an IPFIX collector yet,
@@ -654,9 +658,8 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
     // programmer fills the table only as it programs routes: one built
     // later would stay empty until each route changed.
     #[cfg(feature = "flow-export")]
-    let asn_table = (config.modules.iter().any(|m| m.name == "flow-export")
-        && config.has_asn_source())
-    .then(|| std::sync::Arc::new(packetframe_common::fib::asn::AsnTable::new()));
+    let asn_table = (has_flow_export && config.has_asn_source())
+        .then(|| std::sync::Arc::new(packetframe_common::fib::asn::AsnTable::new()));
 
     // How complete the route mirror is, published by the fast-path's
     // integrity checker and read by vpp-offload before it diverts
@@ -693,8 +696,8 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
     for section in &config.modules {
         match section.name.as_str() {
             "fast-path" => {
-                #[allow(unused_mut)]
                 let mut m = FastPathModule::new();
+                m.set_flow_export_configured(has_flow_export);
                 #[cfg(feature = "neigh-snoop")]
                 if !ix_ifaces.is_empty() {
                     m.set_ix_mode_ifaces(ix_ifaces.clone());
@@ -749,7 +752,7 @@ fn run_linux(config: Config, config_path: &Path) -> Result<(), RunError> {
                     m.set_feed_session(h.clone());
                 }
                 #[cfg(feature = "flow-export")]
-                if config.modules.iter().any(|s| s.name == "flow-export") {
+                if has_flow_export {
                     vpp_sampler_ports = Some(m.sampler_for_flow_export());
                 }
                 modules.push((section.name.clone(), Box::new(m) as Box<dyn Module>));
