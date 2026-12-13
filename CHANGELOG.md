@@ -42,6 +42,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 - XDP and tc can skip allowlist trie lookups when an address family has zero or one prefix. No configuration change is needed. `packetframe vpp interfaces --per-thread` shows received packet counts by thread over the sample interval. [#499](https://github.com/unredacted/packetframe/pull/499)
 
+**flow-export**
+
+- IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
+
 **vpp-offload**
 
 - Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
