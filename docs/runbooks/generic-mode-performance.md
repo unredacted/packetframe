@@ -25,6 +25,20 @@ profile on a busy box:
 The BPF program itself is usually the *smaller* share of per-packet CPU in generic
 mode. Optimize the host first.
 
+## Startup and XDP diagnostics
+
+`packetframe run` keeps the kernel capability checks and loads one fast-path
+object shared by the configured ports. Earlier starts also loaded a temporary
+object and its maps for each distinct `attach` interface, verified the XDP
+program and tried attaching it, even on ports configured for tc. With five
+ports and successful trials, startup now loads one object instead of six
+and avoids five XDP verifications and five attach/detach cycles. The real
+program loads, driver checks, `auto` fallback and attach pacing still apply.
+
+`packetframe feasibility --config …` still performs those trials. Allow for
+a possible link bounce when collecting the report. Check the daemon's
+`fast-path attached` lines for the actual modes.
+
 ## Tuning checklist (ordered by expected payoff)
 
 `packetframe feasibility --config /etc/packetframe/packetframe.conf --human` now
