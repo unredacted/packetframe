@@ -293,9 +293,9 @@ jobs:
         # (full mode cost CI 3 minutes a run). A shared runner's ns/pkt
         # figures gate nothing; the full benches run on routers from the
         # hardware-artifacts bundle (`run-tests.sh bench`).
-        env:
-          PACKETFRAME_BENCH_QUICK: "1"
-        run: sudo -E .github/scripts/privileged-tests.sh run native
+        # Set it inside sudo. With only -E some runners still executed
+        # all 5,000 calls per side of a paired benchmark.
+        run: sudo -E env PACKETFRAME_BENCH_QUICK=1 .github/scripts/privileged-tests.sh run native
 
   qemu:
     name: QEMU verifier

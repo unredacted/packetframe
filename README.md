@@ -206,7 +206,7 @@ module fast-path
 sudo packetframe feasibility --config /etc/packetframe/packetframe.conf --human
 ```
 
-This adds a trial XDP attach on each interface to catch driver problems before you go live.
+With `--config`, feasibility tries XDP on each distinct `attach` interface, even one configured for `generic` or `tc`. It detaches successful trials immediately, which can still bounce a link. The `xdp.attach.*` rows are advisory and test XDP support only.
 
 **4. Start it and watch.**
 
@@ -216,7 +216,7 @@ sudo packetframe run                      # or in the foreground, without system
 sudo packetframe status                   # in another shell
 ```
 
-Check that the `matched_*` counters are rising and that they account for the traffic you expect.
+`run` checks required kernel capabilities, then attaches in the configured modes without repeating the diagnostic trials. Check the startup log for the effective mode on each interface and verify that the `matched_*` counters are rising and account for the traffic you expect.
 
 **5. Turn forwarding on.** Change `dry-run on` to `dry-run off`, then reload:
 

@@ -32,9 +32,26 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 ### Changes
 
+**fast-path**
+
+- With `arp-scavenge` enabled, the resolver now queues known host routes and `fallback-default` before discovery and serves neighbour requests and notifications throughout the sweep. All configured prefixes share the same pacing limit. [#490](https://github.com/unredacted/packetframe/pull/490)
+- `route-source bgp` uses less memory while loading and replaying routes. Checking which address families the feed carries no longer scans a single-family table. [#487](https://github.com/unredacted/packetframe/pull/487)
+- `packetframe run` skips the XDP trials that could bounce links during startup, including on generic and tc ports. Use `packetframe feasibility --config …` for per-interface XDP trials. [#492](https://github.com/unredacted/packetframe/pull/492)
+- The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
+- Fast-path uses less memory for the destination caches in `kernel-fib` mode and for the sample ring without `module flow-export`. You can still enable `fib-cache` on reload in `compare` and `packetframe-fib`. [#493](https://github.com/unredacted/packetframe/pull/493)
+- BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
+- XDP and tc can skip allowlist trie lookups when an address family has zero or one prefix. No configuration change is needed. `packetframe vpp interfaces --per-thread` shows received packet counts by thread over the sample interval. [#499](https://github.com/unredacted/packetframe/pull/499)
+
+**flow-export**
+
+- IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
+
 **vpp-offload**
 
+- Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
+- PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
 - The fast-path programmer can now publish route updates and withdrawals while VPP rechecks a large table after a next-hop or local subnet change. [#498](https://github.com/unredacted/packetframe/pull/498)
+- When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
 
 ## [0.6.15] - 2026-12-13
 
