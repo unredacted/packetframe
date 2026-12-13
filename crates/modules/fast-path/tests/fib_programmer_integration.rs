@@ -527,6 +527,8 @@ impl ProgrammerHarness {
         let sink = Arc::new(RecordingSink::default());
         programmer.set_route_sink(sink.clone());
         let status = packetframe_fast_path::fib::route_ledger::shared_status();
+        // This harness seeds and replays a single BGP session.
+        programmer.set_bgp_peer(ledger::PEER);
         programmer.set_ledger_status(status.clone());
         // The scope the harness's authority attests under, when it has one.
         let scope = completeness.as_ref().map(|_| ledger::SCOPE.to_string());
@@ -3276,6 +3278,11 @@ fn a_failed_peer_down_recompute_is_owed_until_it_reconciles() {
             .contains(&SinkCall::Resolved(target, vec![nh_a, nh_b])),
         "the narrowed set cannot have been announced — the recompute failed"
     );
+    assert_eq!(
+        h.run(async { h.handle.session_families().await.unwrap() }),
+        (false, false),
+        "the remaining debt is not a live advertisement"
+    );
     assert!(
         h.run(async { h.handle.has_session_routes().await.expect("query") }),
         "the target still forwards over the departed session's nexthop, so the session \
@@ -4511,6 +4518,62 @@ mod ledger {
     }
 }
 
+/// Different advertisements can install the same ECMP group. Sharing
+/// that group must preserve the ledger and each path's replay flag.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn shared_ecmp_keeps_the_advertised_lists_and_replay_state_separate() {
+    use ledger::*;
+    use packetframe_fast_path::fib::route_ledger::{LedgerRoute, RouteLedger};
+
+    let mut paths = LedgerRoute {
+        prefix: quarter(0),
+        adverts: vec![
+            advert(Some(0), 100, &[nh_b()]),
+            advert(None, 100, &[nh_a()]),
+        ],
+    };
+    let multi = LedgerRoute {
+        prefix: quarter(1),
+        adverts: vec![advert(None, 100, &[nh_b(), nh_a(), nh_b()])],
+    };
+    let seed = ledger(&[paths.clone(), multi.clone()], now_unix());
+    let (h, sink, status) = ProgrammerHarness::with_seed(Some(seed));
+    let encoded = h.run(async {
+        h.handle
+            .encode_ledger(IDENTITY.into(), now_unix())
+            .await
+            .unwrap()
+    });
+    let installed = fib_value(&h, paths.prefix).unwrap();
+    assert_eq!(installed.kind, FIB_KIND_ECMP);
+    assert_eq!(fib_value(&h, multi.prefix), Some(installed));
+    let snapshot = RouteLedger::decode(encoded.bytes).unwrap();
+    paths.adverts.reverse(); // (peer, None) sorts before (peer, Some(0))
+    let routes: Vec<_> = snapshot.routes().collect();
+    assert!(routes.contains(&paths));
+    assert!(routes.contains(&multi));
+
+    // Confirm just one path. The other path and the other prefix leave
+    // at End-of-RIB, even though they shared the same installed list.
+    h.run(async {
+        h.handle
+            .apply_route_event(add(paths.prefix, nh_a()))
+            .await
+            .unwrap();
+        assert_eq!(status.lock().unwrap().seed.as_ref().unwrap().unconfirmed, 2);
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    assert_eq!(fib_value(&h, paths.prefix).unwrap().kind, FIB_KIND_SINGLE);
+    assert!(sink
+        .calls()
+        .contains(&SinkCall::Resolved(paths.prefix, vec![nh_a()])));
+    assert!(!has(&h, multi.prefix));
+}
+
 /// The whole life of a seed: installed and announced before any route
 /// event; an identical re-advertisement changes nothing anywhere (no FIB
 /// write, no second-tier delta — the replay of a full table must read
@@ -4629,6 +4692,109 @@ fn a_seed_is_confirmed_by_the_replay_and_collected_by_the_gc() {
     let s = st.seed.as_ref().unwrap();
     assert_eq!(s.unconfirmed, 0);
     assert_eq!(s.reconciled.map(|(_, removed)| removed), Some(2));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn bgp_families_follow_paths_through_seed_replay_and_last_withdrawal() {
+    use ledger::*;
+    let local = PeerId::local_arp(33);
+    let default = IpPrefix::V4 {
+        addr: [0; 4],
+        prefix_len: 0,
+    };
+    let mut v4 = route(default, nh_a());
+    v4.adverts.push(advert(Some(1), 100, &[nh_b()]));
+    let seed = ledger(&[v4, route(v6_48(), nh6())], now_unix());
+    let (h, _, _) = ProgrammerHarness::with_seed(Some(seed));
+    let apply = |event| h.run(h.handle.apply_route_event(event)).expect("apply");
+    let families = || h.run(h.handle.session_families()).unwrap();
+    let counts = || h.run(h.handle.session_route_counts()).unwrap();
+    let path = |peer_id, path_id| RouteEvent::Add {
+        peer_id,
+        prefix: default,
+        nexthops: vec![nh_b()],
+        path_id,
+        local_pref: None,
+        origin_asn: None,
+    };
+    assert_eq!(families(), (true, true));
+    assert!(h.run(h.handle.has_session_routes()).unwrap());
+    apply(path(local, None));
+    apply(add(default, nh_a()));
+    apply(path(PEER, Some(1)));
+    apply(RouteEvent::InitiationComplete);
+    assert_eq!(families(), (true, false), "GC collected the seeded v6 path");
+    assert_eq!(
+        counts(),
+        SessionRouteCounts {
+            v4: 1,
+            v6: 0,
+            unsourced: 0
+        }
+    );
+
+    apply(RouteEvent::Resync);
+    assert_eq!(families(), (true, false), "unseen paths still count");
+    apply(path(PEER, Some(1)));
+    apply(path(PEER, Some(2)));
+    apply(RouteEvent::InitiationComplete); // retire the old path without an id
+    for id in [1, 1] {
+        apply(RouteEvent::Del {
+            peer_id: PEER,
+            prefix: default,
+            path_id: Some(id),
+        });
+        assert_eq!(families(), (true, false), "the second path remains");
+    }
+    apply(RouteEvent::Del {
+        peer_id: PEER,
+        prefix: default,
+        path_id: Some(2),
+    });
+    assert_eq!(families(), (false, false));
+    assert!(!h.run(h.handle.has_session_routes()).unwrap());
+    assert_eq!(
+        counts(),
+        SessionRouteCounts {
+            v4: 0,
+            v6: 0,
+            unsourced: 1
+        }
+    );
+    assert!(has(&h, default), "local fallback remains");
+    apply(RouteEvent::PeerDown { peer_id: local });
+    assert!(!has(&h, default));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn peer_down_for_the_bgp_peer_drains_only_its_paths() {
+    use ledger::*;
+    let mut shared = route(quarter(0), nh_a());
+    shared.adverts.push(advert(Some(1), 100, &[nh_b()]));
+    let seed = ledger(&[shared, route(v6_48(), nh6())], now_unix());
+    let (h, _, _) = ProgrammerHarness::with_seed(Some(seed));
+    let apply = |event| h.run(h.handle.apply_route_event(event)).expect("apply");
+    let other = PeerId(42);
+    for prefix in [quarter(0), quarter(1)] {
+        apply(RouteEvent::Add {
+            peer_id: other,
+            prefix,
+            nexthops: vec![nh_a()],
+            path_id: None,
+            local_pref: None,
+            origin_asn: None,
+        });
+    }
+    apply(RouteEvent::PeerDown { peer_id: PEER });
+    assert_eq!(h.run(h.handle.session_families()).unwrap(), (true, false));
+    assert_eq!(h.run(h.handle.mirror_counts()).unwrap(), (2, 0));
+    assert!(has(&h, quarter(0)) && has(&h, quarter(1)));
+    assert!(!has(&h, v6_48()));
+    apply(RouteEvent::PeerDown { peer_id: other });
+    assert_eq!(h.run(h.handle.mirror_counts()).unwrap(), (0, 0));
+    assert!(!h.run(h.handle.has_session_routes()).unwrap());
 }
 
 /// A live session whose only UPDATE is an empty End-of-RIB — or a BMP
@@ -4856,6 +5022,43 @@ fn a_resync_and_its_gc_give_the_runtime_back_between_chunks() {
          {seen} of {MANY_CHUNKS} routes: the GC never gave the worker back"
     );
     assert_eq!(t.mirror_counts(), (0, 0));
+}
+
+/// A fully confirmed mirror needs no sweep, but the GC still closes
+/// the seed and marks the session loaded for the replica pusher.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_fully_confirmed_replay_skips_the_mirror_walk() {
+    use ledger::*;
+    let routes: Vec<_> = many_v6_64s(MANY_CHUNKS)
+        .into_iter()
+        .map(|p| route(p, nh6()))
+        .collect();
+    let t = OneFreeWorker::new(Some(ledger(&routes, now_unix())));
+    t.h.run(async {
+        for r in &routes {
+            t.h.handle
+                .apply_route_event(add(r.prefix, nh6()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(t.unconfirmed(), 0);
+        let before = t.polls.polls();
+        t.h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+        assert!(t.polls.polls() - before < MANY_CHUNKS / WALK_CHUNK - 1);
+        let snap =
+            t.h.handle
+                .replica_snapshot(IDENTITY.into(), now_unix())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(snap.counts.prefixes() as usize, MANY_CHUNKS);
+    });
+    let status = t.status.lock().unwrap();
+    assert_eq!(status.seed.as_ref().unwrap().reconciled.unwrap().1, 0);
 }
 
 /// No command overtakes a `Resync` or an `InitiationComplete`. Both walk
@@ -5266,9 +5469,8 @@ fn neighbour_events_are_served_between_a_walks_chunks() {
 /// (`withdraw_from_mirror`). A GC's walk lists the mirror, so it would
 /// never reach that prefix again, and the debt would hold
 /// `has_session_routes`, which a second tier keeps its deferral open on,
-/// true for good. The walk therefore appends such prefixes after the
-/// mirror's. The mirror here is two chunks of local routes, so the owed
-/// prefix is reached only in the walk's third.
+/// true for good. Here the mirror still holds two chunks of local routes
+/// but no unseen advertisements, so the retry walks only the owed keys.
 ///
 /// The delete fails in the kernel, on a thread whose deletes a seccomp
 /// filter refuses, and lands from the test's own thread. This test once
@@ -6975,6 +7177,14 @@ fn a_box_still_loading_its_table_has_nothing_to_push() {
             .unwrap();
     });
     assert_eq!(snap(&h).expect("loaded").counts.prefixes(), 2);
+    // A periodic request that waited out its budget must not start a
+    // full encoding. A stop still snapshots the same, loaded mirror.
+    let expired = h.run(async {
+        h.handle
+            .replica_snapshot_until(IDENTITY.into(), now_unix(), std::time::Instant::now())
+            .await
+    });
+    assert!(expired.unwrap_err().contains("deadline expired"));
     assert!(!encode(&h).loading);
     // The session drops and comes back: re-confirming the old routes is
     // not the new session's whole table.
