@@ -35,7 +35,7 @@
 //! genuinely still in VPP.
 
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use packetframe_common::fib::IpPrefix;
@@ -552,15 +552,6 @@ impl Capacity {
     pub fn high_water_v6(&self) -> u64 {
         self.high_water_v6
     }
-
-    fn has_headroom(&self, v6: bool, occupied: u64) -> bool {
-        occupied
-            < if v6 {
-                self.high_water_v6
-            } else {
-                self.high_water_routes
-            }
-    }
 }
 
 /// Where a nexthop's egress device lands in VPP.
@@ -961,6 +952,11 @@ pub struct PendingMap {
     /// returns" is unimplementable — the route stays missing until an
     /// unrelated source event happens to touch the same prefix.
     withheld: BTreeMap<PrefixKey, PendingOp>,
+    /// Released for the next drain, but still waiting in `ops` (e.g.
+    /// behind higher-priority work). Count these against the release
+    /// budget until taken, or successive drains can spend one slot
+    /// repeatedly. Only classification reserves a real ledger slot.
+    released: [BTreeSet<PrefixKey>; 2],
     /// IPv6 ops VPP refused, parked out of `ops` ([`Self::reject`]).
     rejected: BTreeMap<PrefixKey, PendingOp>,
     /// Prefixes whose overlapping ops drain before every other
@@ -995,11 +991,13 @@ impl PendingMap {
     /// prefix in the active map always wins, so parking never
     /// resurrects stale state.
     pub fn withhold(&mut self, prefix: IpPrefix, op: PendingOp) {
-        self.withheld.insert(prefix.into(), op);
+        let k = PrefixKey::from(prefix);
+        if !self.ops.contains_key(&k) {
+            self.withheld.insert(k, op);
+        }
     }
 
-    /// Move every parked op back into the active map, for a caller
-    /// that has observed headroom returning. Uses the same
+    /// Reconcile every parked op on a full resync. Uses the same
     /// don't-clobber-newer-intent rule as [`Self::requeue`].
     ///
     /// Returns how many were released.
@@ -1011,37 +1009,32 @@ impl PendingMap {
         n
     }
 
-    /// Release only one family's parked ops — `v6` or v4 — for a caller
-    /// that has observed headroom return in THAT family's pool.
-    ///
-    /// The drainer releases after every drain that ends with headroom,
-    /// and with one pool per family ([`Capacity`]) headroom is a
-    /// per-family fact. Releasing everything on any headroom would spin
-    /// whenever one family sits at its mark while the other does not:
-    /// every drain re-classifying the full family's parked ops, only to
-    /// park them again. A range split rather than a filter, so a family
-    /// at its mark costs nothing per drain however much of it is parked
-    /// ([`PrefixKey`] orders every v4 key before every v6 one).
-    pub fn release_withheld_family(&mut self, v6: bool) -> usize {
-        let v6_part = self.withheld.split_off(&PrefixKey::FIRST_V6);
-        let released = if v6 {
-            v6_part
-        } else {
-            std::mem::replace(&mut self.withheld, v6_part)
-        };
-        let n = released.len();
-        for (k, op) in released {
-            self.ops.entry(k).or_insert(op);
+    /// Fill this family's free slots in drain order. Leave the rest
+    /// parked, including the other family even if it sorts first.
+    pub fn release_withheld_family(&mut self, v6: bool, slots: usize) -> usize {
+        let waiting = &mut self.released[usize::from(v6)];
+        let limit = slots.saturating_sub(waiting.len());
+        if limit == 0 || self.withheld.is_empty() {
+            return 0;
         }
-        n
+        let before = waiting.len();
+        for k in Self::first_keys(&self.withheld, &self.priority, Some(v6), limit) {
+            let op = self.withheld.remove(&k).expect("key came from this map");
+            if let Entry::Vacant(entry) = self.ops.entry(k) {
+                entry.insert(op);
+                waiting.insert(k);
+            }
+        }
+        waiting.len() - before
     }
 
     /// Record an install/replace. Overwrites any pending op for this
     /// prefix, including a pending withdrawal (the newer intent wins).
     pub fn upsert(&mut self, prefix: IpPrefix, nexthops: Vec<IpAddr>) {
         let k = PrefixKey::from(prefix);
-        // A newer intent supersedes a refused one outright, and is the
-        // retry: it goes back through the drain like any other op.
+        // A newer intent supersedes a parked one outright. Otherwise a
+        // later release could restore old paths after the new op drains.
+        self.withheld.remove(&k);
         self.rejected.remove(&k);
         self.ops.insert(k, PendingOp::Upsert { nexthops });
     }
@@ -1049,6 +1042,8 @@ impl PendingMap {
     /// Record a withdrawal, overwriting any pending upsert.
     pub fn withdraw(&mut self, prefix: IpPrefix) {
         let k = PrefixKey::from(prefix);
+        self.withheld.remove(&k);
+        self.released[usize::from(k.family == 6)].remove(&k);
         self.rejected.remove(&k);
         self.ops.insert(k, PendingOp::Withdraw);
     }
@@ -1106,10 +1101,33 @@ impl PendingMap {
     /// the rest in key order. The caller re-queues anything the transport
     /// rejects, so a failed batch is not lost.
     pub fn drain_batch(&mut self, max: usize) -> Vec<(IpPrefix, PendingOp)> {
+        Self::first_keys(&self.ops, &self.priority, None, max)
+            .into_iter()
+            .map(|k| {
+                self.released[usize::from(k.family == 6)].remove(&k);
+                let op = self.ops.remove(&k).expect("key came from this map");
+                (k.into(), op)
+            })
+            .collect()
+    }
+
+    /// The same priority and tie-breaking order for active work and
+    /// capacity retries. Seek directly to the requested family.
+    fn first_keys(
+        map: &BTreeMap<PrefixKey, PendingOp>,
+        priority: &[IpPrefix],
+        v6: Option<bool>,
+        max: usize,
+    ) -> Vec<PrefixKey> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+
         let mut keys: Vec<PrefixKey> = Vec::new();
         let mut first: std::collections::HashSet<PrefixKey> = std::collections::HashSet::new();
-        'priority: for p in &self.priority {
-            for (k, _) in overlapping(&self.ops, *p) {
+        'priority: for p in priority {
+            if v6.is_some_and(|v6| v6 != matches!(p, IpPrefix::V6 { .. })) {
+                continue;
+            }
+            for (k, _) in overlapping(map, *p) {
                 if keys.len() >= max {
                     break 'priority;
                 }
@@ -1119,21 +1137,20 @@ impl PendingMap {
             }
         }
         if keys.len() < max {
-            let rest: Vec<PrefixKey> = self
-                .ops
-                .keys()
+            let bounds = match v6 {
+                Some(true) => (Included(PrefixKey::FIRST_V6), Unbounded),
+                Some(false) => (Unbounded, Excluded(PrefixKey::FIRST_V6)),
+                None => (Unbounded, Unbounded),
+            };
+            let rest = map
+                .range(bounds)
+                .map(|(k, _)| k)
                 .filter(|k| !first.contains(k))
                 .copied()
-                .take(max - keys.len())
-                .collect();
+                .take(max - keys.len());
             keys.extend(rest);
         }
-        keys.into_iter()
-            .map(|k| {
-                let op = self.ops.remove(&k).expect("key came from this map");
-                (k.into(), op)
-            })
-            .collect()
+        keys
     }
 
     /// Drop every active op whose prefix fails `keep`.
@@ -1150,6 +1167,9 @@ impl PendingMap {
     /// lifecycle, and the resync releases them separately.
     pub fn retain(&mut self, keep: impl Fn(&IpPrefix) -> bool) {
         self.ops.retain(|k, _| keep(&IpPrefix::from(*k)));
+        for waiting in &mut self.released {
+            waiting.retain(|k| self.ops.contains_key(k));
+        }
         // Refused ops too: one for a prefix the source has since dropped
         // is owed nothing, and left parked would keep counting.
         self.rejected.retain(|k, _| keep(&IpPrefix::from(*k)));
@@ -1173,6 +1193,7 @@ impl PendingMap {
     pub fn discard(&mut self, prefix: IpPrefix) {
         let k = PrefixKey::from(prefix);
         self.ops.remove(&k);
+        self.released[usize::from(k.family == 6)].remove(&k);
         self.withheld.remove(&k);
         self.rejected.remove(&k);
     }
@@ -1782,11 +1803,20 @@ impl RouteLedger {
         }
     }
 
-    /// Whether another route of the family (`v6`, or v4) would fit under
-    /// that family's high-water mark. Drives the release of parked
-    /// (withheld) ops, per family ([`PendingMap::release_withheld_family`]).
+    /// Free slots after reservations. An adopted table can already be
+    /// above the configured mark.
+    pub fn headroom(&self, v6: bool) -> u64 {
+        let mark = if v6 {
+            self.capacity.high_water_v6()
+        } else {
+            self.capacity.high_water()
+        };
+        mark.saturating_sub(self.occupied(v6))
+    }
+
+    /// Whether a new install in this family can reserve a slot.
     pub fn has_headroom(&self, v6: bool) -> bool {
-        self.capacity.has_headroom(v6, self.occupied(v6))
+        self.headroom(v6) > 0
     }
 
     /// Decide the outcome of an upsert and reserve a slot for it.
@@ -1837,12 +1867,7 @@ impl RouteLedger {
             Some(RouteState::Installing { replacing: false }) => {
                 RouteState::Installing { replacing: false }
             }
-            _ if self
-                .capacity
-                .has_headroom(key.family == 6, self.occupied(key.family == 6)) =>
-            {
-                RouteState::Installing { replacing: false }
-            }
+            _ if self.has_headroom(key.family == 6) => RouteState::Installing { replacing: false },
             _ => RouteState::NotInstalled(NotInstalled::Withheld),
         };
         self.set_state(key, st);
@@ -2852,15 +2877,84 @@ mod tests {
         m.withhold(v6p(1), PendingOp::Withdraw);
         m.withhold(v4(10, 0, 0, 0, 24), PendingOp::Withdraw);
         assert!(led.has_headroom(false) && !led.has_headroom(true));
-        assert_eq!(m.release_withheld_family(false), 1);
+        assert_eq!(m.release_withheld_family(false, 10), 1);
         assert_eq!(m.withheld_len(), 1, "the v6 op stays parked");
         assert_eq!(
             m.drain_batch(10),
             vec![(v4(10, 0, 0, 0, 24), PendingOp::Withdraw)]
         );
-        assert_eq!(m.release_withheld_family(true), 1);
+        led.forget(v6p(0));
+        assert_eq!(m.release_withheld_family(true, 1), 1);
         assert_eq!(m.withheld_len(), 0);
         assert_eq!(m.drain_batch(10), vec![(v6p(1), PendingOp::Withdraw)]);
+    }
+
+    #[test]
+    fn headroom_counts_in_flight_slots_and_saturates_on_adoption() {
+        let mut led = RouteLedger::new(Capacity::per_family(1, 3));
+        led.adopt_installed(v6p(0));
+        led.classify_resolved(v6p(0), 1); // replacement keeps its slot
+        led.classify_resolved(v6p(1), 1); // reserved, no reply yet
+        assert_eq!(led.headroom(true), 1);
+        led.fail_install(v6p(1));
+        assert_eq!(led.headroom(true), 2);
+        assert_eq!(led.headroom(false), 1);
+        led.adopt_installed(v4(10, 1, 0, 0, 16));
+        led.adopt_installed(v4(10, 2, 0, 0, 16));
+        assert_eq!(led.headroom(false), 0);
+    }
+
+    #[test]
+    fn waiting_candidates_share_the_budget_until_taken_or_superseded() {
+        let mut m = PendingMap::new();
+        let p = |i| v4(198, 51, 100, i, 32);
+        let op = PendingOp::Upsert {
+            nexthops: vec![nh(192, 0, 2, 1)],
+        };
+        for i in 1..=6 {
+            m.withhold(p(i), op.clone());
+        }
+        m.set_priority(vec![p(6), p(6), p(5)]);
+        assert_eq!(m.release_withheld_family(false, 2), 2);
+        m.set_priority(vec![p(0)]);
+        m.withdraw(p(0));
+        assert_eq!(m.drain_batch(1), vec![(p(0), PendingOp::Withdraw)]);
+        assert_eq!(m.release_withheld_family(false, 2), 0);
+        assert_eq!(m.drain_batch(1), vec![(p(5), op.clone())]);
+        assert_eq!(m.release_withheld_family(false, 2), 1);
+        m.discard(p(6));
+        m.retain(|prefix| *prefix != p(1));
+        assert_eq!(m.release_withheld_family(false, 2), 2);
+        assert_eq!(m.drain_batch(2), vec![(p(2), op.clone()), (p(3), op)]);
+    }
+
+    #[test]
+    fn a_parked_op_cannot_outlive_a_newer_intent() {
+        let mut m = PendingMap::new();
+        let p = v4(198, 51, 100, 1, 32);
+        let q = v4(198, 51, 100, 2, 32);
+        let old = PendingOp::Upsert {
+            nexthops: vec![nh(192, 0, 2, 1)],
+        };
+        m.withhold(p, old.clone());
+        m.withhold(q, old.clone());
+        m.withdraw(p);
+        m.upsert(q, vec![nh(192, 0, 2, 2)]);
+        m.withhold(p, old); // even a late parking cannot revive it
+        assert_eq!(
+            m.drain_batch(2),
+            vec![
+                (p, PendingOp::Withdraw),
+                (
+                    q,
+                    PendingOp::Upsert {
+                        nexthops: vec![nh(192, 0, 2, 2)]
+                    }
+                ),
+            ]
+        );
+        assert_eq!(m.release_withheld(), 0);
+        assert!(m.is_empty());
     }
 
     /// The resync skip must be able to drop an older owed op outright.
@@ -2869,9 +2963,11 @@ mod tests {
         let mut m = PendingMap::new();
         let p = v4(10, 0, 0, 0, 24);
         m.upsert(p, vec![nh(192, 0, 2, 1)]);
-        m.withhold(p, PendingOp::Withdraw);
         m.discard(p);
         assert!(m.is_empty());
+        m.withhold(p, PendingOp::Withdraw);
+        assert_eq!(m.withheld_len(), 1);
+        m.discard(p);
         assert_eq!(m.withheld_len(), 0);
     }
     /// The ledger remembers the next hops of an unresolvable prefix only

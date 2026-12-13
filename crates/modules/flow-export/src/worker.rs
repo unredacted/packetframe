@@ -1258,10 +1258,14 @@ mod tests {
     #[derive(Default, Clone)]
     struct FakeNet {
         sent: Sent,
+        block_once: std::cell::Cell<bool>,
     }
 
     impl Transport for FakeNet {
         fn send_to(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+            if self.block_once.replace(false) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
             self.sent.borrow_mut().push((to, buf.to_vec()));
             Ok(buf.len())
         }
@@ -2026,6 +2030,9 @@ mod tests {
             r.shared.snapshot().flows.unwrap().active,
             usize::from(flows)
         );
+        // The first datagram (including the rate announcement) must
+        // survive a full socket buffer as well as the chunk boundaries.
+        r.w.transport.block_once.set(true);
         r.w.stop().unwrap();
         let ipfix = r
             .net
@@ -2038,6 +2045,8 @@ mod tests {
         let out = &r.w.flows.as_ref().unwrap().outs[0];
         assert_eq!(out.records, u64::from(flows));
         assert_eq!(r.w.collectors[1].datagrams, ipfix as u64);
+        assert_eq!(r.w.collectors[1].send_errors, 0);
+        assert_eq!(ipfix as u64, r.w.p.ipfix_messages_total);
         assert_eq!(r.w.collectors[1].budget_drops, 0);
     }
 

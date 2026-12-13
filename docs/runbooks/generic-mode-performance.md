@@ -25,6 +25,20 @@ profile on a busy box:
 The BPF program itself is usually the *smaller* share of per-packet CPU in generic
 mode. Optimize the host first.
 
+## Startup and XDP diagnostics
+
+`packetframe run` keeps the kernel capability checks and loads one fast-path
+object shared by the configured ports. Earlier starts also loaded a temporary
+object and its maps for each distinct `attach` interface, verified the XDP
+program and tried attaching it, even on ports configured for tc. With five
+ports and successful trials, startup now loads one object instead of six
+and avoids five XDP verifications and five attach/detach cycles. The real
+program loads, driver checks, `auto` fallback and attach pacing still apply.
+
+`packetframe feasibility --config …` still performs those trials. Allow for
+a possible link bounce when collecting the report. Check the daemon's
+`fast-path attached` lines for the actual modes.
+
 ## Tuning checklist (ordered by expected payoff)
 
 `packetframe feasibility --config /etc/packetframe/packetframe.conf --human` now
@@ -394,6 +408,45 @@ Confirm `net.core.bpf_jit_enable=1` first (`packetframe feasibility` reports it,
 and the driver script warns) — otherwise the bench times the BPF interpreter
 rather than what production runs.
 
+#### Measuring allowlist lookups
+
+XDP and tc select a matcher per address family. An empty list misses
+immediately. One prefix uses an array slot with a precomputed mask and
+network for both addresses. Larger lists use both trie probes and pay
+one extra array lookup for the selector. SIGHUP selects the live tries
+before editing them, then checks the installed keys to select the next
+matcher. The existing adds-first reload can still expose intermediate
+trie contents. Prefix slots are immutable until detach. Once 253 distinct
+nonzero masks and networks have occupied the shared pool, a new singleton
+uses the trie. Previously seen entries and the reserved /0 still work.
+
+Run `bench_dual_stack_allowlist` on an isolated Linux host with the JIT on.
+It alternates paired batches of the same packets on one CPU, forcing the
+trie for one side. Both sides include the selector cost. Compare the
+established-flow and empty-list benchmarks across builds to include that
+cost in the comparison with an older release.
+
+```sh
+sudo -E cargo test -p packetframe-fast-path --test bench bench_dual_stack_allowlist -- --ignored --nocapture
+```
+
+The default FIB has 4,096 IPv4 host routes and 1,024 IPv6 /64s. Set
+`PACKETFRAME_BENCH_FULL_TABLE=1` for 1,000,000 and 250,000 on a host
+with memory for the additional trie nodes. The synthetic mix alternates
+untagged IPv4 and tagged IPv6, covering a hot pair, scattered destinations
+(one execution per syscall), single-prefix misses and empty families.
+The reported Mpps is the reciprocal of trimmed mean BPF time. TEST_RUN
+never delivers a packet.
+
+For end-to-end results, replay the same flow trace at a fixed offered rate
+on each build, with zero, one and multiple prefixes per family. Repeat with
+route replacements during traffic and record cache hits and stale entries
+if testing `fib-cache`. Keep IRQ placement and coalescing fixed. Record
+delivered pps, loss and p99 latency at the receiver. Divide the change in
+the sum of IRQ and softirq ticks (fields 7 and 8 on the aggregate
+`/proc/stat` CPU row) by `getconf CLK_TCK` and by delivered packets for
+CPU seconds per delivered packet. Include an idle control for other work.
+
 #### Reference figures (cn9670)
 
 Measured 2026-07-31 on an EFG-class box (`5.15.72-ui-cn9670`, aarch64, JIT on,
@@ -744,6 +797,12 @@ the walks miss cache on a 2M-entry trie). `fib-cache on` puts a direct-mapped
 per-CPU cache in front of `FIB_V4`/`FIB_V6`: repeat destinations become one array
 probe instead of an LPM walk.
 
+In `compare` and `packetframe-fib`, the two arrays reserve 2 MiB of values
+per possible CPU even with `fib-cache off`, so a reload can enable the cache.
+In `kernel-fib`, each array keeps one slot per possible CPU (56 bytes for
+both). Changing between these groups requires a restart, which recreates
+the maps at the same pin paths.
+
 What it caches, and why the design is safe:
 
 - **The FIB decision (`FibValue`), never the resolved neighbor.** The per-packet
@@ -754,7 +813,7 @@ What it caches, and why the design is safe:
   under sustained BGP churn it is effectively always cold — `fib_cache_stale`
   measures exactly that.
 - **No negative caching**: unroutable destinations are never cached.
-- Direct-mapped, fixed memory (~37 MB total across 18 CPUs), no eviction
+- Direct-mapped, fixed memory, no eviction
   machinery: under adversarial destination spray it degrades to baseline cost
   plus two array probes — not the eviction thrash that killed the Linux route
   cache in kernel 3.6, which is why this ships as an experiment anyway.

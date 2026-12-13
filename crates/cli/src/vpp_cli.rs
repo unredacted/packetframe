@@ -55,7 +55,11 @@ pub enum VppOp {
     Summary,
     /// Per interface: packets and bits per second each way, drops,
     /// punts, NIC ring misses and errors, with the port each belongs to.
-    Interfaces,
+    Interfaces {
+        /// Include RX packet deltas by VPP thread (0 is main).
+        #[arg(long)]
+        per_thread: bool,
+    },
     /// VPP's error counters that are not zero, by node, with their rate.
     Errors,
     /// Per thread: core, loops/s, vectors per call, main-thread CPU; and
@@ -160,9 +164,13 @@ fn view(op: VppOp, vpp: &Vpp, interval: Duration, json: bool) -> Result<String, 
             let (a, b) = vpp.sample_pair(interval)?;
             out(&summary(vpp, &a, &b), json, render_summary)
         }
-        VppOp::Interfaces => {
+        VppOp::Interfaces { per_thread } => {
             let (a, b) = vpp.sample_pair(interval)?;
-            out(&interfaces(vpp, &a, &b), json, render_interfaces)
+            out(
+                &interfaces(vpp, &a, &b, per_thread),
+                json,
+                render_interfaces,
+            )
         }
         VppOp::Errors => {
             let (a, b) = vpp.sample_pair(interval)?;
@@ -326,6 +334,8 @@ pub struct Sample {
     pub boottime: Option<u64>,
     pub names: Vec<Option<String>>,
     pub rx: Vec<Combined>,
+    /// Original /if/rx rows, indexed by thread then sw_if_index.
+    rx_threads: Vec<Vec<Combined>>,
     pub tx: Vec<Combined>,
     /// Simple per-interface counters by their segment name (`drops`,
     /// `punt`, `rx-miss`, `rx-no-buf`, `rx-error`, `tx-error`).
@@ -374,7 +384,7 @@ impl Sample {
     /// The entries every view leans on must be there with their type: a
     /// VPP that renamed or retyped one would otherwise read as no
     /// interfaces and zero traffic, not as a VPP this cannot read.
-    pub fn from_snapshot(s: &Snapshot) -> Result<Self, String> {
+    pub fn from_snapshot(mut s: Snapshot) -> Result<Self, String> {
         let missing =
             |name: &str| format!("VPP's stats segment has no {name} in the form packetframe reads");
         let mut out = Sample {
@@ -451,6 +461,10 @@ impl Sample {
                 }
             }
         }
+        // Retain the rows we already read, with no extra copy or VPP call.
+        if let Some(statseg::Value::Combined(rows)) = s.values.remove("/if/rx") {
+            out.rx_threads = rows;
+        }
         Ok(out)
     }
 
@@ -487,7 +501,7 @@ impl Vpp {
 
     fn sample(&self) -> Result<Sample, String> {
         let snap = self.read_segment()?;
-        let mut s = Sample::from_snapshot(&snap)?;
+        let mut s = Sample::from_snapshot(snap)?;
         s.at = Some(Instant::now());
         s.main_cpu_ticks = main_thread_ticks(self.pid);
         Ok(s)
@@ -850,6 +864,10 @@ pub struct InterfaceRow {
     pub rx_no_buf_per_sec: f64,
     pub errors_per_sec: f64,
     pub rx_packets: u64,
+    /// Interval counts, including inactive workers. A missing counter or
+    /// a reset is unknown, since reporting zero could suggest RX skew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_delta_by_thread: Option<Vec<Option<u64>>>,
     pub tx_packets: u64,
     pub drops: u64,
 }
@@ -882,7 +900,22 @@ fn role(vpp: &Vpp, names: &[Option<String>], i: u32, name: &str) -> String {
     String::new()
 }
 
-fn interfaces(vpp: &Vpp, a: &Sample, b: &Sample) -> InterfacesView {
+fn rx_delta_by_thread(a: &Sample, b: &Sample, i: usize) -> Vec<Option<u64>> {
+    b.rx_threads
+        .iter()
+        .enumerate()
+        .take_while(|(thread, _)| *thread as u64 <= b.workers)
+        .map(|(thread, row)| {
+            if a.names.get(i) != b.names.get(i) || a.workers != b.workers {
+                return None;
+            }
+            let before = a.rx_threads.get(thread)?.get(i)?.packets;
+            row.get(i)?.packets.checked_sub(before)
+        })
+        .collect()
+}
+
+fn interfaces(vpp: &Vpp, a: &Sample, b: &Sample, per_thread: bool) -> InterfacesView {
     let secs = secs_between(a, b);
     let mut rows = Vec::new();
     for (i, name) in b.names.iter().enumerate() {
@@ -902,6 +935,7 @@ fn interfaces(vpp: &Vpp, a: &Sample, b: &Sample) -> InterfacesView {
             rx_miss_per_sec: d("rx-miss"),
             rx_no_buf_per_sec: d("rx-no-buf"),
             errors_per_sec: d("rx-error") + d("tx-error"),
+            rx_delta_by_thread: per_thread.then(|| rx_delta_by_thread(a, b, i)),
             rx_packets: b.rx.get(i).map(|c| c.packets).unwrap_or(0),
             tx_packets: b.tx.get(i).map(|c| c.packets).unwrap_or(0),
             drops: b.if_counter("drops", i),
@@ -958,6 +992,14 @@ fn render_interfaces(v: &InterfacesView) -> String {
             si(r.rx_no_buf_per_sec),
             si(r.errors_per_sec),
         ));
+        if let Some(counts) = &r.rx_delta_by_thread {
+            o.push_str("    RX packets over sample by thread");
+            for (thread, count) in counts.iter().enumerate() {
+                let n = count.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+                o.push_str(&format!("  {thread}={n}"));
+            }
+            o.push('\n');
+        }
     }
     o
 }
@@ -1629,10 +1671,10 @@ mod tests {
 
     fn pair() -> (Sample, Sample) {
         let t0 = Instant::now();
-        let mut a = Sample::from_snapshot(&snapshot(1)).unwrap();
+        let mut a = Sample::from_snapshot(snapshot(1)).unwrap();
         a.at = Some(t0);
         a.main_cpu_ticks = Some(1000);
-        let mut b = Sample::from_snapshot(&snapshot(3)).unwrap();
+        let mut b = Sample::from_snapshot(snapshot(3)).unwrap();
         b.at = Some(t0 + Duration::from_secs(2));
         b.main_cpu_ticks = Some(1010);
         (a, b)
@@ -1641,7 +1683,7 @@ mod tests {
     #[test]
     fn interfaces_rate_from_two_reads_summed_over_threads() {
         let (a, b) = pair();
-        let v = interfaces(&vpp(), &a, &b);
+        let v = interfaces(&vpp(), &a, &b, false);
         let names: Vec<(&str, &str)> = v
             .interfaces
             .iter()
@@ -1668,6 +1710,36 @@ mod tests {
         let text = render_interfaces(&v);
         assert!(text.contains("octeon0/0"), "{text}");
         assert!(text.contains("1.50k"), "{text}");
+    }
+
+    #[test]
+    fn per_thread_rx_distinguishes_skew_from_missing_counters() {
+        let (a, mut b) = pair();
+        let plain = interfaces(&vpp(), &a, &b, false);
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("rx_delta_by_thread"));
+        let view = interfaces(&vpp(), &a, &b, true);
+        let row = &view.interfaces[1];
+        let counts = row.rx_delta_by_thread.as_ref().unwrap();
+        assert_eq!(counts, &[Some(0), Some(2000), Some(1000)]);
+        assert_eq!(
+            counts.iter().flatten().sum::<u64>() as f64,
+            row.rates.rx_pps * view.interval_secs
+        );
+        assert!(render_interfaces(&view).contains("0=0  1=2000  2=1000"));
+        // Worker 2 did no work, then its counter reset. A short row
+        // (the VLAN) and a reused interface index are unknown too.
+        b.rx_threads[2][2] = a.rx_threads[2][2];
+        assert_eq!(
+            rx_delta_by_thread(&a, &b, 2),
+            [Some(0), Some(2000), Some(0)]
+        );
+        b.rx_threads[2][2].packets = 0;
+        assert_eq!(rx_delta_by_thread(&a, &b, 2)[2], None);
+        assert_eq!(rx_delta_by_thread(&a, &b, 4)[2], None);
+        b.names[2] = Some("new".into());
+        assert_eq!(rx_delta_by_thread(&a, &b, 2), [None; 3]);
     }
 
     #[test]
@@ -1736,16 +1808,16 @@ mod tests {
     fn a_missing_or_retyped_core_entry_is_refused() {
         let mut snap = snapshot(1);
         snap.values.remove("/if/rx");
-        let e = Sample::from_snapshot(&snap).unwrap_err();
+        let e = Sample::from_snapshot(snap).unwrap_err();
         assert!(e.contains("/if/rx"), "{e}");
         let mut snap = snapshot(1);
         snap.values
             .insert("/if/names".into(), Value::Simple(vec![vec![0]]));
-        let e = Sample::from_snapshot(&snap).unwrap_err();
+        let e = Sample::from_snapshot(snap).unwrap_err();
         assert!(e.contains("/if/names"), "{e}");
         let mut snap = snapshot(1);
         snap.values.remove("/if/tx-error");
-        assert!(Sample::from_snapshot(&snap).is_err());
+        assert!(Sample::from_snapshot(snap).is_err());
     }
 
     /// VPP validates the per-thread row one longer than it has threads,
@@ -1912,7 +1984,11 @@ mod tests {
         };
         assert_eq!(p(&[]).op, None);
         let a = p(&["interfaces", "--json", "--interval", "500ms"]);
-        assert_eq!(a.op, Some(VppOp::Interfaces));
+        assert_eq!(a.op, Some(VppOp::Interfaces { per_thread: false }));
+        assert_eq!(
+            p(&["interfaces", "--per-thread"]).op,
+            Some(VppOp::Interfaces { per_thread: true })
+        );
         assert!(a.json);
         assert_eq!(a.interval, Duration::from_millis(500));
         assert_eq!(

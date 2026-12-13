@@ -22,9 +22,11 @@ use std::path::{Path, PathBuf};
 use crate::MODULE_NAME;
 
 /// Every §4.5 map that gets pinned. Order is not significant.
-pub const MAP_NAMES: [&str; 27] = [
+pub const MAP_NAMES: [&str; 29] = [
     "ALLOW_V4",
     "ALLOW_V6",
+    "ALLOW_MODE",
+    "ALLOW_PREFIX",
     "CFG",
     "STATS",
     "REDIRECT_DEVMAP",

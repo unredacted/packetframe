@@ -396,7 +396,7 @@ pub struct DrainStats {
     /// VPP on this platform. See [`FamilyPolicy`].
     pub out_of_family: u64,
     /// Previously-withheld ops moved back into the active map because
-    /// headroom returned. They install on the next drain.
+    /// headroom returned. The next drain can attempt them.
     pub released: u64,
     /// Routes whose resolved path set exceeded [`MAX_FIB_PATHS`] and was
     /// truncated to fit the wire's `u8` count.
@@ -714,19 +714,13 @@ impl Drainer {
             return Err((stats, e));
         }
 
-        // Withdrawals during this drain may have freed slots. Release
-        // parked ops so the NEXT drain retries them — releasing them
-        // mid-drain would re-classify work we just parked in the same
-        // pass. Gated on headroom so this cannot become a spin: with
-        // no headroom nothing is released, and anything released that
-        // still does not fit is simply parked again. Per family, because
-        // headroom is (see `sink::Capacity`): a v6 pool at its mark must
-        // not be re-released on every drain just because v4 has room.
+        // Recompute after every batch, even without a withdrawal: a
+        // previous candidate may no longer resolve or may have failed.
+        // Only prepare up to a batch per family for the NEXT pass.
         if pending.withheld_len() > 0 {
             for v6 in [false, true] {
-                if ledger.has_headroom(v6) {
-                    stats.released += pending.release_withheld_family(v6) as u64;
-                }
+                let slots = ledger.headroom(v6).min(max_ops as u64) as usize;
+                stats.released += pending.release_withheld_family(v6, slots) as u64;
             }
         }
         Ok(stats)

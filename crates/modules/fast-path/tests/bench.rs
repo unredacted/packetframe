@@ -159,7 +159,7 @@ fn median_ns(h: &Harness, pkt: &[u8], repeat: u32, calls: usize, expect_verdict:
 /// block / VLAN).
 fn packetframe_fib_harness() -> Harness {
     let mut h = Harness::new();
-    h.add_allow_v4("10.0.0.0/8");
+    h.reload_allowlists(&["10.0.0.0/8"]);
     h.set_packetframe_fib(true, false);
     h.add_nexthop_v4(
         0,
@@ -243,10 +243,10 @@ fn bench_allowlist_miss() {
     if bench_skip() {
         return;
     }
-    // No allowlist entries at all: the packet parses, does the two
-    // ALLOW_V4 LPM lookups, misses, and XDP_PASSes without mutation,
-    // so a single syscall can carry a large repeat.
-    let h = Harness::new();
+    // Empty allowlist: the packet passes without mutation, so a single
+    // syscall can carry a large repeat.
+    let mut h = Harness::new();
+    h.reload_allowlists(&[]);
     let pkt = Ipv4TcpBuilder::default().build();
 
     let rx_before = h.stat(StatIdx::RxTotal);
@@ -338,4 +338,157 @@ fn trimmed_mean(mut v: Vec<u32>) -> f64 {
     let cut = v.len() / 10;
     let mid = &v[cut..v.len() - cut];
     mid.iter().map(|&x| f64::from(x)).sum::<f64>() / mid.len() as f64
+}
+
+/// Compare the selector with the same program forced through its trie.
+/// Alternate the order of paired batches to spread warm-cache bias. The
+/// reported rate is for BPF execution only, before actual delivery.
+fn paired_allowlist(
+    h: &mut Harness,
+    label: &str,
+    prefixes: &[&str],
+    packets: &[Vec<u8>],
+    forward: bool,
+    repeats: u32,
+) {
+    let modes = h.reload_allowlists(prefixes);
+    assert!(!modes.contains(&0));
+    let (repeat, calls) = bench_params(repeats, FWD_CALLS);
+    let mut samples = [Vec::with_capacity(calls), Vec::with_capacity(calls)];
+    let verdict = if forward {
+        xdp_action::XDP_REDIRECT
+    } else {
+        xdp_action::XDP_PASS
+    };
+    let rx = h.stat(StatIdx::RxTotal);
+    let fwd = h.stat(StatIdx::FwdOk);
+    let matched = h.stat(StatIdx::MatchedDstOnly);
+    let batch = calls.min(100);
+    for (round, start) in (0..calls).step_by(batch).enumerate() {
+        for side in [round % 2, 1 - round % 2] {
+            h.set_allow_modes(if side == 0 { [0, 0] } else { modes });
+            for i in start..(start + batch).min(calls) {
+                let (actual, ns) = h.run_timed(&packets[i % packets.len()], repeat);
+                assert_eq!(actual, verdict, "{label} sample {i}");
+                samples[side].push(ns);
+            }
+        }
+    }
+    let n = 2 * u64::from(repeat) * calls as u64;
+    assert_eq!(h.stat(StatIdx::RxTotal) - rx, n);
+    assert_eq!(h.stat(StatIdx::FwdOk) - fwd, if forward { n } else { 0 });
+    assert_eq!(
+        h.stat(StatIdx::MatchedDstOnly) - matched,
+        if forward { n } else { 0 }
+    );
+    for (name, data) in ["trie", "selector"].into_iter().zip(samples) {
+        let ns = trimmed_mean(data);
+        eprintln!(
+            "allowlist {label} {name}: {ns:.2} ns/pkt, {:.2} program Mpps ({calls} × {repeat})",
+            1000.0 / ns
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + BPF build"]
+fn bench_dual_stack_allowlist() {
+    use common::{
+        insert_vlan_tag, Ipv6TcpBuilder, BUILDER_DST_MAC, FP_CFG_FLAG_IPV4, FP_CFG_FLAG_IPV6,
+        FP_CFG_FLAG_PACKETFRAME_FIB, FP_CFG_FLAG_VLAN_PRESENT,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    if bench_skip() {
+        return;
+    }
+    common::on_one_cpu(|| {
+        let mut h = Harness::new();
+        // Preserve the IPv6 tag on every in-syscall repeat.
+        const VID: u16 = 66;
+        let smac = [2, 0, 0, 0, 0, 1];
+        let dmac = [2, 0, 0, 0, 0, 2];
+        h.set_cfg_flags(
+            FP_CFG_FLAG_IPV4
+                | FP_CFG_FLAG_IPV6
+                | FP_CFG_FLAG_PACKETFRAME_FIB
+                | FP_CFG_FLAG_VLAN_PRESENT,
+        );
+        h.add_devmap_ifindex(LO_IFINDEX);
+        h.add_vlan_resolve(4242, LO_IFINDEX, VID);
+        h.add_rx_mac(LO_IFINDEX, dmac);
+        h.add_rx_mac_on(LO_IFINDEX, VID, BUILDER_DST_MAC);
+        h.add_rx_mac_on(LO_IFINDEX, VID, dmac);
+        h.add_nexthop_v4(0, LO_IFINDEX, smac, dmac);
+        h.add_nexthop_v6(1, 4242, smac, dmac);
+
+        // Spread unique host routes and /64s throughout their parent
+        // networks with odd multipliers. Cap setup as well as runs in CI.
+        let routes = if std::env::var_os("PACKETFRAME_BENCH_QUICK").is_some() {
+            16
+        } else if std::env::var_os("PACKETFRAME_BENCH_FULL_TABLE").is_some() {
+            1_000_000
+        } else {
+            4096
+        };
+        let v4 = |i: u32| Ipv4Addr::from(0x0a00_0000 | (i.wrapping_mul(0x9e37_79b1) & 0xff_ffff));
+        let v6 = |i: u32| {
+            Ipv6Addr::from(
+                (0x2001_0db8_u128 << 96) | (u128::from(i.wrapping_mul(0x9e37_79b1)) << 64),
+            )
+        };
+        for i in 1..=routes {
+            h.add_fib_v4_single(&format!("{}/32", v4(i)), 0);
+        }
+        for i in 1..=routes / 4 {
+            h.add_fib_v6_single(&format!("{}/64", v6(i)), 1);
+        }
+        eprintln!("allowlist FIB: {routes} IPv4, {} IPv6", routes / 4);
+        let mut seed = 17u32;
+        let (_, calls) = bench_params(1, FWD_CALLS);
+        let packets: Vec<_> = (0..calls)
+            .map(|i| {
+                // Xorshift32, fixed seed for equal traffic across runs.
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if i % 2 == 0 {
+                    Ipv4TcpBuilder {
+                        src_ip: [192, 0, 2, 1],
+                        dst_ip: v4(1 + seed % routes).octets(),
+                        ttl: 255,
+                        tcp_flags: TCP_FLAG_ACK,
+                        ..Default::default()
+                    }
+                    .build()
+                } else {
+                    let mut dst = v6(1 + seed % (routes / 4)).octets();
+                    dst[15] = 1;
+                    insert_vlan_tag(
+                        &Ipv6TcpBuilder {
+                            src_ip: Ipv6Addr::LOCALHOST.octets(),
+                            dst_ip: dst,
+                            hop_limit: 255,
+                            ..Default::default()
+                        }
+                        .build(),
+                        VID,
+                    )
+                }
+            })
+            .collect();
+        let hit = ["10.0.0.0/8", "2001:db8::/32"];
+        paired_allowlist(&mut h, "hot", &hit, &packets[..2], true, FWD_REPEAT);
+        // One run per address so repeats cannot hide cold trie walks.
+        paired_allowlist(&mut h, "spread", &hit, &packets, true, 1);
+        paired_allowlist(
+            &mut h,
+            "miss",
+            &["198.51.100.0/24", "2001:db8::/64"],
+            &packets,
+            false,
+            FWD_REPEAT,
+        );
+        paired_allowlist(&mut h, "empty", &[], &packets, false, FWD_REPEAT);
+    });
 }
