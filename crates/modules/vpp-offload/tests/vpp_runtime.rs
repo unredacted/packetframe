@@ -3860,13 +3860,15 @@ fn a_backlog_blocks_the_release_and_an_empty_sample_never_tears_down() {
     );
 }
 
-/// The kernel rx-mode kick runs for each member port as soon as its VF
-/// has settled, then once more after the attach pass — the PF-side half
-/// of bringing a VF up on a shared LMAC.
+/// The kernel rx-mode kick runs for each member port after a fresh
+/// VPP's attach pass — once, after the whole pass, because a kick in the
+/// middle of it shares the PF's NIC mailbox with VPP's pool setup for
+/// the later ports (`attach::MailboxReport`). A quick pass waits no
+/// longer than itself.
 ///
-/// w8 (primary, 2026-08-13) is the evidence this encodes: a single
-/// stable VPP — zero `VerifyFailed`, promisc vote acknowledged — and
-/// eth4's `rx_drops` froze within a second of device attach anyway,
+/// w8 (primary, 2026-08-13) is the evidence the kick itself encodes: a
+/// single stable VPP — zero `VerifyFailed`, promisc vote acknowledged —
+/// and eth4's `rx_drops` froze within a second of device attach anyway,
 /// with the AF's channel-default entries 2004/2005 `enabled: no` at
 /// tFAIL. Only a PF-side rx-mode event re-installs them (five-for-five
 /// in the w6 kick cycles), so the module must issue that event itself,
@@ -3890,6 +3892,9 @@ fn the_rx_mode_kick_runs_per_member_after_the_device_attach() {
     let rt = runtime_for(&fake, 2);
     let kicks = Rc::new(RefCell::new(Vec::new()));
     rt.rx_mode_kick(Box::new(Recording(Rc::clone(&kicks))));
+    let slept = Rc::new(RefCell::new(Vec::new()));
+    let s2 = Rc::clone(&slept);
+    rt.mailbox_sleeper(Box::new(move |d| s2.borrow_mut().push(d)));
 
     let mut d = Driver::new();
     let t0 = Instant::now();
@@ -3905,8 +3910,13 @@ fn the_rx_mode_kick_runs_per_member_after_the_device_attach() {
     let (_, _) = run_until(&mut d, &rt, t0, |d| d.state() == State::Ready);
     assert_eq!(
         kicks.borrow().as_slice(),
-        ["eth4", "eth4"],
-        "per member port: one kick once its VF settles, one after the pass"
+        ["eth4"],
+        "per member port, once, after the pass: none while devices open"
+    );
+    assert!(
+        slept.borrow().is_empty(),
+        "a quick pass waits for nothing: {:?}",
+        slept.borrow()
     );
 }
 

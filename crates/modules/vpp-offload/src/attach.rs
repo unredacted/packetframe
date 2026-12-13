@@ -30,6 +30,8 @@
 //! installed and silently drops. The supervisor orders
 //! `AttachDevices` ahead of `StartResync` for exactly this reason.
 
+use std::time::{Duration, Instant};
+
 use packetframe_common::config::Ipv4Prefix;
 
 use crate::vpp_api::generated::{
@@ -300,27 +302,138 @@ pub fn attach_ports(
     mode: AttachMode,
     loop_idx: u32,
 ) -> Result<Vec<AttachedPort>, AttachError> {
-    attach_ports_with(t, ports, known, mode, loop_idx, &mut |_| {})
+    attach_ports_with(
+        t,
+        ports,
+        known,
+        mode,
+        loop_idx,
+        &mut |_| {},
+        &mut MailboxReport::default(),
+    )
+}
+
+/// How long one VF-touching step of the pass may take before it is taken
+/// as a VF mailbox message that timed out in VPP.
+///
+/// VPP's octeon driver gives up on a mailbox reply after 3 s (roc's
+/// `MBOX_RSP_TIMEOUT`); a healthy step answers in milliseconds, and a
+/// starved host's in well under a second. A step this slow most likely
+/// had a message time out in VPP while the kernel PF was still relaying
+/// it to the AF, which the kernel keeps doing for about 6 s more (the
+/// paired `AF not responding to VF0 messages` lines on the reference
+/// deployment are 6 s apart). See [`MailboxReport`].
+pub const SLOW_VF_STEP: Duration = Duration::from_secs(2);
+
+/// What one attach pass did through the NIC mailbox, for the kernel PF's
+/// half of the attach (the runtime's rx-mode kick).
+///
+/// ## Why the kicks wait for a pass that opens devices
+///
+/// On an RVU NIC each VF's messages to the admin function (AF) are
+/// relayed by its port's kernel PF, over the same PF-to-AF mailbox the
+/// PF's own messages use. VPP's octeon driver opens one NPA (buffer
+/// pool) LF for the whole process, on the first device it opens, so the
+/// pools of every LATER port in the pass are created through the first
+/// port's VF, and so through the first port's kernel PF. A kernel rx-mode
+/// kick sends that same PF's own `NIX_SET_RX_MODE`. Kicked as soon as
+/// the first port settled (#451), it ran while the next ports' pools
+/// were being set up through the same mailbox.
+///
+/// On the reference deployment (2026-12-07 and 2026-12-12) that mailbox
+/// stalled at fresh VPP starts, and after a relay timed out VPP's
+/// later pool inits were misdelivered: two of them landed in the kernel
+/// PF's own pool LF and killed two of its receive queues, and another
+/// port came up with a send queue that never drained. The stall itself
+/// is AF starvation on a loaded host (other gateways run the same kicks
+/// and never stall), but a PF-side message in the middle of the pool
+/// setup is one more thing in that mailbox, holding the PF's mailbox
+/// lock while the AF is slow, in exactly the window where a late reply
+/// gets misparsed. So a pass that opens a device sends no kick until the
+/// pass is over, and if a step looked like a timed-out message
+/// ([`SLOW_VF_STEP`]) the runtime first waits out the kernel's relay.
+///
+/// An adopted VPP's pass opens nothing: each port's re-assert relays
+/// through its own PF only, so its kick still follows it at once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MailboxReport {
+    /// Ports whose device this pass opened (`dev_attach`): VPP created
+    /// their queues and buffer pools.
+    pub opened: Vec<String>,
+    /// Ports whose settle callback this pass withheld because it opened
+    /// a device. The caller owes each a kick once the pass is over.
+    pub held: Vec<String>,
+    /// When the first port was held: how long the kernel PFs have waited.
+    pub held_since: Option<Instant>,
+    /// The slowest VF-touching step: `(port, step, how long)`.
+    pub slowest: Option<(String, &'static str, Duration)>,
+    /// When the last step at least [`SLOW_VF_STEP`] long ended.
+    pub last_slow_end: Option<Instant>,
+}
+
+impl MailboxReport {
+    /// Withhold `port`'s settle callback until the pass is over.
+    fn hold(&mut self, port: &str) {
+        self.held_since.get_or_insert_with(Instant::now);
+        self.held.push(port.to_string());
+    }
+
+    /// Time `step` on `port` and keep the slowest.
+    fn timed<T>(
+        &mut self,
+        port: &str,
+        step: &'static str,
+        f: impl FnOnce() -> Result<T, AttachError>,
+    ) -> Result<T, AttachError> {
+        let began = Instant::now();
+        let out = f();
+        let ended = Instant::now();
+        self.observe(port, step, ended.saturating_duration_since(began), ended);
+        out
+    }
+
+    /// Record one step's duration, ending at `ended`.
+    pub fn observe(&mut self, port: &str, step: &'static str, took: Duration, ended: Instant) {
+        if self.slowest.as_ref().is_none_or(|(_, _, d)| took > *d) {
+            self.slowest = Some((port.to_string(), step, took));
+        }
+        if took >= SLOW_VF_STEP {
+            self.last_slow_end = Some(ended);
+        }
+    }
+
+    /// How long from `now` the kernel PF's kicks should still wait: until
+    /// `settle` after the last slow step, or not at all. Zero when the
+    /// pass opened nothing.
+    pub fn hold_left(&self, now: Instant, settle: Duration) -> Duration {
+        if self.opened.is_empty() {
+            return Duration::ZERO;
+        }
+        self.last_slow_end.map_or(Duration::ZERO, |end| {
+            (end + settle).saturating_duration_since(now)
+        })
+    }
 }
 
 /// [`attach_ports`], calling `vf_settled` with a port's name as soon as
-/// its VF has sent the AF its last rx-mode change: after the promisc
-/// vote, before its VLAN subifs and before the next port. On both the
-/// fresh path (after the port start) and the reuse path (after the
-/// re-asserted state).
+/// its kernel PF may be kicked, and recording in `report` what the pass
+/// did through the NIC mailbox.
 ///
-/// That is the moment the kernel PF's rx-mode kick belongs (see
-/// `runtime::RxModeKick`). The VF's port start disables the AF's
-/// channel-default MCAM entries for its LMAC, which leaves the kernel PF
-/// receiving only frames addressed to its own MAC: a bridge member
-/// stops receiving, and every member stops receiving multicast. A kick
-/// held back until the whole pass is done leaves each port in that state
-/// while every later port attaches, a second or more per fresh VPP.
+/// On the reuse path (an adopted VPP) that is right after the port's
+/// re-asserted state, its promisc vote included: on the reference
+/// hardware the re-assert disables the AF's channel-default MCAM entries
+/// for its LMAC, and a kick held back until the pass (and the IPv6
+/// hand-back after it) was done left a bridge member deaf for over a
+/// second (see `runtime::RxModeKick`).
 ///
-/// The reuse path needs it as much: on the reference hardware the
-/// re-assert of an adopted port's state disables the same entries again,
-/// and a kick held back until the pass (and the IPv6 hand-back after it)
-/// is done left a bridge member deaf for over a second.
+/// A port whose device this pass opens is never reported settled here,
+/// and neither is any port after one: VPP is still setting up buffer
+/// pools through the first opened port's kernel PF, and a kick in the
+/// middle of that shares its mailbox ([`MailboxReport`]). Each goes into
+/// `report.held` instead, and the caller kicks it after the pass. The
+/// cost is that a fresh VPP's ports stay deaf to frames not addressed to
+/// their own MAC until the whole pass is done (a second or two), as they
+/// did before #451.
 pub fn attach_ports_with(
     t: &mut Transport,
     ports: &[PortAttach],
@@ -328,6 +441,7 @@ pub fn attach_ports_with(
     mode: AttachMode,
     loop_idx: u32,
     vf_settled: &mut dyn FnMut(&str),
+    report: &mut MailboxReport,
 ) -> Result<Vec<AttachedPort>, AttachError> {
     // One dump for the whole pass: it both confirms recorded indices
     // still exist and is the only way to see link state.
@@ -360,21 +474,32 @@ pub fn attach_ports_with(
                 // Admin-up is still asserted: controller deploys and
                 // udapi provisioning can flap interface state under us,
                 // and this is the reconcile point.
-                set_admin_up(t, p, idx)?;
-                set_mtu(t, p, idx)?;
+                report.timed(&p.port, "sw_interface_set_flags", || {
+                    set_admin_up(t, p, idx)
+                })?;
+                report.timed(&p.port, "sw_interface_set_mtu", || set_mtu(t, p, idx))?;
                 // Re-asserted on the reuse path too, for the same
                 // reason admin-up is: a controller deploy or a udapi
                 // provisioning cycle can reset interface state under a
                 // running VPP, and this is the reconcile point. A MAC
                 // that silently reverted would punt every steered frame
                 // while every counter stayed healthy.
-                let vpp_name = set_mac(t, p, idx, p.pf_mac)?;
-                set_accept_macs(t, p, idx, true)?;
-                set_promisc_on(t, p, idx)?;
+                let vpp_name = report.timed(&p.port, "sw_interface_set_mac_address", || {
+                    set_mac(t, p, idx, p.pf_mac)
+                })?;
+                report.timed(&p.port, "accept_macs", || set_accept_macs(t, p, idx, true))?;
+                report.timed(&p.port, "sw_interface_set_promisc", || {
+                    set_promisc_on(t, p, idx)
+                })?;
                 // The re-assert reached the AF too and disabled the
                 // kernel PF's defaults again: restore them before the
-                // next port, as on the fresh path.
-                vf_settled(&p.port);
+                // next port, unless this pass opened a device before it
+                // (see `MailboxReport`).
+                if report.opened.is_empty() {
+                    vf_settled(&p.port);
+                } else {
+                    report.hold(&p.port);
+                }
                 set_unnumbered(t, p, idx, loop_idx)?;
                 let subifs = ensure_vlan_subifs(t, p, idx, loop_idx, &existing)?;
                 out.push(AttachedPort {
@@ -419,21 +544,37 @@ pub fn attach_ports_with(
             );
         }
 
-        let dev_index = attach_device(t, p)?;
-        let sw_if_index = create_port_if(t, p, dev_index)?;
-        set_admin_up(t, p, sw_if_index)?;
-        set_mtu(t, p, sw_if_index)?;
+        // Recorded before the open is asked for: a failed or timed-out
+        // open may have reached the AF all the same.
+        report.opened.push(p.port.clone());
+        let dev_index = report.timed(&p.port, "dev_attach", || attach_device(t, p))?;
+        let sw_if_index = report.timed(&p.port, "dev_create_port_if", || {
+            create_port_if(t, p, dev_index)
+        })?;
+        report.timed(&p.port, "sw_interface_set_flags", || {
+            set_admin_up(t, p, sw_if_index)
+        })?;
+        report.timed(&p.port, "sw_interface_set_mtu", || {
+            set_mtu(t, p, sw_if_index)
+        })?;
         // Order matters and is not arbitrary: MAC before unnumbered,
         // both before the port is announced as attached. A port handed
         // to the sink before it can forward is a port the FIB will
         // resolve routes onto while every packet dies at
         // `ip4-not-enabled`.
-        let vpp_name = set_mac(t, p, sw_if_index, p.pf_mac)?;
-        set_accept_macs(t, p, sw_if_index, false)?;
-        set_promisc_on(t, p, sw_if_index)?;
-        // The VF's last rx-mode change is in: its kernel PF can be
-        // restored now rather than after every later port.
-        vf_settled(&p.port);
+        let vpp_name = report.timed(&p.port, "sw_interface_set_mac_address", || {
+            set_mac(t, p, sw_if_index, p.pf_mac)
+        })?;
+        report.timed(&p.port, "accept_macs", || {
+            set_accept_macs(t, p, sw_if_index, false)
+        })?;
+        report.timed(&p.port, "sw_interface_set_promisc", || {
+            set_promisc_on(t, p, sw_if_index)
+        })?;
+        // The VF's last rx-mode change is in, but VPP may still create
+        // later ports' pools through this port's kernel PF: its kick
+        // waits for the pass to end (`MailboxReport`).
+        report.hold(&p.port);
         set_unnumbered(t, p, sw_if_index, loop_idx)?;
         // A freshly created parent cannot have subifs, so the dump
         // taken before this pass is still the right reuse authority:
@@ -1743,6 +1884,76 @@ fn set_admin_up(t: &mut Transport, p: &PortAttach, sw_if_index: u32) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slowest step is kept, and only a step of at least
+    /// [`SLOW_VF_STEP`] marks when the relay settle starts.
+    #[test]
+    fn the_report_keeps_the_slowest_step_and_the_last_slow_one() {
+        let t0 = Instant::now();
+        let mut r = MailboxReport::default();
+        r.observe("eth2", "dev_attach", Duration::from_millis(40), t0);
+        assert_eq!(r.last_slow_end, None, "a healthy step is not slow");
+        r.observe(
+            "eth4",
+            "dev_create_port_if",
+            Duration::from_secs(6),
+            t0 + Duration::from_secs(7),
+        );
+        r.observe(
+            "eth4",
+            "sw_interface_set_flags",
+            Duration::from_secs(3),
+            t0 + Duration::from_secs(10),
+        );
+        r.observe(
+            "eth5",
+            "dev_attach",
+            Duration::from_millis(5),
+            t0 + Duration::from_secs(11),
+        );
+        assert_eq!(
+            r.slowest,
+            Some((
+                "eth4".to_string(),
+                "dev_create_port_if",
+                Duration::from_secs(6)
+            ))
+        );
+        assert_eq!(
+            r.last_slow_end,
+            Some(t0 + Duration::from_secs(10)),
+            "the settle runs from the LAST slow step"
+        );
+    }
+
+    /// No hold for a pass that opened nothing or saw no slow step; after
+    /// a slow one, the hold runs `settle` from its end and never past it.
+    #[test]
+    fn the_hold_runs_from_the_last_slow_step_and_is_bounded() {
+        let settle = Duration::from_secs(7);
+        let t0 = Instant::now();
+        let mut r = MailboxReport::default();
+        r.observe("eth2", "dev_attach", Duration::from_secs(6), t0);
+        assert_eq!(r.hold_left(t0, settle), Duration::ZERO, "nothing opened");
+
+        let mut r = MailboxReport {
+            opened: vec!["eth2".into()],
+            ..Default::default()
+        };
+        r.observe("eth2", "dev_attach", Duration::from_millis(30), t0);
+        assert_eq!(r.hold_left(t0, settle), Duration::ZERO, "no slow step");
+
+        r.observe("eth2", "dev_create_port_if", Duration::from_secs(3), t0);
+        assert_eq!(r.hold_left(t0, settle), settle, "never more than `settle`");
+        assert_eq!(
+            r.hold_left(t0 + Duration::from_secs(5), settle),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            r.hold_left(t0 + Duration::from_secs(9), settle),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn device_id_is_scheme_qualified() {
