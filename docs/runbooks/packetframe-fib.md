@@ -1661,6 +1661,58 @@ The staleness this accepts is the one a session loss already accepts:
 until the replay reaches a route, it forwards where it did when the
 daemon stopped. The age bound caps how far behind that can be.
 
+### Measuring a seed under traffic
+
+The programmer yields between chunks and can resume on a different
+worker. `route_ledger_seeded` reports the sum of the individual chunks'
+wall times (`seed_chunk_ms`) and their scheduler counters
+(`seed_cpu_ms` running, `seed_wait_ms` runnable and waiting). The gap
+between `took_ms` and `seed_chunk_ms` includes neighbour handling,
+timers and time waiting to resume. A blocked call inside a chunk can
+also cost wall time without adding runnable wait. Missing or regressing
+`/proc/thread-self/schedstat` readings omit both scheduler totals and
+stop further moves. A kernel without wait accounting can report zero
+wait even under load.
+
+At a chunk boundary at least two seconds after the last sample, the
+programmer checks whether its chunks waited longer than they ran and
+waited at least 200 ms. It can move once to a CPU at least 75% idle
+over that window (`/proc/stat`), quietest first. It skips a worker
+already on such a CPU. Both samples need a published control-plane
+set with at least two CPUs. The worker must already be within that
+set and its own affinity must allow the destination. A worker with a
+single allowed CPU, a box without VPP placement or one where every
+CPU carries a queue IRQ keeps its normal scheduling.
+
+Only the calling worker changes affinity. It selects one CPU and
+immediately restores its mask, before applying the next chunk. Linux
+can migrate it again at any time. `seed_cpu_moves` counts these moves.
+There are no changes to IRQs, priorities, VPP's core fence or the
+forwarding gates. If a move or restore fails, check the journal and
+the worker's `Cpus_allowed_list` in `/proc/<pid>/task/<tid>/status`.
+The seed continues without further moves after an error.
+
+**Validate on the target hardware** with a traffic generator and a
+receiver. Alternate the baseline and candidate builds over several
+clean restarts, first idle and then at identical offered traffic.
+Keep the ledger contents, attestation, VPP restart mode, CPU policy,
+queue layout and route feed alike. Include a run with competing work
+on one of several allowed CPUs and a run without a spare CPU.
+
+1. Record the worker masks after placement and after seeding. Check
+   the journal for each destination CPU. Confirm no moves in the
+   no-spare case and no lasting change in either case.
+2. From `packetframe events --json`, compare `process_start` to
+   `route_ledger_seeded`, route counts, failures and the times above.
+   For `dry-run until-seeded`, record `dry_run_released`'s trigger and
+   `held_ms`. Record VPP steering separately where applicable.
+3. Measure time to sustained correct delivery at the receiver across
+   both address families, including more-specific routes. Correlate
+   with fast-path forwarding counters to distinguish kernel delivery.
+   Compare delivered packets, p99 latency, NIC drops and softnet drops
+   and time squeezes over the same interval. Reject a shorter seed
+   that degrades delivery, latency or route correctness.
+
 ### The GC over earlier routes waits for FRR's upstreams
 
 **The incident this answers (primary, 2026-10-30, a firmware upgrade's

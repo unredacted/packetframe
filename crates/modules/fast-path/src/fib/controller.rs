@@ -442,9 +442,8 @@ impl RouteController {
             completeness,
             feed_session,
         } = signals;
-        // Dedicated runtime. `worker_threads(2)` keeps task count to
-        // what Phase 3 actually needs; the resolver, programmer, and
-        // BMP station are all I/O-bound so CPU is never the limit.
+        // The programmer's CPU-bound seed yields between chunks. Both
+        // workers can also run the resolver and route source.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

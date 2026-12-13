@@ -1679,6 +1679,7 @@ struct PendingSeed {
     ledger: RouteLedger,
     cursor: SeedCursor,
     started: Instant,
+    cpu: super::seed_cpu::SeedCpu,
     advertisements: u64,
     failed: u64,
     first_error: Option<String>,
@@ -1976,6 +1977,7 @@ impl FibProgrammer {
             cursor: ledger.seed_cursor(),
             ledger,
             started: Instant::now(),
+            cpu: super::seed_cpu::SeedCpu::new(),
             advertisements: 0,
             failed: 0,
             first_error: None,
@@ -2487,6 +2489,7 @@ impl FibProgrammer {
         let Some(mut p) = self.seed.take() else {
             return;
         };
+        let chunk = p.cpu.begin();
         let mut routes: Vec<SeededRoute> = Vec::with_capacity(SEED_CHUNK);
         let mut writes: Vec<(FibWrite, bool)> = Vec::with_capacity(SEED_CHUNK);
         let mut queued: HashSet<IpPrefix> = HashSet::with_capacity(SEED_CHUNK);
@@ -2537,6 +2540,7 @@ impl FibProgrammer {
             });
         }
         self.flush_seed_writes(&mut p, &mut routes, &mut writes);
+        p.cpu.end(chunk);
         if whole {
             self.finish_seed(p);
         } else {
@@ -2696,7 +2700,7 @@ impl FibProgrammer {
         if p.failed > 0 {
             ev = ev.field("failed", p.failed);
         }
-        ev.emit();
+        p.cpu.report(ev).emit();
         if let Some(status) = &self.ledger_status {
             let mut st = status.lock().expect("ledger status lock");
             st.start = StartReport::Seeded;
