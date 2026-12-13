@@ -36,6 +36,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 - A fresh VPP's attach no longer kicks each port's kernel PF (the allmulti toggle that restores its receive) while later ports are still opening: VPP sets up every port's buffer pools through the first port's PF, and a PF message in the middle of that shares the NIC mailbox with it. The kicks run once the whole pass is done, and after a step slow enough to be a timed-out mailbox message they wait up to 7 s more for the kernel's relay of it to end. A `pf_mailbox_held` event records each hold. Ports of a fresh VPP stay deaf to frames not addressed to their own MAC until the pass ends, typically a second or two; an adopted VPP's ports are still kicked one by one. [#484](https://github.com/unredacted/packetframe/pull/484)
 
+**fast-path**
+
+- The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
+
 ## [0.6.14] - 2026-12-08
 
 A point release on 0.6.13 for HA route-ledger replicas. A primary no longer pushes its table to the standby while its route source is still delivering it, so a restart under a full table cannot replace the standby's whole attested replica with the part loaded so far. Configs, route ledgers and the replica format carry over unchanged, and a 0.6.13 standby accepts a 0.6.14 primary's pushes and the other way round.
