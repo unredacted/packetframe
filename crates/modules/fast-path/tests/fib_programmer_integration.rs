@@ -4771,6 +4771,43 @@ fn a_resync_and_its_gc_give_the_runtime_back_between_chunks() {
     assert_eq!(t.mirror_counts(), (0, 0));
 }
 
+/// A fully confirmed mirror needs no sweep, but the GC still closes
+/// the seed and marks the session loaded for the replica pusher.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_fully_confirmed_replay_skips_the_mirror_walk() {
+    use ledger::*;
+    let routes: Vec<_> = many_v6_64s(MANY_CHUNKS)
+        .into_iter()
+        .map(|p| route(p, nh6()))
+        .collect();
+    let t = OneFreeWorker::new(Some(ledger(&routes, now_unix())));
+    t.h.run(async {
+        for r in &routes {
+            t.h.handle
+                .apply_route_event(add(r.prefix, nh6()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(t.unconfirmed(), 0);
+        let before = t.polls.polls();
+        t.h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+        assert!(t.polls.polls() - before < MANY_CHUNKS / WALK_CHUNK - 1);
+        let snap =
+            t.h.handle
+                .replica_snapshot(IDENTITY.into(), now_unix())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(snap.counts.prefixes() as usize, MANY_CHUNKS);
+    });
+    let status = t.status.lock().unwrap();
+    assert_eq!(status.seed.as_ref().unwrap().reconciled.unwrap().1, 0);
+}
+
 /// No command overtakes a `Resync` or an `InitiationComplete`. Both walk
 /// the mirror a chunk at a time and the run loop serves neighbour events
 /// and its timers between chunks, but never a command:
@@ -5179,9 +5216,8 @@ fn neighbour_events_are_served_between_a_walks_chunks() {
 /// (`withdraw_from_mirror`). A GC's walk lists the mirror, so it would
 /// never reach that prefix again, and the debt would hold
 /// `has_session_routes`, which a second tier keeps its deferral open on,
-/// true for good. The walk therefore appends such prefixes after the
-/// mirror's. The mirror here is two chunks of local routes, so the owed
-/// prefix is reached only in the walk's third.
+/// true for good. Here the mirror still holds two chunks of local routes
+/// but no unseen advertisements, so the retry walks only the owed keys.
 ///
 /// The delete fails in the kernel, on a thread whose deletes a seccomp
 /// filter refuses, and lands from the test's own thread. This test once
@@ -6888,6 +6924,14 @@ fn a_box_still_loading_its_table_has_nothing_to_push() {
             .unwrap();
     });
     assert_eq!(snap(&h).expect("loaded").counts.prefixes(), 2);
+    // A periodic request that waited out its budget must not start a
+    // full encoding. A stop still snapshots the same, loaded mirror.
+    let expired = h.run(async {
+        h.handle
+            .replica_snapshot_until(IDENTITY.into(), now_unix(), std::time::Instant::now())
+            .await
+    });
+    assert!(expired.unwrap_err().contains("deadline expired"));
     assert!(!encode(&h).loading);
     // The session drops and comes back: re-confirming the old routes is
     // not the new session's whole table.
