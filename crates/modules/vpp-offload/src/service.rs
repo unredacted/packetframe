@@ -2234,6 +2234,15 @@ fn run_loop(
         // replacement, and its fresh VPP's verify reads the queues itself.
         let watching = matches!(driver.state(), State::Steered) && restart_watch.is_none();
         if let Some(why) = runtime.queue_tick(Instant::now(), watching) {
+            // The evidence first: the restart replaces the VPP that holds
+            // it ([`crate::queue_report`]).
+            let report = runtime.queue_report(&why);
+            tracing::warn!(
+                report = %report
+                    .as_ref()
+                    .map_or_else(|| "not written".to_string(), |p| p.display().to_string()),
+                "stuck port queues written down before VPP is replaced"
+            );
             let id = format!(
                 "queues-{}",
                 std::time::SystemTime::now()

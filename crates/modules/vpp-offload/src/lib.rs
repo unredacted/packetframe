@@ -77,6 +77,7 @@ pub mod ntuple;
 pub mod port_wait;
 pub mod process;
 pub mod queue_health;
+pub mod queue_report;
 pub mod resources;
 pub mod restart;
 pub mod runtime;

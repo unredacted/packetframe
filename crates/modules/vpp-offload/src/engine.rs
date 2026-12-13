@@ -5759,22 +5759,29 @@ impl ConvergenceEngine {
     /// `show device debug` over `cli_inband`; `None` when there is no
     /// transport or VPP refused the command.
     fn device_debug(&mut self) -> Result<Option<String>, TransportError> {
+        let r = self.cli_text(crate::queue_health::COMMAND)?;
+        if r.is_none() {
+            tracing::debug!(
+                "`{}` refused; port queues are not checked",
+                crate::queue_health::COMMAND
+            );
+        }
+        Ok(r)
+    }
+
+    /// One CLI command's output over `cli_inband`; `None` when there is
+    /// no transport or VPP refused the command. For reads only: the
+    /// queue scan, and the report written before a stuck-queue restart
+    /// ([`crate::queue_report`]).
+    pub(crate) fn cli_text(&mut self, cmd: &str) -> Result<Option<String>, TransportError> {
         let Some(t) = self.transport.as_mut() else {
             return Ok(None);
         };
         let r = t.request::<CliInband, CliInbandReply>(CliInband {
             context: 0,
-            cmd: crate::queue_health::COMMAND.into(),
+            cmd: cmd.into(),
         })?;
-        if r.retval != 0 {
-            tracing::debug!(
-                retval = r.retval,
-                "`{}` refused; port queues are not checked",
-                crate::queue_health::COMMAND
-            );
-            return Ok(None);
-        }
-        Ok(Some(r.reply))
+        Ok((r.retval == 0).then_some(r.reply))
     }
 
     /// Every owned member interface that cannot forward right now,

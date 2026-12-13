@@ -9831,3 +9831,71 @@ fn a_queue_scan_that_loses_the_socket_reconnects_and_judges_nothing() {
     assert_eq!(rt.queue_tick(t1 + WATCH_EVERY, true), None);
     assert!(rt.queue_tick(t1 + WATCH_PERSIST, true).is_some());
 }
+
+/// Before the watch's restart, the stuck VPP is asked for its view of
+/// the queues — in order, on the live connection — and the report goes
+/// into the diagnostics directory, owner-only, beside VPP's own output.
+/// (The kernel's half reads debugfs and `/dev/kmsg`, which a test host
+/// may not have: it is best effort and may say so in the file.)
+#[test]
+fn a_stuck_queue_is_written_down_before_vpp_is_replaced() {
+    use packetframe_vpp_offload::queue_health::WATCH_PERSIST;
+    use packetframe_vpp_offload::queue_report::VPP_COMMANDS;
+    let fake = Fake::start_behaving(
+        "stuck-report",
+        Behaviour {
+            show_device_debug: STUCK_TX,
+            ..Default::default()
+        },
+    );
+    let rt = runtime_for(&fake, 1);
+    let diag = std::env::temp_dir()
+        .join(format!("pf-queue-report-{}", std::process::id()))
+        .join("vpp-diag");
+    let _ = std::fs::remove_dir_all(diag.parent().unwrap());
+    rt.diagnostics_dir(diag.clone());
+    connected(&rt);
+    let t0 = Instant::now();
+    rt.queue_tick(t0, true);
+    let why = rt.queue_tick(t0 + WATCH_PERSIST, true).expect("stuck");
+    fake.drain_events();
+
+    let report = rt.queue_report(&why);
+
+    let asked: Vec<String> = fake
+        .drain_events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            fake_vpp::Event::Msg(m) => m.strip_prefix("cli ").map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked, VPP_COMMANDS,
+        "VPP's view, in order, while it still runs"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = report.expect("written into the diagnostics directory");
+        assert!(path.starts_with(&diag), "{}", path.display());
+        let text = std::fs::read_to_string(&path).expect("readable");
+        assert!(
+            text.starts_with("# PacketFrame stuck port queue report\n"),
+            "{text}"
+        );
+        assert!(text.contains("# stuck: octeon1/0 (pci/0002:03:00.1) tx queue 0 is full"));
+        assert!(text.contains("===== vpp: show device debug =====\n"));
+        assert!(
+            text.contains("n_enq 1024 sq_nb_desc 1024"),
+            "the stuck reading itself"
+        );
+        assert!(text.contains("===== kernel log ====="));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "owner-only, like VPP's own output");
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(report.is_none(), "no diagnostics directory off Linux");
+    let _ = std::fs::remove_dir_all(diag.parent().unwrap());
+}

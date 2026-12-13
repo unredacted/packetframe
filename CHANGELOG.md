@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- A steered VPP's port queues are read every 10 s, not only at verify. A queue faulty at every scan for 20 s (a send queue full and not draining, or a receive pool at limit 0) makes the `ports` row and overall health Unhealthy with `PORT QUEUES STUCK`, and the daemon replaces VPP as `packetframe vpp restart` would, at most once every 15 min. [#483](https://github.com/unredacted/packetframe/pull/483)
+- A steered VPP's port queues are read every 10 s, not only at verify. A queue faulty at every scan for 20 s (a send queue full and not draining, or a receive pool at limit 0) makes the `ports` row and overall health Unhealthy with `PORT QUEUES STUCK`, and the daemon replaces VPP as `packetframe vpp restart` would, at most once every 15 min. Before that restart it writes the stuck queue's state, as VPP and the kernel's RVU debugfs see it, to `queues-<unix seconds>.txt` in the diagnostics directory. [#483](https://github.com/unredacted/packetframe/pull/483)
 
 ## [0.6.14] - 2026-12-08
 

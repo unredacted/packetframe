@@ -6580,6 +6580,30 @@ faulty at every scan for **20 s** is stuck:
   restart. Traffic is on the eBPF tier while the fresh VPP loads, and
   that VPP's verify reads its queues before anything is steered back.
 
+Before that restart it writes down what the stuck queue looked like,
+because a fresh VPP clears the state that explains it. The report is
+`queues-<unix seconds>.txt` in the diagnostics directory
+(`<state-dir>/vpp-diag/`, owner-only, the newest five kept), and the
+journal names its path (`stuck port queues written down before VPP is
+replaced`). It holds:
+
+- VPP's view, taken while the stuck VPP still runs: `show device
+  debug`, `show errors`, `show hardware-interfaces detail`, `show
+  threads`;
+- the NIC's view, from the kernel's RVU debugfs
+  (`/sys/kernel/debug/octeontx2`): the resource map `rsrc_alloc`, and for
+  the stuck queue's VF every NIX send-queue context (`nix/sq_ctx`) and
+  the NPA aura contexts VPP's pools use (`npa/aura_ctx`);
+- the kernel log's last 300 lines.
+
+What it tells apart: VPP's `n_enq` is a count the driver keeps itself,
+packets added on enqueue and buffers taken back once the hardware frees
+them. A send-queue context whose head has caught up with its tail means
+the hardware sent everything and the count drifted to full; one still
+holding descriptors, or in an error state, means the hardware queue
+halted. Any part that cannot be read says why in the file, and nothing
+in the report holds the restart up.
+
 It restarts **at most once every 15 min**. A queue that sticks again
 inside that gap is reported on the `ports` row and the journal (`PORT
 QUEUES STUCK again within the restart gap`) and left alone: a restart

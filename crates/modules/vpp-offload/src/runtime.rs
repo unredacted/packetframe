@@ -3244,6 +3244,68 @@ impl Runtime {
         }
     }
 
+    /// Write down what the stuck queues look like ([`crate::queue_report`])
+    /// before the watch's restart replaces the VPP that holds the
+    /// evidence: VPP's view while it still runs, the NIC's from the
+    /// kernel, the kernel log's tail. Into the diagnostics directory; the
+    /// file's path, or `None` (and why, in the journal) when there is no
+    /// directory to write to. Never fails the restart.
+    pub fn queue_report(&self, why: &str) -> Option<PathBuf> {
+        use crate::queue_report::{host_sections, render, Section, VPP_COMMANDS};
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut c = self.core.borrow_mut();
+        let faults = c.queue_watch.stuck().to_vec();
+        let mut sections = Vec::new();
+        for cmd in VPP_COMMANDS {
+            let body = match c.engine.cli_text(cmd) {
+                Ok(Some(t)) => Ok(t),
+                Ok(None) => Err("VPP refused it, or there is no API connection".into()),
+                Err(e) => {
+                    // As after a failed queue scan: no reply left in flight.
+                    c.engine.disconnect();
+                    let _ = c.engine.api_ready();
+                    Err(format!("the API failed: {e}"))
+                }
+            };
+            sections.push(Section::new(format!("vpp: {cmd}"), body));
+        }
+        sections.extend(host_sections(&faults));
+        let text = render(now_secs, why, &faults, &sections);
+        let Some(dir) = c.diagnostics_dir.clone() else {
+            tracing::warn!(
+                "no trusted diagnostics directory: the stuck-queue report is not written"
+            );
+            return None;
+        };
+        let name = crate::queue_report::file_name(now_secs);
+        #[cfg(target_os = "linux")]
+        {
+            let written = crate::process::open_diagnostics_dir(&dir).and_then(|d| {
+                d.write_new(&name, &text)?;
+                d.prune();
+                Ok(())
+            });
+            match written {
+                Ok(()) => Some(dir.join(name)),
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %e,
+                        "the stuck-queue report could not be written"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dir, name, text);
+            None
+        }
+    }
+
     /// Watch the member ports' admin state from now on
     /// ([`crate::port_wait`]), starting from the ports attach found down.
     pub fn port_watch(&self, w: crate::port_wait::PortWatch) {
