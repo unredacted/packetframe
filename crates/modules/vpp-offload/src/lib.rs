@@ -77,8 +77,10 @@ pub mod ntuple;
 pub mod port_wait;
 pub mod process;
 pub mod queue_health;
+pub mod queue_report;
 pub mod resources;
 pub mod restart;
+pub mod rss_avoid;
 pub mod runtime;
 pub mod sampler;
 pub mod schedule;
@@ -128,6 +130,10 @@ pub struct VppOffloadConfig {
     /// ports once VPP holds every route their traffic can match
     /// ([`crate::inbound`]). Read at attach.
     pub steer_inbound_first: bool,
+    /// `dead-queue-avoid`: a steered port's dead kernel receive queues
+    /// are taken out of its RSS spread ([`rss_avoid`]). Default on. Read
+    /// at attach.
+    pub dead_queue_avoid: bool,
     /// `unresolvable-ix`: whether an unresolvable IPv4 route waiting on
     /// exchange members not heard from yet waits aside (`withhold`, the
     /// default, `true`) instead of blocking
@@ -310,6 +316,9 @@ impl VppOffloadConfig {
             // The state a steered VPP already lives in when an exchange
             // member goes quiet; see `ConvergenceEngine::ix_waiting`.
             unresolvable_ix_withhold: true,
+            // A dead queue is a blackhole for the flows hashed to it, and
+            // the edit moves only those flows and is put back on repair.
+            dead_queue_avoid: true,
             ..Self::default()
         };
         for d in directives {
@@ -352,6 +361,7 @@ impl VppOffloadConfig {
                 ModuleDirective::VppRequireTableComplete(v) => out.require_table_complete = *v,
                 ModuleDirective::VppSteerAtStart(v) => out.steer_at_start = *v,
                 ModuleDirective::VppSteerInboundFirst(v) => out.steer_inbound_first = *v,
+                ModuleDirective::VppDeadQueueAvoid(v) => out.dead_queue_avoid = *v,
                 ModuleDirective::VppUnresolvableIx(v) => out.unresolvable_ix_withhold = *v,
                 ModuleDirective::VppV6(v) => out.v6 = *v,
                 ModuleDirective::VppLoopbackAddress(p) => out.loopback_address = Some(*p),
@@ -536,6 +546,16 @@ impl VppOffloadConfig {
                  takes steering off at any time, early or not",
                 onoff(self.steer_inbound_first),
                 onoff(new.steer_inbound_first)
+            ));
+        }
+        // Read at attach into the runtime, like `steer-inbound-first`.
+        if self.dead_queue_avoid != new.dead_queue_avoid {
+            let onoff = |v: bool| if v { "on" } else { "off" };
+            return Err(format!(
+                "`dead-queue-avoid` changed ({} → {}); it is read at attach, so the running \
+                 daemon would keep the old value — restart to apply",
+                onoff(self.dead_queue_avoid),
+                onoff(new.dead_queue_avoid)
             ));
         }
         // Read at attach into the engine, like `steer-inbound-first`.
@@ -3250,6 +3270,7 @@ mod tests {
             require_table_complete: true,
             steer_at_start: false,
             steer_inbound_first: false,
+            dead_queue_avoid: true,
             unresolvable_ix_withhold: true,
             steer_exempts: vec![],
             local_routes: vec![],
@@ -3330,6 +3351,25 @@ mod tests {
         // test above passes just as well against a function that refuses
         // every reload.
         on.restart_only_delta(&on.clone())
+            .expect("an unchanged directive is not a change");
+    }
+
+    /// `dead-queue-avoid` is read at attach, on by default: a reload that
+    /// changes it is refused in both directions.
+    #[test]
+    fn toggling_dead_queue_avoid_is_a_restart() {
+        assert!(VppOffloadConfig::from_directives(&[]).dead_queue_avoid);
+        let on = cfg(&[("eth4", 1, false)], 1_600_000);
+        let mut off = on.clone();
+        off.dead_queue_avoid = false;
+        for (before, after, from, to) in [(&on, &off, "on", "off"), (&off, &on, "off", "on")] {
+            let e = before.restart_only_delta(after).expect_err("must refuse");
+            assert!(
+                e.contains("`dead-queue-avoid` changed") && e.contains(&format!("({from} → {to})")),
+                "{e}"
+            );
+        }
+        off.restart_only_delta(&off.clone())
             .expect("an unchanged directive is not a change");
     }
 

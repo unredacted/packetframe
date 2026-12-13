@@ -846,6 +846,9 @@ struct Core {
     load_progress: Option<std::time::Instant>,
     /// NIC queue IRQs kept off VPP's cores after attach ([`crate::irq_guard`]).
     irq_guard: Option<crate::irq_guard::IrqGuard>,
+    /// A steered VPP's port queues, read again every few seconds
+    /// ([`crate::queue_health::QueueWatch`]).
+    queue_watch: crate::queue_health::QueueWatch,
     /// The member ports' admin state, and the ports out of the ntuple
     /// work while down ([`crate::port_wait`]).
     port_watch: Option<crate::port_wait::PortWatch>,
@@ -2865,6 +2868,7 @@ impl Runtime {
                 sender_watch: None,
                 load_progress: None,
                 irq_guard: None,
+                queue_watch: crate::queue_health::QueueWatch::default(),
                 port_watch: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
@@ -3040,6 +3044,13 @@ impl Runtime {
     /// load.
     pub fn steer_inbound_first(&self, on: bool) {
         self.core.borrow_mut().inbound_first = on;
+    }
+
+    /// `dead-queue-avoid on|off`: whether a steered port's dead kernel
+    /// receive queues are taken out of its RSS spread
+    /// ([`crate::rss_avoid`]). Read at attach.
+    pub fn dead_queue_avoid(&self, on: bool) {
+        self.core.borrow_mut().kernel_watch.avoid = on;
     }
 
     /// Attach the feed session-liveness handle. The small-table
@@ -3241,6 +3252,145 @@ impl Runtime {
     pub fn irq_tick(&self, now: std::time::Instant) {
         if let Some(g) = self.core.borrow_mut().irq_guard.as_mut() {
             g.tick(now);
+        }
+    }
+
+    /// Once per supervision pass: read a steered VPP's port queues when a
+    /// scan is due ([`crate::queue_health::QueueWatch`]), and say why VPP
+    /// should be replaced when a queue has stopped moving for good.
+    ///
+    /// `steered` is whether the queues are carrying traffic now and
+    /// nothing else is replacing VPP; otherwise the watch starts over, as
+    /// what it saw belongs to a VPP that is not forwarding. A scan that
+    /// cannot reach VPP judges nothing: the API is the loop's business,
+    /// and an unanswered read is not evidence about the ring.
+    pub fn queue_tick(&self, now: std::time::Instant, steered: bool) -> Option<String> {
+        use crate::queue_health::WatchVerdict;
+        let mut c = self.core.borrow_mut();
+        if !steered {
+            c.queue_watch.reset();
+            return None;
+        }
+        if !c.queue_watch.due(now) || !c.engine.is_connected() {
+            return None;
+        }
+        let faults = match c.engine.queue_fault_scan() {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!(error = %e, "port queue scan could not reach VPP");
+                // As verify does on the same scan: a reply still in flight
+                // would be read by the next request and desynchronise the
+                // stream, so the connection goes. Reconnected now, as after
+                // a failed verify re-run: left for the next tick, the pings
+                // in between would fail on a socket that is gone and count
+                // toward a wedge VPP is not in.
+                c.engine.disconnect();
+                let _ = c.engine.api_ready();
+                return None;
+            }
+        };
+        let was = c.queue_watch.stuck().to_vec();
+        let named = |f: &[crate::queue_health::QueueFault]| {
+            f.iter()
+                .map(|q| q.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        match c.queue_watch.observe(now, faults) {
+            WatchVerdict::Clear => {
+                if !was.is_empty() {
+                    tracing::info!("port queues moving again");
+                }
+                None
+            }
+            WatchVerdict::Restart(f) => {
+                let why = format!(
+                    "port queues stopped moving on a steered VPP for {}s or more: {}",
+                    crate::queue_health::WATCH_PERSIST.as_secs(),
+                    named(&f)
+                );
+                tracing::warn!(
+                    faults = %named(&f),
+                    "PORT QUEUES STUCK on a steered VPP; replacing it with a fresh one, which \
+                     creates the queues again"
+                );
+                Some(why)
+            }
+            WatchVerdict::Held(f) => {
+                if was != f {
+                    tracing::warn!(
+                        faults = %named(&f),
+                        gap_secs = crate::queue_health::WATCH_RESTART_GAP.as_secs(),
+                        "PORT QUEUES STUCK again within the restart gap; not restarting VPP \
+                         again, as a restart did not keep them moving. Packets routed out of \
+                         these ports are dropped: take the port out of steering, or restart \
+                         VPP by hand once the cause is found"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Write down what the stuck queues look like ([`crate::queue_report`])
+    /// before the watch's restart replaces the VPP that holds the
+    /// evidence: VPP's view while it still runs, the NIC's from the
+    /// kernel, the kernel log's tail. Into the diagnostics directory; the
+    /// file's path, or `None` (and why, in the journal) when there is no
+    /// directory to write to. Never fails the restart.
+    pub fn queue_report(&self, why: &str) -> Option<PathBuf> {
+        use crate::queue_report::{host_sections, render, Section, VPP_COMMANDS};
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut c = self.core.borrow_mut();
+        let faults = c.queue_watch.stuck().to_vec();
+        let mut sections = Vec::new();
+        for cmd in VPP_COMMANDS {
+            let body = match c.engine.cli_text(cmd) {
+                Ok(Some(t)) => Ok(t),
+                Ok(None) => Err("VPP refused it, or there is no API connection".into()),
+                Err(e) => {
+                    // As after a failed queue scan: no reply left in flight.
+                    c.engine.disconnect();
+                    let _ = c.engine.api_ready();
+                    Err(format!("the API failed: {e}"))
+                }
+            };
+            sections.push(Section::new(format!("vpp: {cmd}"), body));
+        }
+        sections.extend(host_sections(&faults));
+        let text = render(now_secs, why, &faults, &sections);
+        let Some(dir) = c.diagnostics_dir.clone() else {
+            tracing::warn!(
+                "no trusted diagnostics directory: the stuck-queue report is not written"
+            );
+            return None;
+        };
+        let name = crate::queue_report::file_name(now_secs);
+        #[cfg(target_os = "linux")]
+        {
+            let written = crate::process::open_diagnostics_dir(&dir).and_then(|d| {
+                d.write_new(&name, &text)?;
+                d.prune();
+                Ok(())
+            });
+            match written {
+                Ok(()) => Some(dir.join(name)),
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %e,
+                        "the stuck-queue report could not be written"
+                    );
+                    None
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (dir, name, text);
+            None
         }
     }
 
@@ -3530,7 +3680,11 @@ impl Runtime {
                 c.steer_stray = 0;
                 c.steer_audit_error = None;
                 c.last_steer_audit = None;
-                c.kernel_watch.clear();
+                // Not while a port holds an RSS workaround: that port is
+                // still watched for its repair, at the sample pace.
+                if c.kernel_path.avoided().is_empty() {
+                    c.kernel_watch.clear();
+                }
             }
             let due = c
                 .last_steer_audit
@@ -3611,6 +3765,10 @@ impl Runtime {
             // supervision deadline.
             let mut ports: Vec<String> =
                 c.steering.installed().into_iter().map(|(i, _)| i).collect();
+            // And every port holding an RSS workaround for dead queues,
+            // steered or not: the record keeps the row, and only a look
+            // at the port can see the re-open that repairs it.
+            ports.extend(c.kernel_path.avoided().into_iter().map(|a| a.iface));
             ports.sort();
             ports.dedup();
             if !ports.is_empty() {
@@ -3821,9 +3979,17 @@ impl Runtime {
             unresolvable_accepts_unmatched_v6: c.engine.unresolvable_accepts_unmatched(),
             null_drops: c.engine.null_drops(),
             neighbour_counters: c.engine.neighbour_counters(),
-            kernel_path: c
-                .kernel_watch
-                .report(&c.steering.keep_forms(), &c.kernel_path.queue0_irqs()),
+            kernel_path: c.kernel_watch.report(
+                &c.steering.keep_forms(),
+                &c.kernel_path.queue0_irqs(),
+                &c.kernel_path.avoided(),
+            ),
+            queues_stuck: c
+                .queue_watch
+                .stuck()
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
             neighbours_unplaced: c
                 .engine
                 .unplaced_neighbours()
@@ -4171,6 +4337,10 @@ pub struct RuntimeStatus {
     /// exempt traffic to: keep form, queue-0 IRQ placement, counters.
     /// See [`crate::kernel_path`].
     pub kernel_path: Vec<crate::kernel_path::PortReport>,
+    /// Port queues a steered VPP has had stopped for
+    /// [`crate::queue_health::WATCH_PERSIST`] or more, as last scanned
+    /// ([`crate::queue_health::QueueWatch`]). Empty when all move.
+    pub queues_stuck: Vec<String>,
     /// Bridge neighbours the FDB has never placed behind a member port,
     /// `"<nexthop> on <device>"` each: their routes are unresolvable.
     pub neighbours_unplaced: Vec<String>,
@@ -4426,6 +4596,9 @@ impl Core {
             .map(|p| p.iface.clone())
             .collect();
         self.kernel_path.reconcile_queue0(&want, &hold);
+        // An RSS table changed for a port's dead queues is NOT put back
+        // here: an unsteer, the teardown's included, repairs nothing
+        // (`crate::rss_avoid`, "Kept through restarts").
     }
 
     /// Point steering at a new target, and invalidate the cached audit.
@@ -9755,6 +9928,64 @@ mod tests {
             Some(&(Vec::new(), Vec::new())),
             "no keep left, so every placement is given back"
         );
+    }
+
+    /// An RSS workaround for dead queues is kept through an unsteer and a
+    /// restart: a port with no rules in the ledger that holds one (an
+    /// earlier daemon's record) is still watched for the re-open that
+    /// repairs it, and reported as worked around. Nothing here can put
+    /// the table back; only a repair or `packetframe detach` does.
+    #[test]
+    fn an_unsteered_port_holding_an_rss_workaround_is_still_watched() {
+        #[derive(Clone, Default)]
+        struct Held(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl crate::kernel_path::KernelPath for Held {
+            fn reconcile_queue0(&mut self, _: &[String], _: &[String]) {}
+            fn queue0_irqs(&self) -> Vec<(String, crate::kernel_path::Queue0Irq)> {
+                Vec::new()
+            }
+            fn queue0_delivery(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn counters(&mut self, _: &str) -> Result<crate::kernel_path::QueueCounters, String> {
+                Err("no counters in this fixture".into())
+            }
+            fn check_avoided(&mut self, iface: &str) -> crate::rss_avoid::Check {
+                self.0.borrow_mut().push(iface.to_string());
+                crate::rss_avoid::Check::Holding
+            }
+            fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
+                vec![crate::rss_avoid::Avoided {
+                    iface: "eth4".into(),
+                    queues: vec![11, 13],
+                    since: 0,
+                    leaking: Vec::new(),
+                    unchecked: None,
+                }]
+            }
+        }
+        let checked = Held::default();
+        let rt = Runtime::new(
+            engine(),
+            Box::new(EmptySource),
+            Box::new(crate::ntuple::NtupleSteering::new(Vec::new(), Vec::new())),
+            Box::new(NullStore),
+            Box::new(NoResources),
+            "/usr/bin/vpp",
+            "/tmp/startup.conf",
+        );
+        rt.kernel_path(Box::new(checked.clone()));
+        let reports = rt.status().kernel_path;
+        assert_eq!(*checked.0.borrow(), vec!["eth4".to_string()]);
+        let r = reports
+            .iter()
+            .find(|r| r.iface == "eth4")
+            .expect("reported");
+        assert!(r.worked_around());
+        assert_eq!(r.dead_or_avoided(), vec![11, 13]);
+        // Paced like every kernel-path read: not again within the window.
+        rt.status();
+        assert_eq!(checked.0.borrow().len(), 1);
     }
 
     /// A store that fails at spawn time must kill the child. A VPP
