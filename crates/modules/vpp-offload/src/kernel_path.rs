@@ -1123,17 +1123,28 @@ pub(crate) fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     std::fs::rename(&tmp, path)
 }
 
+/// The most the queue-0 record may hold: one entry per steered port.
+pub const MAX_RECORD_BYTES: u64 = 1 << 20;
+
+/// Read a record this root daemon acts on, at most `max_len` bytes. On
+/// Linux only a file this process can vouch for: owned by its euid, not
+/// writable by group or others, in a directory chain no other account
+/// can write ([`packetframe_common::statefile::read_owned_no_follow`]).
+/// Rejecting symlinks is not enough for these records: the queue-0
+/// record names an IRQ and the CPU list written to its affinity, the RSS
+/// record a table written to a port, so an account that can create files
+/// in `state-dir` must not be able to choose either.
 #[cfg(target_os = "linux")]
-pub(crate) fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    packetframe_common::statefile::read_no_follow(path)
+pub(crate) fn read_record(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, String> {
+    packetframe_common::statefile::read_owned_no_follow(path, max_len).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_record(path: &Path, _max_len: u64) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(r) => Ok(Some(r)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -1148,16 +1159,38 @@ pub(crate) fn remove_record(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Load the record. `Ok(empty)` when there is none.
+/// Load the record. `Ok(empty)` when there is none; `Err` for one that
+/// cannot be read, is not this process's own ([`read_record`]), or names
+/// something no placement could have written: an interface name that is
+/// not one, or a `prior` that is not a CPU list.
 pub fn load(state_dir: &Path) -> Result<Queue0File, String> {
     let path = record_path(state_dir);
-    match read_record(&path) {
-        Ok(None) => Ok(Queue0File::default()),
-        Ok(Some(raw)) => {
-            serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+    let raw = match read_record(&path, MAX_RECORD_BYTES) {
+        Ok(None) => return Ok(Queue0File::default()),
+        Ok(Some(raw)) => raw,
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let file: Queue0File =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    for r in &file.irqs {
+        if !crate::rss_avoid::plausible_iface(&r.iface) {
+            return Err(format!(
+                "{}: {:?} is not an interface name",
+                path.display(),
+                r.iface
+            ));
         }
-        Err(e) => Err(format!("read {}: {e}", path.display())),
+        if cores::parse_cpu_list(&r.prior).is_err() {
+            return Err(format!(
+                "{}: {} irq {}: prior {:?} is not a CPU list",
+                path.display(),
+                r.iface,
+                r.irq,
+                r.prior
+            ));
+        }
     }
+    Ok(file)
 }
 
 /// Save the record, or remove it when it holds nothing.
@@ -2532,6 +2565,12 @@ mod tests {
             std::fs::write(base.join("cpu/online"), "0-17\n").unwrap();
             std::fs::write(base.join("cpu/isolated"), "12\n").unwrap();
             std::fs::create_dir_all(base.join("state")).unwrap();
+            // Closed whatever the umask: on Linux the record is read only
+            // from a directory chain no other account can write.
+            use std::os::unix::fs::PermissionsExt;
+            for d in [base.clone(), base.join("state")] {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             Self { base }
         }
         fn net(&self) -> PathBuf {
@@ -2664,6 +2703,69 @@ mod tests {
         assert_eq!(restore_recorded(&h.state(), &h.irq(), "boot-a"), Ok(1));
         assert_eq!(h.affinity(100), "0-3", "the ORIGINAL prior");
         assert!(!record_path(&h.state()).exists());
+    }
+
+    /// A record no placement could have written (an interface name that
+    /// is not one, a prior that is not a CPU list) is refused: nothing
+    /// is restored from it, and nothing is moved.
+    #[test]
+    fn a_malformed_record_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        for (what, iface, prior) in [
+            ("iface", "../eth2", "0-3"),
+            ("prior", "eth2", "0-3; reboot"),
+        ] {
+            let h = Host::new("malformed");
+            h.port("eth2", 100, 4);
+            h.set_affinity(100, "0");
+            let rec = format!(
+                r#"{{"boot_id":"boot-a","irqs":[{{"iface":"{iface}","irq":100,"prior":"{prior}","placed":0}}]}}"#
+            );
+            std::fs::write(record_path(&h.state()), rec).unwrap();
+            std::fs::set_permissions(
+                record_path(&h.state()),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert!(load(&h.state()).is_err(), "{what}");
+            assert!(
+                restore_recorded(&h.state(), &h.irq(), "boot-a").is_err(),
+                "{what}"
+            );
+            assert_eq!(h.affinity(100), "0", "{what}: nothing written");
+            let mut kp = h.path(vec![3]);
+            kp.reconcile_queue0(&["eth2".to_string()], &[]);
+            assert_eq!(h.affinity(100), "0", "{what}: placement frozen");
+        }
+    }
+
+    /// On Linux the record is read only if no other account could have
+    /// written it: one others can write is refused, so detach restores
+    /// nothing from it and placement is frozen.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_record_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Host::new("foreign");
+        h.port("eth2", 100, 4);
+        h.set_affinity(100, "0-3");
+        h.path(vec![3]).reconcile_queue0(&["eth2".to_string()], &[]);
+        let placed = h.affinity(100);
+        assert_ne!(placed, "0-3");
+        std::fs::set_permissions(
+            record_path(&h.state()),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        let e = restore_recorded(&h.state(), &h.irq(), "boot-a").unwrap_err();
+        assert!(e.contains("writable by group or others"), "{e}");
+        assert_eq!(h.affinity(100), placed, "nothing restored from it");
+        let mut kp = h.path(vec![3]);
+        kp.reconcile_queue0(&["eth2".to_string()], &[]);
+        assert!(matches!(
+            &kp.queue0_irqs()[..],
+            [(_, Queue0Irq::Unplaced { why })] if why.contains("unreadable")
+        ));
     }
 
     /// Something moved the IRQ after PacketFrame placed it — a port

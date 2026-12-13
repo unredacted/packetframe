@@ -6042,7 +6042,12 @@ detach`. A record from another boot is dropped unrestored (the reboot
 reset the IRQs), and so is one whose IRQ no longer holds the CPU the
 daemon wrote: something else moved it since, and its value is kept.
 `--keep-vpp` restarts leave the placement and the record in place, and
-the next daemon restores the original prior on its teardown. With no
+the next daemon restores the original prior on its teardown. The record
+is read only if this process could have written it (owned by the
+daemon's user, closed to group and others, in a directory chain no other
+account can write, at most 1 MiB) and each entry names an interface and
+a CPU list; otherwise placement is off for that daemon and `detach` says
+why, because the record chooses which IRQ's affinity root writes. With no
 CPU to move to, the port is reported `queue-0 IRQ NOT moved (no CPU
 outside VPP's cores …)` and nothing is written. A placement counts only
 once `effective_affinity_list` says the IRQ fires there: a kernel that

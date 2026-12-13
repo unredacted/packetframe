@@ -187,19 +187,12 @@ pub const MAX_TABLE: usize = 1 << 16;
 /// symlinks is not enough for this record: root writes the `prior`
 /// table it holds to a port with `SIOCETHTOOL`, so an account that can
 /// create files in `state-dir` must not be able to choose that table.
-#[cfg(target_os = "linux")]
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    packetframe_common::statefile::read_owned_no_follow(path, MAX_RECORD_BYTES)
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    crate::kernel_path::read_record(path).map_err(|e| e.to_string())
+    crate::kernel_path::read_record(path, MAX_RECORD_BYTES)
 }
 
 /// Whether `iface` is a name a kernel interface could have.
-fn plausible_iface(iface: &str) -> bool {
+pub(crate) fn plausible_iface(iface: &str) -> bool {
     !iface.is_empty()
         && iface.len() < 16
         && iface != "."
