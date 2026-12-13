@@ -215,8 +215,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap on iterations through one UPDATE's per-prefix elems. A
 /// single attacker-controlled UPDATE can encode tens of thousands
 /// of NLRI entries that bgpkit-parser's `Elementor` fans out into
-/// `BgpElem`s, each of which `apply_route_event().await`s, a
-/// control-plane amplification primitive flagged by the audit
+/// `BgpElem`s, each still a separate FIB operation even when
+/// dispatched in batches. The audit flagged this amplification
 /// (Slice 2). 8192 leaves comfortable headroom above any
 /// realistic bird best-path stream (a full v4 table is ~960K
 /// prefixes spread across many UPDATEs) while putting an explicit
@@ -1470,22 +1470,16 @@ impl BgpListener {
             sess.pulse_n((elems.len() as u64).max(1));
         }
         let mut carried = Families::default();
-        for elem in elems {
+        let changes = elems.into_iter().filter_map(|elem| {
             carried.insert(match elem.prefix.prefix {
                 ipnet::IpNet::V4(_) => Family::V4,
                 ipnet::IpNet::V6(_) => Family::V6,
             });
-            let event = match elem_to_route_event(&elem, peer_id, fallback_nh) {
-                Some(e) => e,
-                None => continue,
-            };
-            self.resync_owed.store(true, Ordering::Release);
-            if let Err(e) = self.prog_handle.apply_route_event(event).await {
-                if !matches!(e, super::programmer::ProgrammerError::Admission(_)) {
-                    warn!(error = %e, "route event dispatch failed");
-                }
-            }
-        }
+            elem_to_route_event(&elem, peer_id, fallback_nh)
+        });
+        self.prog_handle
+            .apply_update(changes, &self.resync_owed, peer_id)
+            .await;
         if *updates_seen == 1 && !self.prog_handle.admission_incomplete() {
             // The stream has started; see the handshake note
             // for why this — and not post-stream silence — is
@@ -5063,7 +5057,7 @@ mod tests {
     /// (`establish` checks ours), and IPv4's alone completes the table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ipv4_only_peer_trades_one_end_of_rib() {
-        let (prog, log) = recording_handle();
+        let (prog, log, gate) = gated_recording_handle();
         let (peer, session, shutdown) = establish_with(
             prog,
             Setup {
@@ -5078,16 +5072,38 @@ mod tests {
         let (rd, mut wr) = peer.into_split();
         let seen = watch(rd);
 
-        wr.write_all(&test_update()).await.expect("UPDATE");
+        // Two batches and a singleton tail, followed immediately by
+        // End-of-RIB. Stall the first command while both frames arrive.
+        let count = 2 * crate::fib::programmer::UPDATE_BATCH + 1;
+        let nlri: Vec<_> = (0..count)
+            .flat_map(|i| [32, 198, 51, 100, i as u8])
+            .collect();
+        let single = test_update();
+        let attrs = &single[BGP_HEADER_LEN + 4..single.len() - 4];
+        wr.write_all(&update_with(&[0, 0], attrs, &nlri))
+            .await
+            .expect("UPDATE");
         wr.write_all(&encode_end_of_rib(Family::V4))
             .await
             .expect("End-of-RIB");
+        wait_until("first batch", Duration::from_secs(2), || {
+            gate.arrived() == 1
+        })
+        .await;
+        assert!(log.is_empty());
+        gate.open();
         quiet_peer_until(&mut wr, Duration::from_secs(5), || {
             initiation_complete_at(&log).is_some()
         })
         .await
         .expect("IPv4's End-of-RIB completes an IPv4-only session");
-        assert_eq!(initiation_complete_at(&log), Some(1));
+        assert_eq!(initiation_complete_at(&log), Some(count));
+        assert_eq!(gate.arrived(), 4, "three applies, then End-of-RIB");
+        for (i, event) in log.events()[..count].iter().enumerate() {
+            assert!(matches!(event, RouteEvent::Add {
+                prefix: IpPrefix::V4 { addr, prefix_len: 32 }, ..
+            } if *addr == [198, 51, 100, i as u8]));
+        }
         // Two of our KEEPALIVEs later, nothing else has followed them.
         wait_until("two KEEPALIVEs", Duration::from_secs(5), || {
             seen.lock().expect("seen").keepalives.len() >= 2
