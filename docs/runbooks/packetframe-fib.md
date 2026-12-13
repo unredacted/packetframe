@@ -640,8 +640,15 @@ every reconnect deleted them (and FRR on UniFi reconnects at every
 config upload); a host route came back at the kernel's next update
 of its neighbour entry, the default only at a daemon restart.
 
-The disconnect's `Resync`, the `InitiationComplete` GC and a BMP
-`PeerDown` each walk the mirror 2,048 prefixes at a time and give the
+BGP and BMP send up to 64 changes from one UPDATE to the programmer
+at a time. The programmer applies each in order and reports each
+result before the route source moves on to the next batch or End-of-RIB.
+When every inherited advertisement has been confirmed or withdrawn,
+`InitiationComplete` visits only prefixes still awaiting a repair,
+including failed deletes. If none are owed, it finishes without a walk.
+
+The disconnect's `Resync`, a GC with unconfirmed advertisements and a BMP
+`PeerDown` walk their prefixes 2,048 at a time and give the
 control-plane runtime back between chunks, so the neighbour resolver,
 the integrity checker and the route source keep running through a
 full-table sweep. Route updates queue until the walk is done. Each
