@@ -44,6 +44,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
+- Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
 - PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
 
 ## [0.6.15] - 2026-12-13
