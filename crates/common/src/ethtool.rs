@@ -11,7 +11,8 @@
 //!
 //! Also the `ethtool -S` read ([`read_stats`]), for vpp-offload's view
 //! of the kernel path a steered port's exempt traffic takes (per-queue
-//! frames and drops).
+//! frames and drops), and the RSS indirection table ([`RssIo`]), which
+//! vpp-offload edits to take dead receive queues out of a port's spread.
 
 use std::fmt;
 use std::io;
@@ -388,6 +389,127 @@ pub fn read_stats(_iface: &str) -> io::Result<Vec<(String, u64)>> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
+/// `ETHTOOL_GRXRINGS`: how many receive queues RSS spreads over.
+pub const ETHTOOL_GRXRINGS: u32 = 0x0000_002d;
+/// `ETHTOOL_GRXFHINDIR`: the RSS indirection table.
+pub const ETHTOOL_GRXFHINDIR: u32 = 0x0000_0038;
+/// `ETHTOOL_SRXFHINDIR`: write the RSS indirection table.
+///
+/// Chosen over `ETHTOOL_SRSSH` on purpose. `struct ethtool_rxfh_indir`
+/// is `cmd`, `size`, `ring_index[]` and has no reserved fields, so the
+/// rule that 5.15's `ETHTOOL_SRSSH` refuses a nonzero reserved byte
+/// (which newer kernels name `input_xfrm`, and why ethtool 6.14 needs
+/// `xfrm none` against 5.15) cannot arise. It also leaves the hash key
+/// and function alone (`ETH_RSS_HASH_NO_CHANGE`).
+pub const ETHTOOL_SRXFHINDIR: u32 = 0x0000_0039;
+
+/// One port's RSS indirection table, as `ethtool -x` shows it: entry `i`
+/// names the receive queue that hash bucket `i` delivers to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RssIndir {
+    /// `ETHTOOL_GRXRINGS`: the receive queues RSS may name.
+    pub rings: u32,
+    pub table: Vec<u32>,
+}
+
+impl RssIndir {
+    /// Whether this is the driver's default spread for its ring count,
+    /// as the kernel computes it (`ethtool_rxfh_indir_default`).
+    pub fn is_default(&self) -> bool {
+        self.rings > 0 && self.table == default_indir(self.table.len(), self.rings)
+    }
+}
+
+/// The kernel's default indirection table: `i % rings`.
+pub fn default_indir(size: usize, rings: u32) -> Vec<u32> {
+    (0..size as u32).map(|i| i % rings.max(1)).collect()
+}
+
+/// The RSS indirection-table seam. [`SiocEthtool`] is the real one;
+/// tests substitute a fake that can refuse, rewrite, or record.
+pub trait RssIo {
+    fn get_indir(&self, iface: &str) -> io::Result<RssIndir>;
+    /// Write `table`, or with `None` put the driver's default back. The
+    /// kernel marks a port whose table a user wrote, and a port re-open
+    /// keeps such a table (otx2's `otx2_rss_init`); only a zero-size
+    /// write clears the mark, so a restore to the default goes that way
+    /// rather than writing the default out entry by entry.
+    fn set_indir(&self, iface: &str, table: Option<&[u32]>) -> io::Result<()>;
+}
+
+impl RssIo for SiocEthtool {
+    #[cfg(target_os = "linux")]
+    fn get_indir(&self, iface: &str) -> io::Result<RssIndir> {
+        // `struct ethtool_rxnfc` is 192 bytes on every target PacketFrame
+        // builds for, and `ETHTOOL_GRXRINGS` copies all of it both ways;
+        // 256 leaves room. Only `cmd` (offset 0) and `data` (offset 8)
+        // matter here.
+        let mut rx = [0u64; 32];
+        rx[0] = low_u32(ETHTOOL_GRXRINGS);
+        // SAFETY: 256 bytes, more than the kernel copies for this command.
+        unsafe { siocethtool_raw(iface, rx.as_mut_ptr().cast())? };
+        let rings = u32::try_from(rx[1])
+            .map_err(|_| io::Error::other(format!("{iface} reported {} receive rings", rx[1])))?;
+
+        // `struct ethtool_rxfh_indir`: cmd, size, ring_index[size]. Size 0
+        // asks for the table's size.
+        let mut probe = [ETHTOOL_GRXFHINDIR, 0u32];
+        // SAFETY: with size 0 the kernel writes back `size` only.
+        unsafe { siocethtool_raw(iface, probe.as_mut_ptr().cast())? };
+        let size = probe[1] as usize;
+        if size == 0 || size > 1 << 16 {
+            return Err(io::Error::other(format!(
+                "{iface} reported an RSS indirection table of {size} entries"
+            )));
+        }
+        let mut buf = vec![0u32; 2 + size];
+        buf[0] = ETHTOOL_GRXFHINDIR;
+        buf[1] = size as u32;
+        // SAFETY: room for `size` entries past the header; the kernel
+        // refuses a `size` other than its own before writing any.
+        unsafe { siocethtool_raw(iface, buf.as_mut_ptr().cast())? };
+        if buf[1] as usize != size {
+            return Err(io::Error::other(format!(
+                "{iface}'s RSS indirection table changed size between the reads"
+            )));
+        }
+        Ok(RssIndir {
+            rings,
+            table: buf.split_off(2),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_indir(&self, iface: &str, table: Option<&[u32]>) -> io::Result<()> {
+        let table = table.unwrap_or(&[]);
+        let mut buf = Vec::with_capacity(2 + table.len());
+        buf.push(ETHTOOL_SRXFHINDIR);
+        buf.push(u32::try_from(table.len()).map_err(|_| io::Error::other("table too large"))?);
+        buf.extend_from_slice(table);
+        // SAFETY: the kernel reads `size` entries past the header, which
+        // is exactly what the buffer holds; it writes nothing back.
+        unsafe { siocethtool_raw(iface, buf.as_mut_ptr().cast()) }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn get_indir(&self, _iface: &str) -> io::Result<RssIndir> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn set_indir(&self, _iface: &str, _table: Option<&[u32]>) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+}
+
+/// A `u32` command in the first four bytes of a `u64` word, native order.
+#[cfg(target_os = "linux")]
+fn low_u32(v: u32) -> u64 {
+    let mut b = [0u8; 8];
+    b[..4].copy_from_slice(&v.to_ne_bytes());
+    u64::from_ne_bytes(b)
+}
+
 /// One `SIOCETHTOOL` round trip with a caller-built buffer.
 ///
 /// # Safety
@@ -464,6 +586,23 @@ mod tests {
         assert_eq!(ETHTOOL_GSTRINGS, 27);
         assert_eq!(ETHTOOL_GSTATS, 29);
         assert_eq!(ETHTOOL_GSSET_INFO, 55);
+        assert_eq!(ETHTOOL_GRXRINGS, 45);
+        assert_eq!(ETHTOOL_GRXFHINDIR, 56);
+        assert_eq!(ETHTOOL_SRXFHINDIR, 57);
+    }
+
+    /// The kernel's default spread, and only that, counts as default.
+    #[test]
+    fn the_default_indirection_table_is_index_mod_rings() {
+        assert_eq!(default_indir(6, 4), vec![0, 1, 2, 3, 0, 1]);
+        let mut t = RssIndir {
+            rings: 4,
+            table: default_indir(8, 4),
+        };
+        assert!(t.is_default());
+        t.table[3] = 0;
+        assert!(!t.is_default());
+        assert!(!RssIndir::default().is_default());
     }
 
     /// Fixed 32-byte slots, each cut at its NUL — including a name that
