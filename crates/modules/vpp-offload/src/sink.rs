@@ -1235,7 +1235,7 @@ pub struct PathKey {
 pub type PathSetId = u32;
 
 /// Sentinel for "the paths VPP holds for this prefix are not known" — a
-/// prefix adopted from a FIB dump, or one whose live version predates
+/// prefix ambiguous in a FIB dump, or one whose live version predates
 /// the tracking. Never skipped by a resync and never path-verified.
 const UNKNOWN_PATHS: PathSetId = PathSetId::MAX;
 
@@ -1300,7 +1300,7 @@ struct Slot {
     state: RouteState,
     /// [`UNKNOWN_PATHS`] unless VPP was OBSERVED to hold this prefix
     /// through a known path set — its acknowledgement of our own write,
-    /// or the previous process's record of the same. Kept across an
+    /// a complete readback, or the previous process's record. Kept across an
     /// in-flight replacement (the old version is still what forwards)
     /// and cleared if its reply is lost or nothing live remains.
     via: PathSetId,
@@ -1613,8 +1613,8 @@ impl RouteLedger {
 
     /// The paths VPP is recorded holding for an INSTALLED prefix, if
     /// they are known. `None` for anything not `Installed`, and for an
-    /// installed prefix whose paths were never observed (a dump
-    /// adoption) — the caller must then assume nothing about them.
+    /// installed prefix whose paths are uncertain (e.g. a mixed dump
+    /// row) — the caller must then assume nothing about them.
     pub fn installed_via(&self, prefix: IpPrefix) -> Option<PathSetId> {
         match self.state.get(&prefix.into()) {
             Some(Slot {
@@ -1849,8 +1849,8 @@ impl RouteLedger {
         st
     }
 
-    /// VPP acknowledged the route.
-    /// Record a prefix VPP is **observed** to already hold.
+    /// Record a prefix VPP is **observed** to already hold, with no
+    /// reliable path information.
     ///
     /// For adoption, and only for adoption: the ledger starts empty
     /// while a surviving VPP's FIB does not, so without this the resync
@@ -1868,13 +1868,29 @@ impl RouteLedger {
     /// readback must not stomp an in-flight `Installing`, and a
     /// non-empty ledger means this is not an adoption.
     pub fn adopt_installed(&mut self, prefix: IpPrefix) {
+        self.adopt_recorded(prefix, None);
+    }
+
+    /// Only on the private ledger being built from a dump. Two rows
+    /// for one prefix leave its paths uncertain, in either order. Keep
+    /// it installed for withdrawals and drop any earlier path reference.
+    pub(crate) fn stage_dumped(&mut self, prefix: IpPrefix, paths: Option<&[PathKey]>) {
         let key = PrefixKey::from(prefix);
-        if self.state.contains_key(&key) {
-            return;
+        // One descent per detail. The staging ledger only ever contains
+        // Installed slots, so a duplicate changes no state or count.
+        match self.state.entry(key) {
+            Entry::Vacant(e) => {
+                let via = paths.map_or(UNKNOWN_PATHS, |set| self.paths.intern(set));
+                let state = RouteState::Installed;
+                e.insert(Slot { state, via });
+                Self::tally(&mut self.counts, &mut self.v6, &key, state, true);
+                self.via_ref(&key, via, true);
+            }
+            Entry::Occupied(mut e) => {
+                let prior = std::mem::replace(&mut e.get_mut().via, UNKNOWN_PATHS);
+                self.via_ref(&key, prior, false);
+            }
         }
-        // Paths unknown: the dump names the prefix, and what a later
-        // resync may skip is decided only by paths this ledger OBSERVED.
-        self.set_slot(key, RouteState::Installed, None, false);
     }
 
     /// Record a prefix the previous process's preserved ledger says VPP
@@ -2764,7 +2780,7 @@ mod tests {
         led.commit_installed(p);
         assert_eq!(led.installed_via(p), None);
 
-        // A dump names prefixes, not paths; a preserved record names both.
+        // A prefix-only adoption and one with recorded paths.
         let dumped = v4(10, 0, 1, 0, 24);
         let kept = v4(10, 0, 2, 0, 24);
         led.adopt_installed(dumped);

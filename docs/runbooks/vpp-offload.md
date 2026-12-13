@@ -1664,6 +1664,13 @@ VPP from a dump. A mismatch on THAT pass is an ordinary `VerifyFailed`.
 
 **The dump path itself changed too.**
 
+- *Readback can spare a route write.* PacketFrame stages the dump until
+  every enabled family finishes. The diff skips a route only when the
+  whole path set matches what it would install now, including the egress
+  interfaces and ECMP members. Mixed, duplicate or unsupported rows
+  still need a write if advertised. The first verify compares sampled
+  paths against fresh lookups. The dump still pauses VPP workers, so
+  traffic still comes off a steered VPP before the read.
 - *A dump the feed spoiled is kept.* The journal line is now `the feed
   changed while VPP's FIB was being dumped; the dump is KEPT ...`.
   Nothing changes VPP's FIB while the diff waits (no deltas are applied

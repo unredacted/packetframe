@@ -2004,6 +2004,7 @@ mod steered {
             name,
             fake_vpp::Behaviour {
                 existing_routes: EXISTING,
+                track_routes: true,
                 ..Default::default()
             },
         );
@@ -3112,6 +3113,7 @@ fn a_reconnect_during_the_dump_spoils_the_release_until_it_reconciles() {
         "steered-reconnect-in-dump",
         Behaviour {
             existing_routes: steered::EXISTING,
+            track_routes: true,
             on_dump: Some(on_dump),
             ..Default::default()
         },
@@ -4240,7 +4242,9 @@ mod preserved {
                 &["unsteer", "steer"],
                 "{name}: the dump path unsteers before reading VPP's FIB"
             );
-            assert_eq!(dumps(&fake.drain_events()), 1, "{name}: VPP's FIB was read");
+            let seen = fake.drain_events();
+            assert_eq!(dumps(&seen), 1, "{name}: VPP's FIB was read");
+            assert!(route_ops(&seen).is_empty(), "{name}: no rewrites");
             assert!(events.contains(&Event::VerifyPassed), "{name}: {events:?}");
         }
     }
@@ -4404,11 +4408,16 @@ mod preserved {
         }
         fn for_each_route(&self, visit: &mut dyn FnMut(IpPrefix, &[IpAddr])) {
             for p in &self.routes {
-                visit(*p, &[fake_vpp::nh()]);
+                if *p == fake_vpp::v4(0, 0) && self.dumped.load(Ordering::SeqCst) {
+                    visit(*p, &["192.0.2.2".parse().unwrap()]);
+                } else {
+                    visit(*p, &[fake_vpp::nh()]);
+                }
             }
         }
         fn for_each_neighbour(&self, visit: &mut dyn FnMut(IpAddr, &str, [u8; 6])) {
             visit(fake_vpp::nh(), "eth4", MAC);
+            visit("192.0.2.2".parse().unwrap(), "eth4", MAC);
         }
     }
 
@@ -4465,7 +4474,15 @@ mod preserved {
             &["unsteer", "steer"],
             "no restore in between: a busy fallback is the better tier to wait on"
         );
-        assert_eq!(dumps(&fake.drain_events()), 0, "no second dump");
+        let seen = fake.drain_events();
+        assert_eq!(dumps(&seen), 0, "no second dump");
+        let ops = route_ops(&seen);
+        assert_eq!(ops.len(), 11, "8 new, 2 withdrawn and 1 changed");
+        assert!(ops.contains(&(true, [10, 0, 0, 0])));
+        assert_eq!(
+            fake.routes.lock().unwrap()[&([10, 0, 0, 0], 24)],
+            [fake_vpp::table_path([192, 0, 2, 2], ASSIGNED_INDEX, 1)]
+        );
         assert!(events.contains(&Event::VerifyPassed), "{events:?}");
         assert!(
             !events.contains(&Event::PhaseTimedOut) && d.supervisor().failures() == 0,
@@ -4731,6 +4748,7 @@ mod seeded_mirror {
             name,
             fake_vpp::Behaviour {
                 existing_routes: EXISTING,
+                track_routes: true,
                 ..Default::default()
             },
         );
@@ -6191,6 +6209,7 @@ fn a_convergence_re_steer_waits_for_vpp_to_catch_up() {
         "first-steer-resteer",
         fake_vpp::Behaviour {
             existing_routes: steered::EXISTING,
+            track_routes: true,
             ..Default::default()
         },
     );

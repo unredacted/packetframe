@@ -325,8 +325,54 @@ fn ip6_enable_is_idempotent_across_an_adoption() {
     assert_eq!(second.adopt_vpp_fib().expect("dump"), 4);
     let c = second.counts();
     assert_eq!((c.installed, c.v6.unwrap().installed), (2, 2));
+    let plan = second.begin_resync(&src);
+    assert_eq!((plan.unchanged, plan.upserts, plan.withdrawals), (4, 0, 0));
     second.program_neighbours(&src).expect("neighbours");
-    assert_eq!(v6_neighbour_adds(&fake.drain_events()), 0);
+    drain_to_empty(&mut second);
+    let events = fake.drain_events();
+    assert_eq!(v6_neighbour_adds(&events), 0);
+    assert!(!events.iter().any(|e| matches!(e, Event::Route(_))));
+    let verify = second.run_verify().unwrap().outcome;
+    assert!(verify.passed());
+    assert_eq!(verify.v6.unwrap().sampled, 2);
+}
+
+#[test]
+fn a_disconnect_mid_v6_dump_discards_both_families_and_retries_from_scratch() {
+    let fake = Fake::start_behaving(
+        "dump-lost",
+        Behaviour {
+            track_routes: true,
+            hangup_mid_v6_dump: true,
+            ..Default::default()
+        },
+    );
+    let mut e = engine(&fake, FamilyPolicy::Both);
+    let src = DualStack::new(2, 2);
+    converge(&mut e, &src, AttachMode::Fresh);
+    e.discard_ledger();
+    assert!(e.adopt_vpp_fib().unwrap_err().api_lost());
+    assert!(e.ledger_is_empty());
+
+    // The retry must forget even the first family's completed rows.
+    fake.routes.lock().unwrap().remove(&([198, 51, 100, 0], 32));
+    {
+        let mut table = fake.routes6.lock().unwrap();
+        let first = &mut table.values_mut().next().unwrap()[0];
+        let path = first.clone();
+        first.weight = 7;
+        // A neighbour's own /128 is never part of the withdrawal set.
+        table.insert((path.nh.address.0, 128), vec![path]);
+    }
+    assert!(e.api_ready());
+    assert_eq!(e.adopt_vpp_fib().unwrap(), 3);
+    let plan = e.begin_resync(&src);
+    assert_eq!((plan.unchanged, plan.upserts, plan.withdrawals), (2, 2, 0));
+    drain_to_empty(&mut e);
+    let verify = e.run_verify().unwrap().outcome;
+    assert!(verify.passed());
+    assert!(verify.v6.unwrap().mismatches.is_empty());
+    assert_eq!(fake.routes6.lock().unwrap().len(), 3);
 }
 
 /// Verify probes IPv6 with its own sample — and a v6 disagreement is
