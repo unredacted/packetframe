@@ -18,6 +18,10 @@ use packetframe_common::module::{
 pub mod probe_authority;
 pub use probe_authority::run_frr_authority_probes;
 
+#[cfg(any(target_os = "linux", test))]
+#[path = "../bpf/src/allow.rs"]
+mod allow;
+
 pub mod attach_pace;
 pub mod breaker;
 pub mod coalesce;

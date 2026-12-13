@@ -360,6 +360,7 @@ default) instead.
 
 ```bash
 packetframe vpp                        # the summary `packetframe status` also prints
+packetframe vpp interfaces --per-thread # add RX packet deltas by thread over the sample
 packetframe vpp interfaces             # per interface: packets and bits/s each way, drops, punt, rx-miss, no-buf, errors
 packetframe vpp errors --interval 10s  # VPP's non-zero error counters by node, with their rate
 packetframe vpp runtime                # per thread: core, loops/s, vectors/call, main-thread CPU; per node: vectors/s
@@ -437,6 +438,27 @@ vppctl -s /run/packetframe/vpp/api.sock.cli show threads
 # (and `sw_interface_set_rx_placement`) does not know about.
 vppctl -s /run/packetframe/vpp/api.sock.cli show device
 ```
+
+To check RX distribution, compare one and two workers for the same
+steered port on isolated hardware. Use `show device` to record RX queue
+placement and TX queue counts for each run. Keep RSS, steering rules,
+offered rate and packet sizes fixed. Start with one flow, then replay the
+same set of at least 1,024 five-tuples on both configurations. During
+each steady interval run
+
+```sh
+packetframe vpp interfaces --per-thread --interval 10s --json |
+  jq '.interfaces[] | {interface, role, rx_pps, rx_delta_by_thread, drops_per_sec, rx_miss_per_sec}'
+```
+
+`rx_delta_by_thread` counts packets over the interval. Index 0 is main
+and index 1 is worker 0. A missing interface counter or a decrease reads
+as `null` (`?` in text). Compare the physical port's worker shares without
+adding its subinterfaces again. These are VPP accounting threads, so
+correlate them with queue placement before drawing conclusions about NIC
+distribution. Repeat with several ingress ports sending to one egress.
+Record delivered pps, loss, per-flow reordering and p99 latency at the
+receiver alongside drops and RX misses.
 
 ## The canary ladder
 

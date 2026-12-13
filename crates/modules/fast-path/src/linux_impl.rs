@@ -1684,7 +1684,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
             ModuleError::other(MODULE_NAME, format!("ALLOW_V4 LpmTrie::try_from: {e}"))
         })?;
         for p in &v4_prefixes {
-            let key = LpmKey::new(u32::from(p.prefix_len), p.addr.octets());
+            let key = LpmKey::new(u32::from(p.prefix_len), p.network().octets());
             trie.insert(&key, 1u8, 0).map_err(|e| {
                 ModuleError::other(
                     MODULE_NAME,
@@ -1702,7 +1702,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
             ModuleError::other(MODULE_NAME, format!("ALLOW_V6 LpmTrie::try_from: {e}"))
         })?;
         for p in &v6_prefixes {
-            let key = LpmKey::new(u32::from(p.prefix_len), p.addr.octets());
+            let key = LpmKey::new(u32::from(p.prefix_len), p.network().octets());
             trie.insert(&key, 1u8, 0).map_err(|e| {
                 ModuleError::other(
                     MODULE_NAME,
@@ -1712,6 +1712,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
         }
     }
 
+    crate::reconcile::publish_allowlists(ebpf)?;
     info!(
         v4_count = v4_prefixes.len(),
         v6_count = v6_prefixes.len(),
