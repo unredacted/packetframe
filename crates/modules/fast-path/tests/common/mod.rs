@@ -471,6 +471,31 @@ impl Harness {
         .expect("VLAN_RESOLVE insert");
     }
 
+    /// Exercise the production SIGHUP path and return the two published
+    /// selectors. The add_allow_* helpers alone leave the trie selected.
+    pub fn reload_allowlists(&mut self, prefixes: &[&str]) -> [u8; 2] {
+        use packetframe_common::config::ModuleDirective::{AllowPrefix4, AllowPrefix6};
+        let directives: Vec<_> = prefixes
+            .iter()
+            .map(|s| {
+                if s.contains(':') {
+                    AllowPrefix6(s.parse().unwrap())
+                } else {
+                    AllowPrefix4(s.parse().unwrap())
+                }
+            })
+            .collect();
+        packetframe_fast_path::reconcile::reconcile_allowlists(&mut self.bpf, &directives).unwrap();
+        let modes = Array::<_, u8>::try_from(self.bpf.map("ALLOW_MODE").unwrap()).unwrap();
+        [modes.get(&0, 0).unwrap(), modes.get(&1, 0).unwrap()]
+    }
+
+    pub fn set_allow_modes(&mut self, modes: [u8; 2]) {
+        let mut map = Array::<_, u8>::try_from(self.bpf.map_mut("ALLOW_MODE").unwrap()).unwrap();
+        map.set(0, modes[0], 0).unwrap();
+        map.set(1, modes[1], 0).unwrap();
+    }
+
     /// Insert an IPv4 prefix into the allowlist. `prefix` is
     /// `"A.B.C.D/N"`.
     pub fn add_allow_v4(&mut self, prefix: &str) {

@@ -394,6 +394,45 @@ Confirm `net.core.bpf_jit_enable=1` first (`packetframe feasibility` reports it,
 and the driver script warns) — otherwise the bench times the BPF interpreter
 rather than what production runs.
 
+#### Measuring allowlist lookups
+
+XDP and tc select a matcher per address family. An empty list misses
+immediately. One prefix uses an array slot with a precomputed mask and
+network for both addresses. Larger lists use both trie probes and pay
+one extra array lookup for the selector. SIGHUP selects the live tries
+before editing them, then checks the installed keys to select the next
+matcher. The existing adds-first reload can still expose intermediate
+trie contents. Prefix slots are immutable until detach. Once 253 distinct
+nonzero masks and networks have occupied the shared pool, a new singleton
+uses the trie. Previously seen entries and the reserved /0 still work.
+
+Run `bench_dual_stack_allowlist` on an isolated Linux host with the JIT on.
+It alternates paired batches of the same packets on one CPU, forcing the
+trie for one side. Both sides include the selector cost. Compare the
+established-flow and empty-list benchmarks across builds to include that
+cost in the comparison with an older release.
+
+```sh
+sudo -E cargo test -p packetframe-fast-path --test bench bench_dual_stack_allowlist -- --ignored --nocapture
+```
+
+The default FIB has 4,096 IPv4 host routes and 1,024 IPv6 /64s. Set
+`PACKETFRAME_BENCH_FULL_TABLE=1` for 1,000,000 and 250,000 on a host
+with memory for the additional trie nodes. The synthetic mix alternates
+untagged IPv4 and tagged IPv6, covering a hot pair, scattered destinations
+(one execution per syscall), single-prefix misses and empty families.
+The reported Mpps is the reciprocal of trimmed mean BPF time. TEST_RUN
+never delivers a packet.
+
+For end-to-end results, replay the same flow trace at a fixed offered rate
+on each build, with zero, one and multiple prefixes per family. Repeat with
+route replacements during traffic and record cache hits and stale entries
+if testing `fib-cache`. Keep IRQ placement and coalescing fixed. Record
+delivered pps, loss and p99 latency at the receiver. Divide the change in
+the sum of IRQ and softirq ticks (fields 7 and 8 on the aggregate
+`/proc/stat` CPU row) by `getconf CLK_TCK` and by delivered packets for
+CPU seconds per delivered packet. Include an idle control for other work.
+
 #### Reference figures (cn9670)
 
 Measured 2026-07-31 on an EFG-class box (`5.15.72-ui-cn9670`, aarch64, JIT on,
