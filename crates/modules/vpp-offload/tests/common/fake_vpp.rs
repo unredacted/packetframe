@@ -234,6 +234,9 @@ pub struct Behaviour {
     /// verify checks (`queue_health`). Empty (the default) describes no
     /// queues, so nothing is judged.
     pub show_device_debug: &'static str,
+    /// Drop the connection on the next `show device debug` without
+    /// replying, once: a queue scan whose answer never comes.
+    pub hangup_on_device_debug: bool,
     /// Drop the connection after this many route ops.
     pub hangup_after: Option<usize>,
     /// Reject this many *deletes* with a non-zero retval before
@@ -550,6 +553,7 @@ impl Fake {
                 // connection can finish the job.
                 b.hangup_after = None;
                 b.swallow_neighbour_reply = false;
+                b.hangup_on_device_debug = false;
             }
         });
 
@@ -1642,6 +1646,9 @@ fn serve(
                     .expect("decodes as a CLI request")
                     .cmd;
                 let _ = tx.send(Event::Msg(format!("cli {cmd}")));
+                if cmd == "show device debug" && behaviour.hangup_on_device_debug {
+                    return None;
+                }
                 let reply = if let Some(name) = cmd.strip_prefix("show interface ") {
                     format!(
                         "              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     \

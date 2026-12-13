@@ -616,7 +616,7 @@ impl Drainer {
     ) -> Result<DrainStats, (DrainStats, TransportError)> {
         let mut stats = DrainStats::default();
         pending.note_interfaces(ports.idx.len() + ports.bvis.len());
-        let batch = pending.drain_batch(max_ops);
+        let batch = pending.scheduled_batch(max_ops, std::time::Instant::now());
         let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(self.window);
         let mut iter = batch.into_iter();
         // Topped up once half the window is answered, not when all of it

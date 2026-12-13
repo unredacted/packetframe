@@ -1059,27 +1059,20 @@ impl PendingMap {
     /// Record an install/replace. Overwrites any pending op for this
     /// prefix, including a pending withdrawal (the newer intent wins).
     pub fn upsert(&mut self, prefix: IpPrefix, nexthops: Vec<IpAddr>) {
-        self.replace(prefix, PendingOp::Upsert { nexthops });
+        let k = PrefixKey::from(prefix);
+        // A newer intent supersedes a refused one outright, and is the
+        // retry: it goes back through the drain like any other op.
+        self.rejected.remove(&k);
+        self.cancel_retry(&k);
+        self.ops.insert(k, PendingOp::Upsert { nexthops });
     }
 
     /// Record a withdrawal, overwriting any pending upsert.
     pub fn withdraw(&mut self, prefix: IpPrefix) {
-        self.replace(prefix, PendingOp::Withdraw);
-    }
-
-    /// A new intent always starts fresh. No earlier intent may resurface
-    /// when a retry round begins or capacity returns.
-    fn replace(&mut self, prefix: IpPrefix, op: PendingOp) {
         let k = PrefixKey::from(prefix);
-        self.forget_queued(&k);
-        self.ops.insert(k, op);
-    }
-
-    fn forget_queued(&mut self, k: &PrefixKey) {
-        self.retries.remove(k);
-        self.waiting.remove(k);
-        self.withheld.remove(k);
-        self.rejected.remove(k);
+        self.rejected.remove(&k);
+        self.cancel_retry(&k);
+        self.ops.insert(k, PendingOp::Withdraw);
     }
 
     /// Park an IPv6 op VPP refused, out of the active map.
@@ -1130,6 +1123,11 @@ impl PendingMap {
         n
     }
 
+    fn cancel_retry(&mut self, k: &PrefixKey) {
+        self.retries.remove(k);
+        self.waiting.remove(k);
+    }
+
     fn active(&self, k: &PrefixKey) -> bool {
         self.ops.contains_key(k) || self.retries.contains_key(k) || self.waiting.contains_key(k)
     }
@@ -1142,6 +1140,9 @@ impl PendingMap {
             if self.waiting.is_empty() {
                 self.retry_at = Some(Instant::now() + RETRY_DELAY);
             }
+            // A released capacity slot must never resurrect an older
+            // intent over this retry.
+            self.withheld.remove(&k);
             self.waiting.insert(k, op);
         }
     }
@@ -1155,21 +1156,23 @@ impl PendingMap {
         self.interfaces = count;
     }
 
-    /// Take up to `max` operations. Fresh work and a due retry round split
-    /// the batch, borrowing unused slots. Fresh priority routes can also
-    /// take slots from ordinary retries.
-    pub fn drain_batch(&mut self, max: usize) -> Vec<(IpPrefix, PendingOp)> {
-        self.drain_batch_at(max, Instant::now())
-    }
-
-    fn drain_batch_at(&mut self, max: usize, now: Instant) -> Vec<(IpPrefix, PendingOp)> {
+    /// A due retry round shares the batch with fresh work. Keep fresh
+    /// selection in drain_batch, including its priority order.
+    pub(crate) fn scheduled_batch(
+        &mut self,
+        max: usize,
+        now: Instant,
+    ) -> Vec<(IpPrefix, PendingOp)> {
         if self.retries.is_empty()
             && !self.waiting.is_empty()
             && self.retry_at.is_none_or(|at| now >= at)
         {
             self.retries = std::mem::take(&mut self.waiting);
         }
-        let share = if max == 1 && !self.ops.is_empty() && !self.retries.is_empty() {
+        if self.retries.is_empty() {
+            return self.drain_batch(max);
+        }
+        let share = if max == 1 && !self.ops.is_empty() {
             let retry = self.retry_turn;
             self.retry_turn = !self.retry_turn;
             usize::from(retry)
@@ -1182,37 +1185,73 @@ impl PendingMap {
             .min(share.max(max.saturating_sub(self.ops.len())));
         let fresh = self.ops.len().min(max - retry);
         let mut batch = Vec::with_capacity(fresh + retry);
-        // First the eligible priority retries, then every fresh priority
-        // route that fits. Remove as we go so overlapping destinations
-        // cannot select the same key twice.
-        let mut take_priority = |map: &mut BTreeMap<PrefixKey, PendingOp>, limit: usize| {
-            for p in &self.priority {
-                if batch.len() == limit || map.is_empty() {
-                    break;
-                }
-                let keys: Vec<_> = overlapping(map, *p)
-                    .take(limit - batch.len())
-                    .map(|(k, _)| *k)
-                    .collect();
-                for k in keys {
-                    batch.push((k.into(), map.remove(&k).expect("key came from this map")));
-                }
+        // Priority retries go first within their share.
+        for p in &self.priority {
+            if batch.len() == retry {
+                break;
             }
-            batch.len()
-        };
-        let priority_retries = take_priority(&mut self.retries, retry);
-        take_priority(&mut self.ops, fresh + retry);
-        // Fill the remaining slots in key order within each share.
-        for (map, limit) in [
-            (&mut self.ops, fresh + priority_retries),
-            (&mut self.retries, fresh + retry),
-        ] {
-            while batch.len() < limit {
-                let (k, op) = map.pop_first().expect("bounded by map size");
-                batch.push((k.into(), op));
+            let keys: Vec<_> = overlapping(&self.retries, *p)
+                .take(retry - batch.len())
+                .map(|(k, _)| *k)
+                .collect();
+            for k in keys {
+                batch.push((
+                    k.into(),
+                    self.retries.remove(&k).expect("key came from this map"),
+                ));
             }
         }
+        // Fresh inbound routes can also take slots from ordinary retries.
+        // Count only as far as this batch can reach, deduplicating covers.
+        let mut seen = std::collections::HashSet::new();
+        let priority = self
+            .priority
+            .iter()
+            .flat_map(|p| overlapping(&self.ops, *p))
+            .filter(|(k, _)| seen.insert(**k))
+            .take(fresh + retry - batch.len())
+            .count();
+        batch.extend(self.drain_batch(fresh.max(priority)));
+        while batch.len() < fresh + retry {
+            let (k, op) = self.retries.pop_first().expect("bounded by retry share");
+            batch.push((k.into(), op));
+        }
         batch
+    }
+
+    /// Take up to `max` fresh ops, removing them from the map: those
+    /// overlapping a priority prefix ([`Self::set_priority`]) first, then
+    /// the rest in key order. The caller re-queues anything the transport
+    /// rejects, so a failed batch is not lost.
+    pub fn drain_batch(&mut self, max: usize) -> Vec<(IpPrefix, PendingOp)> {
+        let mut keys: Vec<PrefixKey> = Vec::new();
+        let mut first: std::collections::HashSet<PrefixKey> = std::collections::HashSet::new();
+        'priority: for p in &self.priority {
+            for (k, _) in overlapping(&self.ops, *p) {
+                if keys.len() >= max {
+                    break 'priority;
+                }
+                if first.insert(*k) {
+                    keys.push(*k);
+                }
+            }
+        }
+        if keys.len() < max {
+            let rest: Vec<PrefixKey> = self
+                .ops
+                .keys()
+                .filter(|k| !first.contains(k))
+                .copied()
+                .take(max - keys.len())
+                .collect();
+            keys.extend(rest);
+        }
+        keys.into_iter()
+            .map(|k| {
+                let op = self.ops.remove(&k).expect("key came from this map");
+                (k.into(), op)
+            })
+            .collect()
     }
 
     /// Drop every active op whose prefix fails `keep`.
@@ -1228,9 +1267,9 @@ impl PendingMap {
     /// Parked (withheld) ops keep their own
     /// lifecycle, and the resync releases them separately.
     pub fn retain(&mut self, keep: impl Fn(&IpPrefix) -> bool) {
-        for map in [&mut self.ops, &mut self.retries, &mut self.waiting] {
-            map.retain(|k, _| keep(&IpPrefix::from(*k)));
-        }
+        self.retries.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.waiting.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.ops.retain(|k, _| keep(&IpPrefix::from(*k)));
         // Refused ops too: one for a prefix the source has since dropped
         // is owed nothing, and left parked would keep counting.
         self.rejected.retain(|k, _| keep(&IpPrefix::from(*k)));
@@ -1256,8 +1295,10 @@ impl PendingMap {
     /// yesterday's nexthops over today's.
     pub fn discard(&mut self, prefix: IpPrefix) {
         let k = PrefixKey::from(prefix);
+        self.cancel_retry(&k);
         self.ops.remove(&k);
-        self.forget_queued(&k);
+        self.withheld.remove(&k);
+        self.rejected.remove(&k);
     }
 
     /// Whether anything is owed for `prefix`, active or parked: whether
@@ -2383,7 +2424,7 @@ mod tests {
             m.retry_later(p(i), PendingOp::Withdraw);
         }
         let due = m.retry_at.unwrap();
-        assert!(m.drain_batch_at(6, now).is_empty());
+        assert!(m.scheduled_batch(6, now).is_empty());
         assert!(!m.is_empty());
         assert!(m.owes(p(0)));
         assert_eq!(m.owed_within(&within), 6);
@@ -2397,10 +2438,10 @@ mod tests {
         m.retain(|k| *k != p(2));
         assert_eq!(m.len(), 4);
         assert_eq!(
-            m.drain_batch_at(1, now),
+            m.scheduled_batch(1, now),
             vec![(p(0), PendingOp::Upsert { nexthops: via })]
         );
-        let first = m.drain_batch_at(1, due);
+        let first = m.scheduled_batch(1, due);
         assert_eq!(first, vec![(p(3), PendingOp::Withdraw)]);
         m.retry_later(p(3), PendingOp::Withdraw);
         m.upsert(p(4), vec![]);
@@ -2411,7 +2452,7 @@ mod tests {
         m.discard(p(5));
         m.retain(|k| *k != p(3));
         assert_eq!(
-            m.drain_batch_at(6, due + RETRY_DELAY),
+            m.scheduled_batch(6, due + RETRY_DELAY),
             vec![(p(4), PendingOp::Withdraw)]
         );
         assert!(m.is_empty());
@@ -2427,10 +2468,10 @@ mod tests {
             m.withdraw(v4(198, 51, 100, i, 32));
         }
         let due = m.retry_at.unwrap();
-        let batch = m.drain_batch_at(4, due);
+        let batch = m.scheduled_batch(4, due);
         assert_eq!(batch.len(), 4);
         assert!(batch.iter().all(|(p, _)| overlaps_any(*p, &[inbound])));
-        assert_eq!(m.drain_batch_at(4, due).len(), 4);
+        assert_eq!(m.scheduled_batch(4, due).len(), 4);
     }
 
     #[test]
@@ -2446,7 +2487,7 @@ mod tests {
             for i in 7..=10 {
                 m.upsert(p(i), vec![]);
             }
-            let batch = m.drain_batch_at(4, m.retry_at.unwrap());
+            let batch = m.scheduled_batch(4, m.retry_at.unwrap());
             assert_eq!(batch.len(), 4);
             if seen.is_empty() {
                 assert_eq!((batch[0].0, batch[1].0), (p(5), p(10)));
@@ -2462,9 +2503,9 @@ mod tests {
         assert_eq!(m.owed_within(&[p(5)]), 1);
         let due = m.retry_at.unwrap();
         m.upsert(p(10), vec![]);
-        assert_eq!(m.drain_batch_at(1, due)[0].0, p(10));
+        assert_eq!(m.scheduled_batch(1, due)[0].0, p(10));
         m.upsert(p(10), vec![]);
-        assert_eq!(m.drain_batch_at(1, due)[0].0, p(5));
+        assert_eq!(m.scheduled_batch(1, due)[0].0, p(5));
     }
 
     #[test]

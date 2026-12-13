@@ -2226,6 +2226,35 @@ fn run_loop(
                 failures.push(format!("Reconfigure (port came up): {e}"));
             }
         }
+        // A port whose queues stopped moving under a steered VPP
+        // ([`crate::queue_health::QueueWatch`]) is replaced the way an
+        // operator restart replaces it — the same refusals, the same
+        // milestones, a request id that says who asked. Not while a
+        // restart is already being followed: that one owns the
+        // replacement, and its fresh VPP's verify reads the queues itself.
+        let watching = matches!(driver.state(), State::Steered) && restart_watch.is_none();
+        if let Some(why) = runtime.queue_tick(Instant::now(), watching) {
+            // The evidence first: the restart replaces the VPP that holds
+            // it ([`crate::queue_report`]).
+            let report = runtime.queue_report(&why);
+            tracing::warn!(
+                report = %report
+                    .as_ref()
+                    .map_or_else(|| "not written".to_string(), |p| p.display().to_string()),
+                "stuck port queues written down before VPP is replaced"
+            );
+            let id = format!(
+                "queues-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            );
+            match begin_restart(&mut driver, &runtime, &mut fx, &id) {
+                Ok((_, watch)) => restart_watch = Some(watch),
+                Err(e) => failures.push(format!("VPP restart for stuck port queues ({why}): {e}")),
+            }
+            runtime.set_steered(driver.supervisor().is_steered());
+        }
         // Retained BEFORE the terminal check below, which `break`s.
         //
         // With the assignment after it, a tick whose failures coincided

@@ -1192,6 +1192,8 @@ pub struct ConvergenceEngine {
     port_index: PortIndex,
 
     pending: PendingMap,
+    full_pull_progress: bool,
+    retry_only: bool,
     ledger: RouteLedger,
     nexthops: NexthopMap,
     /// Where kernel devices lead and which bridge port a MAC is behind
@@ -1431,6 +1433,8 @@ impl ConvergenceEngine {
             attached: Vec::new(),
             port_index: PortIndex::default(),
             pending: PendingMap::new(),
+            full_pull_progress: false,
+            retry_only: false,
             ledger: RouteLedger::new(Capacity::new(high_water_routes)),
             nexthops: NexthopMap::new(members).with_port_vlans(port_vlans),
             topology: Box::new(crate::topology::NoTopology),
@@ -4915,9 +4919,13 @@ impl ConvergenceEngine {
             self.reconcile_unacked_neighbours()?;
         }
         let mut changes = src.drain_changes(max);
+        self.full_pull_progress = false;
         if changes.is_empty() {
             return Ok(0);
         }
+        // A full pull can settle changes without a route write. Keep
+        // those distinguishable from a batch of nothing but refusals.
+        let mut settled = !changes.neighbours.is_empty();
         let n = changes.len() as u64;
         // The delta door's half of the family filter
         // ([`Self::carries_neighbour`]). Dropped, not handed back: a
@@ -4946,6 +4954,7 @@ impl ConvergenceEngine {
             // The delta door's half of the route family filter (see
             // `begin_resync`): never queued, so never pending.
             if !families.carries(prefix) {
+                settled = true;
                 continue;
             }
             // Shadowed by a local-route: the mirror's view inside a
@@ -4953,6 +4962,7 @@ impl ConvergenceEngine {
             // on the delta path exactly as at resync. The set tracks
             // presence so health can count what is being suppressed.
             if self.shadows(&prefix) {
+                settled = true;
                 match nhs {
                     Some(_) => self.shadowed.insert(prefix),
                     None => self.shadowed.remove(&prefix),
@@ -4981,6 +4991,7 @@ impl ConvergenceEngine {
                         Some(scoped) if self.installed_unchanged(prefix, &scoped) => {
                             self.link_local_refused.remove(&prefix);
                             self.pending.discard(prefix);
+                            settled = true;
                         }
                         Some(scoped) => {
                             self.link_local_refused.remove(&prefix);
@@ -5009,6 +5020,7 @@ impl ConvergenceEngine {
             let pending = &self.pending;
             src.requeue_via_except(&nexthops, &|p| pending.owes(p));
         }
+        self.full_pull_progress = settled && n >= max as u64;
         Ok(n)
     }
 
@@ -5515,6 +5527,12 @@ impl ConvergenceEngine {
         Some(paths)
     }
 
+    /// Pace a stalled drain unless the source just advanced a full
+    /// batch without writes and there is still more to pull.
+    pub(crate) fn retry_only(&self, source: &dyn RouteSource) -> bool {
+        self.retry_only && !(self.full_pull_progress && source.backlog() > 0)
+    }
+
     /// Push one bounded batch. `Ok(true)` = nothing left pending.
     pub fn drain_batch(&mut self) -> Result<(bool, DrainStats), EngineError> {
         self.arm_timeout();
@@ -5535,6 +5553,10 @@ impl ConvergenceEngine {
         };
 
         let t = self.transport.as_mut().ok_or(EngineError::NotConnected)?;
+        // Count after importing live changes. A refusal or a missing
+        // interface merely moves the same debt between maps. Acknowledged
+        // work can release parked routes and increase the pending count.
+        let before = self.pending.len();
         match self.drainer.drain(
             &mut self.pending,
             &mut self.ledger,
@@ -5543,7 +5565,12 @@ impl ConvergenceEngine {
             t,
             DRAIN_BATCH,
         ) {
-            Ok(stats) => Ok((self.pending.is_empty(), stats)),
+            Ok(stats) => {
+                let done = self.pending.is_empty();
+                self.retry_only =
+                    !done && stats.installed + stats.withdrawn == 0 && self.pending.len() >= before;
+                Ok((done, stats))
+            }
             Err((_, e)) => {
                 // The drainer has already requeued everything it did not
                 // get an acknowledgement for; the socket is what is
@@ -5741,8 +5768,11 @@ impl ConvergenceEngine {
     /// ([`crate::queue_health`]): ONE `show device debug`, and a second
     /// [`crate::queue_health::TX_RECHECK`] later only when a send queue
     /// reads full, since one full reading can be a burst. A VPP that
-    /// refuses the command (no device CLI) judges nothing.
-    fn queue_fault_scan(&mut self) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
+    /// refuses the command (no device CLI) judges nothing. Verify's read,
+    /// and the steady-state watch's ([`crate::queue_health::QueueWatch`]).
+    pub(crate) fn queue_fault_scan(
+        &mut self,
+    ) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
         use crate::queue_health;
         let Some(first) = self.device_debug()? else {
             return Ok(Vec::new());
@@ -5760,22 +5790,29 @@ impl ConvergenceEngine {
     /// `show device debug` over `cli_inband`; `None` when there is no
     /// transport or VPP refused the command.
     fn device_debug(&mut self) -> Result<Option<String>, TransportError> {
+        let r = self.cli_text(crate::queue_health::COMMAND)?;
+        if r.is_none() {
+            tracing::debug!(
+                "`{}` refused; port queues are not checked",
+                crate::queue_health::COMMAND
+            );
+        }
+        Ok(r)
+    }
+
+    /// One CLI command's output over `cli_inband`; `None` when there is
+    /// no transport or VPP refused the command. For reads only: the
+    /// queue scan, and the report written before a stuck-queue restart
+    /// ([`crate::queue_report`]).
+    pub(crate) fn cli_text(&mut self, cmd: &str) -> Result<Option<String>, TransportError> {
         let Some(t) = self.transport.as_mut() else {
             return Ok(None);
         };
         let r = t.request::<CliInband, CliInbandReply>(CliInband {
             context: 0,
-            cmd: crate::queue_health::COMMAND.into(),
+            cmd: cmd.into(),
         })?;
-        if r.retval != 0 {
-            tracing::debug!(
-                retval = r.retval,
-                "`{}` refused; port queues are not checked",
-                crate::queue_health::COMMAND
-            );
-            return Ok(None);
-        }
-        Ok(Some(r.reply))
+        Ok((r.retval == 0).then_some(r.reply))
     }
 
     /// Every owned member interface that cannot forward right now,

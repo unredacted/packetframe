@@ -128,15 +128,15 @@ use crate::supervisor::{Event, State, Supervisor};
 /// phase deadline. A VPP that keeps refusing a route can still time out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drain {
+    /// Work is still owed, but the drain only retried or is backing off.
+    /// Poll at the ordinary cadence without extending the phase deadline.
+    Retrying,
     /// Nothing left pending.
     Idle,
     /// A batch made progress, or a slice of a deferred resync's release walk
     /// ran (`runtime`'s `ReleaseWalk`); more remains. Progress either way,
     /// and a pass asked for at once.
     More,
-    /// Work is still owed, but the drain only retried or is backing off.
-    /// Poll at the ordinary cadence without extending the phase deadline.
-    Retrying,
     /// The adopted resync is deliberately deferred: the route source
     /// holds `have` routes against a floor of `want`. See
     /// [`crate::runtime::ADOPTED_SOURCE_FLOOR_DIVISOR`].
