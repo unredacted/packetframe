@@ -6617,10 +6617,10 @@ cpu0 and VPP's main core during the load.
 
 ## Constraints worth knowing before you debug
 
-- **`packetframe feasibility` does not attach anything.** It used to,
-  via `--config`, on every configured port — including the native-XDP
-  attach that panics this fleet. Fixed in v0.2.7; on an older build, do
-  not run it against a live config.
+- **`packetframe feasibility --config …` can disturb links.** It tries
+  XDP on each fast-path `attach` interface, including `generic` and `tc`
+  ports. It skips unsafe native XDP on pre-6.8 rvu-nicpf but still tries
+  generic XDP. Bare `feasibility` and `run` skip these trials.
 - **`reconfigure` accepts only the steering inputs, `drift-accept6` and
   `unresolvable-accept6`.** `steer`, `direction` / `steer-direction`,
   `steer-exempt`, `v6-divert` and `steer-keep6` apply as an MCAM
