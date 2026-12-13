@@ -53,15 +53,17 @@ exclude = [
 # takeover), 0.6.11 (ADD-PATH decoded per address family,
 # `ecmp-max-local-pref`), 0.6.12 (NIC mailbox IRQs on VPP's
 # main core, verify refuses ports whose queues are dead), 0.6.13
-# (a wrapped send-queue count is not a full queue) and 0.6.14 (no
-# replica push while the route source is still loading).
+# (a wrapped send-queue count is not a full queue), 0.6.14 (no
+# replica push while the route source is still loading) and 0.6.15
+# (steady-state port queue watch, dead kernel receive queues taken out
+# of RSS, PF kicks held until a fresh VPP's attach pass is done).
 # Code comments that cite 0.2.8/0.2.9/0.2.10 name versions that never
 # shipped; that work is part of 0.5.0 (see CHANGELOG.md).
 #
 # Every crate inherits this via `version.workspace = true`, and the
 # release workflow refuses a tag that disagrees with it or with the
 # root `VERSION` file — keep all three in step.
-version = "0.6.14"
+version = "0.6.15"
 edition = "2021"
 # MSRV. Never below a compiler CI has actually run: CI only builds with
 # the stable pin (which lives in `rust-toolchain.toml`), and the old
