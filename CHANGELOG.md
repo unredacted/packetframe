@@ -34,6 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **fast-path**
 
+- The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 
 ## [0.6.15] - 2026-12-13

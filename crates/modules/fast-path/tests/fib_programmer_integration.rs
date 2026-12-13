@@ -4424,6 +4424,62 @@ mod ledger {
     }
 }
 
+/// Different advertisements can install the same ECMP group. Sharing
+/// that group must preserve the ledger and each path's replay flag.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs"]
+fn shared_ecmp_keeps_the_advertised_lists_and_replay_state_separate() {
+    use ledger::*;
+    use packetframe_fast_path::fib::route_ledger::{LedgerRoute, RouteLedger};
+
+    let mut paths = LedgerRoute {
+        prefix: quarter(0),
+        adverts: vec![
+            advert(Some(0), 100, &[nh_b()]),
+            advert(None, 100, &[nh_a()]),
+        ],
+    };
+    let multi = LedgerRoute {
+        prefix: quarter(1),
+        adverts: vec![advert(None, 100, &[nh_b(), nh_a(), nh_b()])],
+    };
+    let seed = ledger(&[paths.clone(), multi.clone()], now_unix());
+    let (h, sink, status) = ProgrammerHarness::with_seed(Some(seed));
+    let encoded = h.run(async {
+        h.handle
+            .encode_ledger(IDENTITY.into(), now_unix())
+            .await
+            .unwrap()
+    });
+    let installed = fib_value(&h, paths.prefix).unwrap();
+    assert_eq!(installed.kind, FIB_KIND_ECMP);
+    assert_eq!(fib_value(&h, multi.prefix), Some(installed));
+    let snapshot = RouteLedger::decode(encoded.bytes).unwrap();
+    paths.adverts.reverse(); // (peer, None) sorts before (peer, Some(0))
+    let routes: Vec<_> = snapshot.routes().collect();
+    assert!(routes.contains(&paths));
+    assert!(routes.contains(&multi));
+
+    // Confirm just one path. The other path and the other prefix leave
+    // at End-of-RIB, even though they shared the same installed list.
+    h.run(async {
+        h.handle
+            .apply_route_event(add(paths.prefix, nh_a()))
+            .await
+            .unwrap();
+        assert_eq!(status.lock().unwrap().seed.as_ref().unwrap().unconfirmed, 2);
+        h.handle
+            .apply_route_event(RouteEvent::InitiationComplete)
+            .await
+            .unwrap();
+    });
+    assert_eq!(fib_value(&h, paths.prefix).unwrap().kind, FIB_KIND_SINGLE);
+    assert!(sink
+        .calls()
+        .contains(&SinkCall::Resolved(paths.prefix, vec![nh_a()])));
+    assert!(!has(&h, multi.prefix));
+}
+
 /// The whole life of a seed: installed and announced before any route
 /// event; an identical re-advertisement changes nothing anywhere (no FIB
 /// write, no second-tier delta — the replay of a full table must read
