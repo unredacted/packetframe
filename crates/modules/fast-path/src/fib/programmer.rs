@@ -18,7 +18,7 @@
 //!     (they were in the BPF maps from before the reconnect but
 //!     bird didn't re-announce → stale).
 //!
-//! `Resync` and `InitiationComplete` walk the whole mirror, and
+//! `Resync` and a GC with unseen routes walk the whole mirror, and
 //! `PeerDown` the departed peer's prefixes, a [`WALK_CHUNK`] at a time,
 //! with commands held until the walk is done. A shutdown finishes a GC
 //! or a `PeerDown` still under way in one go.
@@ -157,6 +157,11 @@ const REPROBE_BATCH: usize = 256;
 /// copy would be garbage-collected as unseen at the next
 /// `InitiationComplete`, deleting a route the source still has.
 const SEED_CHUNK: usize = 2048;
+
+/// One UPDATE can carry thousands of changes. Bound the time before
+/// neighbour events and other commands get another turn, and the work
+/// already queued if the peer disconnects while the sender is waiting.
+pub(super) const UPDATE_BATCH: usize = 64;
 
 /// Prefixes a `Resync` mark walk, an `InitiationComplete` GC or a
 /// `PeerDown` visits per pass of the run loop, giving the worker back to
@@ -583,6 +588,51 @@ impl FibProgrammerHandle {
         rx.await.map_err(|_| ProgrammerError::Shutdown)?
     }
 
+    /// Dispatch one accepted BGP UPDATE or BMP RouteMonitoring frame.
+    /// Only Add/Del belong here. Await each chunk before constructing the
+    /// next, so neither a later frame nor End-of-RIB can get ahead of it.
+    /// An interrupted wait can still have changed the mirror.
+    pub(super) async fn apply_update(
+        &self,
+        mut changes: impl Iterator<Item = RouteEvent>,
+        resync_owed: &AtomicBool,
+        peer_id: PeerId,
+    ) {
+        let report = |outcome: Result<(), ProgrammerError>| {
+            if let Err(e) = outcome {
+                if !matches!(e, ProgrammerError::Admission(_)) {
+                    warn!(?peer_id, error = %e, "route event dispatch failed");
+                }
+            }
+        };
+        while let Some(first) = changes.next() {
+            resync_owed.store(true, Ordering::Release);
+            let Some(second) = changes.next() else {
+                // Avoid batch allocations for a one-prefix UPDATE.
+                report(self.apply_route_event(first).await);
+                return;
+            };
+            let rest = changes.by_ref().take(UPDATE_BATCH - 2);
+            let mut events = Vec::with_capacity(2 + rest.size_hint().1.unwrap_or(UPDATE_BATCH - 2));
+            events.extend([first, second]);
+            events.extend(rest);
+            let count = events.len();
+            let (reply, rx) = oneshot::channel();
+            let cmd = Command::ApplyRouteBatch(RouteBatch { events, reply });
+            if self.tx.send(cmd).await.is_ok() {
+                if let Ok(outcomes) = rx.await {
+                    outcomes.into_iter().for_each(report);
+                    continue;
+                }
+            }
+            // Same outcome as a failed single send or dropped reply for
+            // each change. Still consume the UPDATE for family tracking.
+            for _ in 0..count {
+                report(Err(ProgrammerError::Shutdown));
+            }
+        }
+    }
+
     /// [`Self::apply_route_event`] without waiting for the event to be
     /// applied: it is queued behind every command sent before it, which
     /// is all the ordering either method gives, and its outcome is not
@@ -735,11 +785,28 @@ impl FibProgrammerHandle {
         identity: String,
         written_at_unix: u64,
     ) -> Result<Result<EncodedLedger, &'static str>, String> {
+        self.replica_snapshot_until(
+            identity,
+            written_at_unix,
+            Instant::now() + super::replica::SNAPSHOT_BUDGET,
+        )
+        .await
+    }
+
+    /// The periodic pusher starts its budget before spawning the task
+    /// that queues this request. Don't start encoding past that deadline.
+    pub async fn replica_snapshot_until(
+        &self,
+        identity: String,
+        written_at_unix: u64,
+        deadline: Instant,
+    ) -> Result<Result<EncodedLedger, &'static str>, String> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::ReplicaSnapshot {
                 identity,
                 written_at_unix,
+                deadline,
                 reply: tx,
             })
             .await
@@ -857,13 +924,13 @@ impl ApplyGate {
         self.open.send_replace(true);
     }
 
-    /// How many `ApplyRouteEvent`s have reached the actor, held or not.
+    /// How many apply commands (single or batch) have reached the actor.
     pub(crate) fn arrived(&self) -> usize {
         self.arrived.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-/// [`recording_handle`] whose actor holds the first `ApplyRouteEvent`
+/// [`recording_handle`] whose actor holds the first route apply
 /// until the gate opens: a programmer stalled mid-ingest. Serial like
 /// the real actor, so nothing queued behind the held apply is answered
 /// either — the route source's await on it simply does not return.
@@ -927,18 +994,30 @@ fn spawn_recorder(
     tokio::spawn(async move {
         let mut next_id: NexthopId = 1;
         while let Some(cmd) = rx.recv().await {
+            if matches!(
+                cmd,
+                Command::ApplyRouteEvent { .. } | Command::ApplyRouteBatch(_)
+            ) {
+                if let Some((open, arrived)) = gate.as_mut() {
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // A dropped gate releases too: the test is over.
+                    let _ = open.wait_for(|open| *open).await;
+                }
+            }
             match cmd {
                 Command::ApplyRouteEvent { event, reply } => {
-                    if let Some((open, arrived)) = gate.as_mut() {
-                        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        // A dropped gate releases too: the test is over.
-                        let _ = open.wait_for(|open| *open).await;
-                    }
                     sink.events
                         .lock()
                         .expect("RouteEventLog poisoned")
-                        .push(event.clone());
+                        .push(event);
                     let _ = reply.send(Ok(()));
+                }
+                Command::ApplyRouteBatch(batch) => {
+                    let mut events = sink.events.lock().expect("RouteEventLog poisoned");
+                    batch.apply(|event| {
+                        events.push(event);
+                        Ok(())
+                    });
                 }
                 Command::ReprobeNow => {
                     sink.reprobe_nudges
@@ -989,6 +1068,21 @@ fn spawn_recorder(
     log
 }
 
+struct RouteBatch {
+    events: Vec<RouteEvent>,
+    reply: oneshot::Sender<Vec<Result<(), ProgrammerError>>>,
+}
+
+impl RouteBatch {
+    fn apply(self, change: impl FnMut(RouteEvent) -> Result<(), ProgrammerError>) {
+        // Collect each outcome, including those after an error. Never
+        // coalesce even adjacent changes to the same path.
+        let _ = self
+            .reply
+            .send(self.events.into_iter().map(change).collect());
+    }
+}
+
 enum Command {
     RegisterNexthop {
         ip: IpAddr,
@@ -1005,6 +1099,7 @@ enum Command {
         event: RouteEvent,
         reply: oneshot::Sender<Result<(), ProgrammerError>>,
     },
+    ApplyRouteBatch(RouteBatch),
     /// Report `(routes_v4.len(), routes_v6.len())` from the
     /// programmer's mirror state. Used by the integrity checker.
     MirrorCounts {
@@ -1016,7 +1111,9 @@ enum Command {
     },
     /// Report whether any route-source peer still holds an
     /// advertisement. See [`FibProgrammerHandle::has_session_routes`].
-    HasSessionRoutes { reply: oneshot::Sender<bool> },
+    HasSessionRoutes {
+        reply: oneshot::Sender<bool>,
+    },
     /// Report which families route-source routes occupy. See
     /// [`FibProgrammerHandle::session_families`].
     SessionFamilies {
@@ -1027,7 +1124,9 @@ enum Command {
     /// FIB_CACHE_CFG themselves — the programmer is the map's sole
     /// writer, which serializes enable flips against generation bumps
     /// by construction.
-    SetCacheEnabled { on: bool },
+    SetCacheEnabled {
+        on: bool,
+    },
     /// v0.2.9 FDB-pin: set or clear a nexthop's pinned egress
     /// `(port_ifindex, vid)`. Fire-and-forget from the
     /// NeighborResolver (the only sender), which owns the AF_BRIDGE
@@ -1035,7 +1134,10 @@ enum Command {
     /// applies the pin under the same seqlock as every other entry
     /// write. Idempotent: repeats with an unchanged pin are absorbed
     /// by the stored-state comparison.
-    SetNexthopPin { ip: IpAddr, pin: Option<(u32, u16)> },
+    SetNexthopPin {
+        ip: IpAddr,
+        pin: Option<(u32, u16)>,
+    },
     /// Re-probe every unresolved nexthop now. Fire-and-forget. See
     /// [`FibProgrammerHandle::reprobe_unresolved_now`].
     ReprobeNow,
@@ -1051,6 +1153,7 @@ enum Command {
     ReplicaSnapshot {
         identity: String,
         written_at_unix: u64,
+        deadline: Instant,
         reply: oneshot::Sender<Result<Result<EncodedLedger, &'static str>, String>>,
     },
     /// The route source has connected: seed from the standby's replica if
@@ -1587,9 +1690,9 @@ struct PendingSeed {
 /// applied: what it visits, how far in, and the reply owed when it is
 /// done.
 struct PendingWalk {
-    /// Every prefix the walk visits, fixed when it began: for a `Resync`
-    /// or a GC the mirror's, and for a GC also each owed prefix
-    /// ([`FibProgrammer::recompute_owed`]) the mirror no longer holds; for
+    /// Every prefix the walk visits, fixed when it began: the mirror for
+    /// a `Resync` or a GC with unseen advertisements, plus every owed
+    /// prefix at GC (the only work on a fully confirmed mirror); for
     /// a `PeerDown` the departed peer's, out of `routes_by_peer`. Commands
     /// wait for the walk and nothing served between its chunks adds or
     /// removes a record, so the list stays current: a walk removes
@@ -2285,6 +2388,7 @@ impl FibProgrammer {
                 let _ = reply.send(self.unregister(ip));
             }
             Command::ApplyRouteEvent { event, reply } => self.on_route_event(event, reply),
+            Command::ApplyRouteBatch(batch) => batch.apply(|event| self.apply_change(event)),
             Command::MirrorCounts { reply } => {
                 let _ = reply.send((self.routes_v4.len(), self.routes_v6.len()));
             }
@@ -2311,12 +2415,21 @@ impl FibProgrammer {
             Command::ReplicaSnapshot {
                 identity,
                 written_at_unix,
+                deadline,
                 reply,
             } => {
                 use crate::fib::replica::{
                     NOTHING_LOADING, NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED,
                 };
-                let r = if !self.has_session_routes() {
+                // The pusher can time out while its spawned task still
+                // holds the receiver. Check here, after any seed or walk.
+                // A stop's EncodeLedger above has no such deadline.
+                if reply.is_closed() {
+                    return;
+                }
+                let r = if Instant::now() >= deadline {
+                    Err("replica snapshot deadline expired in the programmer queue".into())
+                } else if !self.has_session_routes() {
                     Ok(Err(NOTHING_NO_ROUTES))
                 } else if self.unseen_session > 0 {
                     // Before loading: after a `Resync` both hold, and
@@ -2660,7 +2773,8 @@ impl FibProgrammer {
 
     /// After an `InitiationComplete` GC: nothing unseen is left, so
     /// nothing is unconfirmed. The first such GC after a seed closes it.
-    /// `unseen` is the GC's recount over every record it visited.
+    /// `unseen` is the GC's recount over every record it visited. A
+    /// repairs-only pass starts with no unseen advertisements.
     fn after_gc(&mut self, removed: Option<usize>, unseen: u64) {
         // The first `InitiationComplete` GC, seed or no seed, when nothing
         // better can say the mirror is whole: with a completeness authority
@@ -3925,7 +4039,7 @@ impl FibProgrammer {
     // --- Route event handling (Phase 3, RFC 7911 aggregation) ----------
 
     /// Apply `event` and answer `reply` with the outcome: at once, except
-    /// for `Resync` and `InitiationComplete`, which walk the whole mirror,
+    /// for `Resync` and `InitiationComplete`, which can walk the whole mirror,
     /// and a `PeerDown`, which walks the peer's prefixes, all answered
     /// when the walk is done (see [`WALK_CHUNK`]).
     fn on_route_event(
@@ -3933,16 +4047,6 @@ impl FibProgrammer {
         event: RouteEvent,
         reply: oneshot::Sender<Result<(), ProgrammerError>>,
     ) {
-        // Whether a route source has spoken: the replica's adoption window
-        // ([`Self::adopt_replica`]). The resolver's own Add and Del are not
-        // a route source's; `Resync` and `InitiationComplete` only ever are.
-        self.session_event_seen |= match &event {
-            RouteEvent::PeerUp { .. } => false,
-            RouteEvent::Add { peer_id, .. }
-            | RouteEvent::Del { peer_id, .. }
-            | RouteEvent::PeerDown { peer_id } => is_session_peer(*peer_id),
-            RouteEvent::Resync | RouteEvent::InitiationComplete => true,
-        };
         let outcome = match event {
             RouteEvent::PeerUp { peer_id, .. } => {
                 // Informational. Per-peer state is initialized lazily
@@ -3951,6 +4055,7 @@ impl FibProgrammer {
                 Ok(())
             }
             RouteEvent::PeerDown { peer_id } => {
+                self.session_event_seen |= is_session_peer(peer_id);
                 if self.replay == ReplayState::Missed {
                     self.recovery.request();
                 }
@@ -3962,30 +4067,17 @@ impl FibProgrammer {
                     reply,
                 );
             }
-            RouteEvent::Add {
-                peer_id,
-                prefix,
-                nexthops,
-                path_id,
-                local_pref,
-                origin_asn,
-            } => self.add_route(peer_id, prefix, nexthops, path_id, (local_pref, origin_asn)),
-            RouteEvent::Del {
-                peer_id,
-                prefix,
-                path_id,
-            } => {
-                self.note_session_route(peer_id);
-                self.del_route(peer_id, prefix, path_id)
-            }
+            RouteEvent::Add { .. } | RouteEvent::Del { .. } => self.apply_change(event),
             RouteEvent::Resync => {
                 // The session went down: the next one streams its table
                 // again, and until its `InitiationComplete` the mirror is
                 // not that table.
+                self.session_event_seen = true;
                 self.session_loaded = false;
                 return self.start_walk(WalkKind::Mark { marked: 0 }, reply);
             }
             RouteEvent::InitiationComplete => {
+                self.session_event_seen = true;
                 let gc = WalkKind::Gc {
                     removed: 0,
                     unseen: 0,
@@ -3995,6 +4087,35 @@ impl FibProgrammer {
             }
         };
         let _ = reply.send(outcome);
+    }
+
+    /// Single and batched updates share the same admission, map writes,
+    /// repair tracking and replica adoption window. The resolver's own
+    /// Add and Del do not close that window.
+    fn apply_change(&mut self, event: RouteEvent) -> Result<(), ProgrammerError> {
+        match event {
+            RouteEvent::Add {
+                peer_id,
+                prefix,
+                nexthops,
+                path_id,
+                local_pref,
+                origin_asn,
+            } => {
+                self.session_event_seen |= is_session_peer(peer_id);
+                self.add_route(peer_id, prefix, nexthops, path_id, (local_pref, origin_asn))
+            }
+            RouteEvent::Del {
+                peer_id,
+                prefix,
+                path_id,
+            } => {
+                self.session_event_seen |= is_session_peer(peer_id);
+                self.note_session_route(peer_id);
+                self.del_route(peer_id, prefix, path_id)
+            }
+            _ => unreachable!("UPDATEs carry only Add and Del"),
+        }
     }
 
     /// `attrs`: the announcement's LOCAL_PREF and origin AS.
@@ -4044,7 +4165,16 @@ impl FibProgrammer {
     /// copy is the one pass left unchunked: keys only, no syscall, no
     /// second-tier call, no allocation per prefix.
     fn start_walk(&mut self, kind: WalkKind, reply: oneshot::Sender<Result<(), ProgrammerError>>) {
-        let mut prefixes = match &kind {
+        let prefixes = match &kind {
+            // A seed counts each unseen advertisement, Resync recounts
+            // them and every replacement, withdrawal and peer drain
+            // clears its own marks. With none left, only repairs can
+            // require a recompute, including failed deletes whose record
+            // is gone. Even an empty GC must run finish_walk for admission
+            // recovery, seed reconciliation and replica readiness.
+            WalkKind::Gc { .. } if self.unseen_session == 0 => {
+                self.recompute_owed.iter().copied().collect()
+            }
             WalkKind::Mark { .. } | WalkKind::Gc { .. } => {
                 let mut all = Vec::with_capacity(self.routes_v4.len() + self.routes_v6.len());
                 all.extend(
@@ -4057,6 +4187,14 @@ impl FibProgrammer {
                         .keys()
                         .map(|&(addr, prefix_len)| IpPrefix::V6 { addr, prefix_len }),
                 );
+                if matches!(kind, WalkKind::Gc { .. }) {
+                    all.extend(
+                        self.recompute_owed
+                            .iter()
+                            .filter(|p| self.lookup_mirror(p).is_none())
+                            .copied(),
+                    );
+                }
                 all
             }
             WalkKind::PeerDown { peer_id, .. } if Some(*peer_id) == self.bgp_peer => {
@@ -4072,25 +4210,18 @@ impl FibProgrammer {
                 }
             },
         };
-        if matches!(kind, WalkKind::Gc { .. }) {
-            // Carry forward whatever a previous GC left unreconciled — see
-            // `recompute_owed` — including a prefix whose record is gone.
-            // Starting from nothing is what made a retry report success
-            // over work it had not done.
-            prefixes.extend(
-                self.recompute_owed
-                    .iter()
-                    .filter(|p| self.lookup_mirror(p).is_none())
-                    .copied(),
-            );
-        }
-        self.walk = Some(PendingWalk {
+        let walk = PendingWalk {
             prefixes,
             next: 0,
             started: Instant::now(),
             kind,
             reply,
-        });
+        };
+        if walk.prefixes.is_empty() {
+            self.finish_walk(walk);
+        } else {
+            self.walk = Some(walk);
+        }
     }
 
     /// Apply the next [`WALK_CHUNK`] prefixes of the pending walk,
@@ -5446,5 +5577,145 @@ mod tests {
             &[v4([192, 0, 2, 50])]
         ));
         assert!(!is_local_delivery(&HOST, std::iter::empty(), &[]));
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    const PEER: PeerId = PeerId(1);
+
+    fn withdrawal(i: usize) -> RouteEvent {
+        RouteEvent::Del {
+            peer_id: PEER,
+            prefix: IpPrefix::V4 {
+                addr: [192, 0, 2, 0],
+                prefix_len: 24,
+            },
+            path_id: Some(i as u32),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_outcome_per_change_even_after_failures() {
+        let (reply, rx) = oneshot::channel();
+        let batch = RouteBatch {
+            events: (0..4).map(withdrawal).collect(),
+            reply,
+        };
+        batch.apply(|event| match event {
+            RouteEvent::Del {
+                path_id: Some(0), ..
+            } => Err(ProgrammerError::Admission("full")),
+            RouteEvent::Del {
+                path_id: Some(2), ..
+            } => Err(ProgrammerError::MapWrite("failed".into())),
+            _ => Ok(()),
+        });
+        assert!(matches!(
+            rx.await.unwrap().as_slice(),
+            [
+                Err(ProgrammerError::Admission(_)),
+                Ok(()),
+                Err(ProgrammerError::MapWrite(_)),
+                Ok(())
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_update_leaves_at_most_one_chunk_before_resync() {
+        let (prog, HeldCommands(mut rx)) = held_handle();
+        let owed = AtomicBool::new(false);
+        prog.apply_update(std::iter::empty(), &owed, PEER).await;
+        assert!(!owed.load(Ordering::Acquire));
+        let mut update =
+            Box::pin(prog.apply_update((0..3 * UPDATE_BATCH).map(withdrawal), &owed, PEER));
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(owed.load(Ordering::Acquire));
+        let Command::ApplyRouteBatch(first) = rx.try_recv().unwrap() else {
+            panic!("expected a batch");
+        };
+        assert_eq!(first.events.len(), UPDATE_BATCH);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(rx.is_empty(), "must wait for the first reply");
+        drop(update);
+        prog.queue_route_event(RouteEvent::Resync).await.unwrap();
+        first.apply(|_| Ok(()));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::ApplyRouteEvent {
+                event: RouteEvent::Resync,
+                ..
+            }
+        ));
+    }
+
+    /// Time the actual command and reply paths on a single Tokio thread,
+    /// with no parser, map writes or mirror. Assert counts, never timing.
+    #[tokio::test]
+    #[ignore = "measurement: run with --ignored --nocapture"]
+    async fn measure_replay_coordination() {
+        const ROUTES: usize = 65_536;
+        async fn run(width: usize, batched: bool) -> Duration {
+            let (prog, HeldCommands(mut rx)) = held_handle();
+            let actor = tokio::spawn(async move {
+                let (mut commands, mut routes) = (0, 0);
+                let mut consume = |event| {
+                    std::hint::black_box(event);
+                    routes += 1;
+                    Ok(())
+                };
+                while let Some(cmd) = rx.recv().await {
+                    commands += 1;
+                    match cmd {
+                        Command::ApplyRouteEvent { event, reply } => {
+                            reply.send(consume(event)).unwrap()
+                        }
+                        Command::ApplyRouteBatch(batch) => batch.apply(&mut consume),
+                        _ => unreachable!(),
+                    }
+                }
+                (commands, routes)
+            });
+            let owed = AtomicBool::new(false);
+            let started = Instant::now();
+            for _ in 0..ROUTES / width {
+                let changes = (0..width).map(withdrawal);
+                if batched {
+                    prog.apply_update(changes, &owed, PEER).await;
+                } else {
+                    for event in changes {
+                        owed.store(true, Ordering::Release);
+                        prog.apply_route_event(event).await.unwrap();
+                    }
+                }
+            }
+            let took = started.elapsed();
+            drop(prog);
+            let expected = if batched {
+                ROUTES / width * width.div_ceil(UPDATE_BATCH)
+            } else {
+                ROUTES
+            };
+            assert_eq!(actor.await.unwrap(), (expected, ROUTES));
+            took
+        }
+        for width in [1, 2, 8, 64, 128] {
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..5 {
+                for mode in [i % 2, 1 - i % 2] {
+                    times[mode].push(run(width, mode == 1).await);
+                }
+            }
+            for t in &mut times {
+                t.sort_unstable();
+            }
+            eprintln!(
+                "{ROUTES} withdrawals, {width}/UPDATE, median of 5: single {:?}, batched {:?}",
+                times[0][2], times[1][2]
+            );
+        }
     }
 }

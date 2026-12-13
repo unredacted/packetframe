@@ -1163,15 +1163,19 @@ fn replica_snapshotter(
 ) -> impl FnMut() -> Result<crate::fib::replica::Pushable, String> + Send + 'static {
     use crate::fib::replica::SNAPSHOT_BUDGET;
     move || {
+        let deadline = Instant::now() + SNAPSHOT_BUDGET;
         let written_at_unix = crate::fib::route_ledger::now_unix();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let prog = prog.clone();
         let identity = identity.clone();
         // A box not being fed has nothing to push, which is not a failure.
         rt.spawn(async move {
-            let _ = tx.send(prog.replica_snapshot(identity, written_at_unix).await);
+            let _ = tx.send(
+                prog.replica_snapshot_until(identity, written_at_unix, deadline)
+                    .await,
+            );
         });
-        match rx.recv_timeout(SNAPSHOT_BUDGET) {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(Err(nothing))) => Ok(Err(nothing)),
             Ok(Ok(Ok(e))) => Ok(Ok(crate::fib::replica::Snapshot {
                 bytes: e.bytes,
