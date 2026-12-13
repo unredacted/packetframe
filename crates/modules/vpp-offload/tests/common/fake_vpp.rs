@@ -344,6 +344,9 @@ pub struct Behaviour {
     /// other finds. The table outlives connections, like the neighbour
     /// table.
     pub track_routes: bool,
+    /// Drop the first connection after one tracked IPv6 route detail,
+    /// before the rest of the dump or its trailing ping reply.
+    pub hangup_mid_v6_dump: bool,
     /// Routes the table starts with, as
     /// `(addr, len, nexthop, sw_if_index, weight)` — for a surviving VPP
     /// holding a route through a path other than the one
@@ -552,6 +555,7 @@ impl Fake {
                 // One-shot hangup: the point of that test is that a fresh
                 // connection can finish the job.
                 b.hangup_after = None;
+                b.hangup_mid_v6_dump = false;
                 b.swallow_neighbour_reply = false;
                 b.hangup_on_device_debug = false;
             }
@@ -1174,6 +1178,9 @@ fn serve(
                         }
                         .encode(&mut d);
                         write_frame(sock, &d);
+                        if behaviour.hangup_mid_v6_dump {
+                            return None;
+                        }
                     }
                     continue;
                 }

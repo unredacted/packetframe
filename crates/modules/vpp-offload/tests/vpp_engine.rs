@@ -682,6 +682,158 @@ fn adoption_withdraws_stale_routes_without_touching_vpps_own() {
     );
 }
 
+#[test]
+fn readback_writes_only_the_two_changes_in_a_hundred_routes() {
+    let fake = Fake::start_behaving(
+        "dump-diff",
+        Behaviour {
+            track_routes: true,
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).unwrap();
+    let path = fake_vpp::table_path([192, 0, 2, 1], ASSIGNED_INDEX, 1);
+    {
+        let mut table = fake.routes.lock().unwrap();
+        for i in 0..100 {
+            table.insert(([10, 0, i, 0], 24), vec![path.clone()]);
+        }
+        table.get_mut(&([10, 0, 98, 0], 24)).unwrap()[0]
+            .nh
+            .address
+            .0[3] = 2;
+    }
+    assert_eq!(e.adopt_vpp_fib().unwrap(), 100);
+    assert_eq!(e.adopt_vpp_fib().unwrap(), 0, "already populated");
+    let source = mirror(99);
+    let plan = e.begin_resync(&source);
+    assert_eq!((plan.unchanged, plan.upserts, plan.withdrawals), (98, 1, 1));
+    e.program_neighbours(&source).unwrap();
+    drain_to_empty(&mut e);
+    let sent = routes_of(&fake.drain_events());
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().any(|r| r.is_add && r.addr == [10, 0, 98, 0]));
+    assert!(sent.iter().any(|r| !r.is_add && r.addr == [10, 0, 99, 0]));
+    assert!(e.run_verify().unwrap().outcome.passed());
+    let table = fake.routes.lock().unwrap();
+    assert_eq!(table.len(), 99);
+    for i in 0..99 {
+        assert_eq!(table[&([10, 0, i, 0], 24)], std::slice::from_ref(&path));
+    }
+}
+
+#[test]
+fn readback_requires_a_complete_supported_path_set() {
+    let fake = Fake::start_behaving(
+        "dump-ecmp",
+        Behaviour {
+            track_routes: true,
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).unwrap();
+    let a = fake_vpp::table_path([192, 0, 2, 1], ASSIGNED_INDEX, 1);
+    let b = fake_vpp::table_path([192, 0, 2, 2], ASSIGNED_INDEX, 0);
+    let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let mut source = Routed {
+        routes: vec![(v4(0, 0), vec![nh(), other])],
+        neighbours: vec![(nh(), "eth4"), (other, "eth4")],
+    };
+    {
+        let mut table = fake.routes.lock().unwrap();
+        // Reverse order and VPP's equivalent zero weight.
+        table.insert(([10, 0, 0, 0], 24), vec![b.clone(), a.clone()]);
+        let mut foreign = b.clone();
+        foreign.sw_if_index += 1;
+        let mut labelled = a.clone();
+        labelled.n_labels = 1;
+        let mut flagged = a.clone();
+        flagged.flags = 1;
+        let mut unknown = a.clone();
+        unknown.proto = u32::MAX;
+        let mut standby = a.clone();
+        standby.preference = 1;
+        for (i, paths) in [
+            vec![a.clone(), foreign],
+            vec![a.clone(), a.clone()],
+            vec![labelled],
+            vec![flagged],
+            vec![unknown],
+            vec![standby],
+            vec![fake_vpp::table_path([192, 0, 2, 1], ASSIGNED_INDEX, 7)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let i = i as u8 + 1;
+            table.insert(([10, 0, i, 0], 24), paths);
+            source.routes.push((v4(0, i), vec![nh()]));
+        }
+    }
+    assert_eq!(e.adopt_vpp_fib().unwrap(), 8);
+    let (sets, entries) = e.preservable_ledger().unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].len(), 2);
+    assert!(entries[1..].iter().all(|(_, via)| via.is_none()));
+    let plan = e.begin_resync(&source);
+    assert_eq!((plan.unchanged, plan.upserts), (1, 7));
+    e.program_neighbours(&source).unwrap();
+    drain_to_empty(&mut e);
+    let sent = routes_of(&fake.drain_events());
+    assert_eq!(sent.len(), 7);
+    assert!(sent.iter().all(|r| r.is_add && r.addr != [10, 0, 0, 0]));
+
+    // A second client changes the retained route on the same interface.
+    // Independent verification must still catch a lost ECMP member.
+    fake.routes
+        .lock()
+        .unwrap()
+        .insert(([10, 0, 0, 0], 24), vec![a]);
+    let outcome = e.run_verify().unwrap().outcome;
+    assert!(matches!(
+        outcome.mismatches.as_slice(),
+        [packetframe_vpp_offload::verify::Mismatch::WrongPaths { prefix, .. }]
+            if *prefix == v4(0, 0)
+    ));
+}
+
+#[test]
+fn duplicate_dump_rows_never_prove_a_match_in_either_order() {
+    const FOREIGN: u32 = ASSIGNED_INDEX + 1;
+    let fake = Fake::start_behaving(
+        "dump-dup",
+        Behaviour {
+            existing_routes: &[
+                ([10, 0, 0, 0], 24, ASSIGNED_INDEX, true),
+                ([10, 0, 0, 0], 24, FOREIGN, true),
+                ([10, 0, 1, 0], 24, FOREIGN, true),
+                ([10, 0, 1, 0], 24, ASSIGNED_INDEX, true),
+                ([10, 0, 2, 0], 24, ASSIGNED_INDEX, true),
+                ([10, 0, 2, 0], 24, ASSIGNED_INDEX, true),
+                ([10, 0, 3, 0], 24, FOREIGN, true),
+            ],
+            ..Default::default()
+        },
+    );
+    let mut e = engine_for(&fake);
+    assert!(e.api_ready());
+    e.attach_devices(AttachMode::Fresh).unwrap();
+    assert_eq!(e.adopt_vpp_fib().unwrap(), 3, "unique, owned prefixes");
+    assert!(e.preservable_ledger().unwrap().0.is_empty());
+    let plan = e.begin_resync(&mirror(4));
+    assert_eq!((plan.unchanged, plan.upserts), (0, 4));
+    drain_to_empty(&mut e);
+    let sent = routes_of(&fake.drain_events());
+    assert_eq!(sent.len(), 4);
+    assert!(sent
+        .iter()
+        .all(|r| r.is_add && r.path_indices == [ASSIGNED_INDEX]));
+}
+
 /// A judged resync is ONE walk whose plan is put to the judge before any
 /// of it is queued: the steered seeded diff's guard judges the plan
 /// through this, and a plan judged on one walk and committed by another
@@ -690,8 +842,7 @@ fn adoption_withdraws_stale_routes_without_touching_vpps_own() {
 /// the ledger untouched; an acceptance queues exactly what the judge saw.
 /// Both discard the source's queued route deltas, once, before the walk.
 ///
-/// Over a ledger whose paths VPP acknowledged (a dump adoption records
-/// none, so nothing it adopts can read unchanged), one prefix of each
+/// Over a ledger whose paths VPP acknowledged, one prefix of each
 /// kind: held through the same paths (unchanged), held through another
 /// next hop (a replace), held and no longer advertised (a withdrawal),
 /// new (an addition), and new through a next hop with no neighbour —

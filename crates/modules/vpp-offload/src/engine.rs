@@ -44,8 +44,8 @@ use crate::attach::{
     attach_ports_with, AttachError, AttachMode, AttachedPort, MailboxReport, PortAttach,
 };
 use crate::fib_sync::{
-    build_paths, cap_paths, path_set_of, DrainStats, Drainer, FamilyPolicy, PortIndex,
-    ResolvedPath, DEFAULT_WINDOW,
+    build_paths, cap_paths, installed_path_key, path_set_of, DrainStats, Drainer, FamilyPolicy,
+    PortIndex, ResolvedPath, DEFAULT_WINDOW,
 };
 use crate::fib_sync::{from_prefix, to_address};
 use crate::sink::{Capacity, NexthopMap, PathSetId, PendingMap, RouteLedger, SinkCounts};
@@ -1346,6 +1346,9 @@ pub struct ConvergenceEngine {
 
     phase: Option<Phase>,
     last_verify: Option<VerifyOutcome>,
+    /// A dump can leave routes in place without a write acknowledgement.
+    /// Compare paths on the following convergence verify, across retries.
+    verify_readback: bool,
     /// A verify of THIS ledger found VPP disagreeing with it, in either
     /// family ([`VerifyOutcome::any_mismatch`]) — sticky until the ledger
     /// is rebuilt from VPP or from scratch (`begin_resync`,
@@ -1492,6 +1495,7 @@ impl ConvergenceEngine {
             api_incompatible: false,
             phase: None,
             last_verify: None,
+            verify_readback: false,
             disproved: false,
             last_dead_scan: None,
             #[cfg(test)]
@@ -4816,45 +4820,81 @@ impl ConvergenceEngine {
         // undeferred diff: v4 withdrawn against a source that may still
         // be loading, v6 never adopted at all. All or nothing makes the
         // resumed step exactly the first attempt again.
-        let mut found = Vec::new();
+        // Stream into the ledger we will publish, including its own path
+        // interner. Neither decoded families nor a second copy of their
+        // prefixes need to survive the dump.
+        let mut staged = self.fresh_ledger();
+        let ports = &self.port_index;
         for &is_ip6 in self.drainer.families().dump_families() {
             let t = self.transport.as_mut().expect("checked just above");
-            let details: Vec<IpRouteDetails> = match t.dump(IpRouteDump {
+            let dump = IpRouteDump {
                 context: 0,
                 table: IpTable {
                     table_id: 0,
                     is_ip6,
                     name: String::new(),
                 },
-            }) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.disconnect();
-                    return Err(EngineError::Transport(e));
-                }
             };
-            // Reduced to prefixes per family, so the peak is still one
-            // family's details rather than the whole FIB's.
-            for d in details {
-                let Some(prefix) = from_prefix(&d.route.prefix) else {
-                    continue;
-                };
-                if !self.drainer.families().carries(prefix) {
-                    continue;
-                }
-                if !self.looks_self_installed(&d.route) {
-                    continue;
-                }
-                found.push(prefix);
+            let mut excluded = HashSet::new();
+            if let Err(e) = t.dump_each(dump, |d: IpRouteDetails| {
+                Self::stage_dump_route(&mut staged, &mut excluded, ports, is_ip6, &d.route);
+            }) {
+                self.disconnect();
+                return Err(EngineError::Transport(e));
             }
         }
-        for &prefix in &found {
-            self.ledger.adopt_installed(prefix);
-        }
-        Ok(found.len() as u64)
+        let adopted = staged.counts().installed + staged.v6_counts().installed;
+        self.ledger = staged;
+        self.verify_readback = adopted != 0;
+        Ok(adopted)
     }
 
-    /// Whether a route read back from VPP is one this module installed.
+    /// One matching path establishes withdrawal ownership. Skipping a
+    /// replace needs the entire row, unambiguously.
+    fn stage_dump_route(
+        staged: &mut RouteLedger,
+        excluded: &mut HashSet<IpPrefix>,
+        ports: &PortIndex,
+        is_ip6: bool,
+        route: &IpRoute,
+    ) {
+        let Some(prefix) = from_prefix(&route.prefix) else {
+            return;
+        };
+        if route.table_id != 0 || is_ip6 != matches!(prefix, IpPrefix::V6 { .. }) {
+            return;
+        }
+        let owned = route
+            .paths
+            .iter()
+            .filter(|p| Self::looks_self_installed(ports, route, p))
+            .count();
+        if owned == 0 {
+            // A foreign row can precede OR follow a conflicting owned
+            // one. Remember just these exceptions separately.
+            excluded.insert(prefix);
+            if staged.state_of(prefix).is_some() {
+                staged.stage_dumped(prefix, None);
+            }
+            return;
+        }
+        if owned != route.paths.len() || excluded.contains(&prefix) {
+            staged.stage_dumped(prefix, None);
+            return;
+        }
+
+        // Compare against the drainer's own template after the same
+        // normalization as verify. Canonicalization deduplicates, so
+        // separately reject repeated paths, even equivalent ones.
+        let keys = path_set_of(&route.paths);
+        let exact = keys.len() == route.paths.len()
+            && keys.iter().all(|k| {
+                !k.nexthop.is_unspecified() && *k == installed_path_key(k.nexthop, k.sw_if_index)
+            });
+        staged.stage_dumped(prefix, exact.then_some(&keys));
+    }
+
+    /// Whether a path read back from VPP looks like one this module installed.
     /// See [`Self::adopt_vpp_fib`] for why the answer must be
     /// conservative.
     ///
@@ -4873,13 +4913,11 @@ impl ConvergenceEngine {
     /// The tell is exact: a host route whose prefix IS its own nexthop,
     /// which this module never installs — our prefixes are the DFZ and
     /// our nexthops are the interconnect.
-    fn looks_self_installed(&self, route: &IpRoute) -> bool {
-        route.paths.iter().any(|p| {
-            p.r#type == FIB_API_PATH_TYPE_NORMAL
-                && self.port_index.owns(p.sw_if_index)
-                && p.nh.address.0.iter().any(|b| *b != 0)
-                && !is_neighbour_adj_fib(route, &p.nh.address.0)
-        })
+    fn looks_self_installed(ports: &PortIndex, route: &IpRoute, p: &FibPath) -> bool {
+        p.r#type == FIB_API_PATH_TYPE_NORMAL
+            && ports.owns(p.sw_if_index)
+            && p.nh.address.0.iter().any(|b| *b != 0)
+            && !is_neighbour_adj_fib(route, &p.nh.address.0)
     }
 
     /// Queue a full-table resync as a **diff** against the route source.
@@ -4906,8 +4944,7 @@ impl ConvergenceEngine {
     /// A route the ledger records VPP holding through exactly the paths
     /// it resolves to now is NOT queued ([`ResyncPlan::unchanged`]): the
     /// diff pushes differences, not the table. Only paths the ledger
-    /// OBSERVED count — a dump adoption records none, so its resync still
-    /// re-sends everything, as it always has.
+    /// OBSERVED count. Mixed or uncertain dump rows still get re-sent.
     ///
     /// Refreshes the nexthop→device mapping first: a route's
     /// resolvability depends on it, and resolving against a stale map
@@ -5711,7 +5748,7 @@ impl ConvergenceEngine {
         }
     }
 
-    /// Readback verification against a fresh random sample.
+    /// Verify a fresh random sample, comparing paths after dump adoption.
     pub fn run_verify(&mut self) -> Result<Verdict, EngineError> {
         self.run_verify_paths(false)
     }
@@ -5738,7 +5775,9 @@ impl ConvergenceEngine {
         // under the steady 1.5 s while the detector allowed 10 s: the
         // mismatch `Phase::Attach` removes, recreated one step later
         // (review finding, PR #272).
-        self.verify_pass(check_paths)
+        let verdict = self.verify_pass(check_paths || self.verify_readback)?;
+        self.verify_readback = false;
+        Ok(verdict)
     }
 
     /// Re-run verify outside a convergence, to refresh a verdict the
@@ -6069,6 +6108,7 @@ impl ConvergenceEngine {
         }
         self.pending = PendingMap::new();
         self.ledger = self.fresh_ledger();
+        self.verify_readback = false;
         self.phase = None;
         self.last_verify = None;
         self.disproved = false;
@@ -6087,6 +6127,7 @@ impl ConvergenceEngine {
     /// Owed work in the pending map stays owed.
     pub fn discard_ledger(&mut self) {
         self.ledger = self.fresh_ledger();
+        self.verify_readback = false;
         // What the dump reads in is VPP's own FIB, which no verify of the
         // discarded ledger says anything about (`disproved`).
         self.disproved = false;
@@ -6139,7 +6180,7 @@ impl ConvergenceEngine {
     }
 
     /// The ledger as a preserving stop records it: every installed prefix
-    /// with the path set VPP acknowledged it through.
+    /// with the path set acknowledged by VPP or observed on readback.
     ///
     /// Refused while anything is `Installing` — a request whose answer
     /// never came back is exactly what a record cannot describe, since VPP

@@ -24,15 +24,10 @@
 //! **What it does NOT check**, so nobody reads more into a pass than
 //! it earns:
 //!
-//! - *Per-path nexthop correctness*, on an ordinary pass. The ledger now
-//!   records the path set each route was acknowledged through (interned,
-//!   4 bytes a route), but an ordinary pass verifies a table this process
-//!   installed and acknowledged itself, so path bytes stay covered by the
-//!   golden vectors (encoding) and the drainer's per-route acknowledgement
-//!   (delivery). [`verify_paths`] adds the comparison for the one table
-//!   this process did NOT install: a ledger seeded from the previous
-//!   process's preserved record, where the paths are the claim under
-//!   test.
+//! - *Per-path nexthop correctness*, on an ordinary pass. [`verify_paths`]
+//!   adds that comparison on adoption, when the resync can leave routes
+//!   in place based on a preserved record or a dump. Each probe then
+//!   compares a fresh lookup with the ledger's normalized paths.
 //! - *Total route count*, on an ordinary pass. The plan pairs sampling
 //!   with VPP's own `show ip fib summary`; `cli_inband` is vendored now,
 //!   and the preserved-ledger adoption compares those per-length counts
@@ -837,8 +832,8 @@ pub fn verify(
 /// [`verify`], optionally also comparing each probed route's paths with
 /// the set the ledger records for it.
 ///
-/// `check_paths` is for a ledger this process did not build — one seeded
-/// from the previous process's preserved record. There the record's
+/// `check_paths` is for a ledger seeded from a preserved record or
+/// VPP's route dump. There the ledger's
 /// claim is exactly "VPP holds these routes through these paths", so a
 /// probe that finds the prefix present on an owned interface but through
 /// different paths has disproved it, and that is a [`Mismatch`]. A prefix

@@ -107,6 +107,9 @@ pub enum TransportError {
     /// stream has desynchronised, which is not recoverable in place.
     #[error("expected context {expected}, got {got} — stream desynchronised")]
     ContextMismatch { expected: u32, got: u32 },
+
+    #[error("dump completion ping failed with retval {0}")]
+    DumpPingFailed(i32),
 }
 
 /// Messages a VPP may lack, or carry in another shape, without failing
@@ -557,6 +560,18 @@ impl Transport {
     }
 
     /// Run a DUMP request and collect every streamed item.
+    pub fn dump<Req, Item>(&mut self, req: Req) -> Result<Vec<Item>, TransportError>
+    where
+        Req: Message,
+        Item: Message + Decode,
+    {
+        let mut out = Vec::new();
+        self.dump_each(req, |item| out.push(item))?;
+        Ok(out)
+    }
+
+    /// Visit each detail as it arrives. The caller must discard staged
+    /// results on error, even if it saw some details before the failure.
     ///
     /// VPP dumps have **no end-of-stream marker**. The idiom every
     /// client uses is to trail the dump with a `control_ping`: replies
@@ -568,29 +583,49 @@ impl Transport {
     /// A message that is neither an item nor the terminator is a
     /// desynchronised stream, not something to skip: silently ignoring
     /// it would leave the next caller reading someone else's reply.
-    pub fn dump<Req, Item>(&mut self, req: Req) -> Result<Vec<Item>, TransportError>
+    pub(crate) fn dump_each<Req, Item>(
+        &mut self,
+        req: Req,
+        mut visit: impl FnMut(Item),
+    ) -> Result<(), TransportError>
     where
         Req: Message,
         Item: Message + Decode,
     {
         let item_id = self.id_of::<Item>()?;
         let end_id = self.id_of::<ControlPingReply>()?;
-        self.send(req)?;
-        self.send(ControlPing { context: 0 })?;
+        let item_context = self.send(req)?;
+        let end_context = self.send(ControlPing { context: 0 })?;
 
-        let mut out = Vec::new();
         loop {
             let span = self.read_frame()?;
             let payload = &self.rx.buf[span];
             let id = peek_msg_id(payload)?;
+            let mut d = Decoder::new(payload);
             if id == end_id {
-                return Ok(out);
+                let reply = ControlPingReply::decode(&mut d)?;
+                if reply.context != end_context {
+                    return Err(TransportError::ContextMismatch {
+                        expected: end_context,
+                        got: reply.context,
+                    });
+                }
+                if reply.retval != 0 {
+                    return Err(TransportError::DumpPingFailed(reply.retval));
+                }
+                return Ok(());
             }
             if id != item_id {
                 return Err(TransportError::UnknownReplyId(id));
             }
-            let mut d = Decoder::new(payload);
-            out.push(Item::decode(&mut d)?);
+            let got = peek_context(payload, Item::CONTEXT_OFFSET)?;
+            if got != item_context {
+                return Err(TransportError::ContextMismatch {
+                    expected: item_context,
+                    got,
+                });
+            }
+            visit(Item::decode(&mut d)?);
         }
     }
 
@@ -1010,11 +1045,14 @@ mod tests {
         if reply.response != 0 {
             return Err(TransportError::HandshakeRefused(reply.response));
         }
-        // Construct a bare Transport just to exercise verification;
-        // connect() is covered by the integration test that needs a
-        // real socket.
+        let (t, _) = transport_pair();
+        t.verify_against(&reply, only)
+    }
+
+    fn transport_pair() -> (Transport, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
         let t = Transport {
-            sock: UnixStream::pair().unwrap().0,
+            sock: ours,
             client_index: 0,
             ids: HashMap::new(),
             context_offsets: HashMap::new(),
@@ -1028,7 +1066,57 @@ mod tests {
             answers: 0,
             unavailable: HashMap::new(),
         };
-        t.verify_against(&reply, only)
+        (t, theirs)
+    }
+
+    #[test]
+    fn streamed_details_are_provisional_until_the_matching_ping_succeeds() {
+        use crate::vpp_api::generated::{IpRouteDetails, IpRouteDump};
+        for (detail, ping, retval, visited) in [(9, 2, 0, 0), (1, 9, 0, 1), (1, 2, -1, 1)] {
+            let (mut t, mut peer) = transport_pair();
+            t.ids = [
+                (IpRouteDump::NAME.into(), 1),
+                (IpRouteDetails::NAME.into(), 2),
+                (ControlPing::NAME.into(), 3),
+                (ControlPingReply::NAME.into(), 4),
+            ]
+            .into();
+            let mut send = |id: u16, msg: &dyn Encode| {
+                let mut body = id.to_be_bytes().to_vec();
+                msg.encode(&mut body);
+                let mut frame = Vec::new();
+                write_frame_header(&mut frame, body.len());
+                frame.extend(body);
+                peer.write_all(&frame).unwrap();
+            };
+            send(
+                2,
+                &IpRouteDetails {
+                    context: detail,
+                    ..Default::default()
+                },
+            );
+            send(
+                4,
+                &ControlPingReply {
+                    context: ping,
+                    retval,
+                    ..Default::default()
+                },
+            );
+            // No further frames, even if a regression reads past the ping.
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut seen = 0;
+            let err = t
+                .dump_each(IpRouteDump::default(), |_: IpRouteDetails| seen += 1)
+                .unwrap_err();
+            assert_eq!(seen, visited);
+            if retval == 0 {
+                assert!(matches!(err, TransportError::ContextMismatch { .. }));
+            } else {
+                assert!(matches!(err, TransportError::DumpPingFailed(-1)));
+            }
+        }
     }
 
     #[test]
@@ -1123,23 +1211,8 @@ mod tests {
     /// its deadline, and an answered frame costs what it took.
     #[test]
     fn the_wait_meter_charges_a_frame_up_to_what_its_deadline_allows() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (mut t, mut theirs) = transport_pair();
         let deadline = Duration::from_millis(30);
-        let mut t = Transport {
-            sock: ours,
-            client_index: 0,
-            ids: HashMap::new(),
-            context_offsets: HashMap::new(),
-            next_context: 1,
-            tx: Vec::new(),
-            wbuf: Vec::new(),
-            rx: RxBuf::default(),
-            timeout: Duration::from_secs(1),
-            waited: Duration::ZERO,
-            connect_deadline: None,
-            answers: 0,
-            unavailable: HashMap::new(),
-        };
         t.set_timeout(deadline).unwrap();
 
         assert!(t.read_frame().is_err(), "nothing was sent");
