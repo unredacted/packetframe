@@ -40,7 +40,9 @@ use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
 
-use crate::attach::{attach_ports_with, AttachError, AttachMode, AttachedPort, PortAttach};
+use crate::attach::{
+    attach_ports_with, AttachError, AttachMode, AttachedPort, MailboxReport, PortAttach,
+};
 use crate::fib_sync::{
     build_paths, cap_paths, path_set_of, DrainStats, Drainer, FamilyPolicy, PortIndex,
     ResolvedPath, DEFAULT_WINDOW,
@@ -3918,17 +3920,19 @@ impl ConvergenceEngine {
     /// every single route — which the drainer handles correctly but
     /// which would burn a whole convergence cycle doing nothing.
     pub fn attach_devices(&mut self, mode: AttachMode) -> Result<(), EngineError> {
-        self.attach_devices_with(mode, &mut |_| {})
+        self.attach_devices_with(mode, &mut |_| {}, &mut MailboxReport::default())
     }
 
-    /// [`Self::attach_devices`], calling `vf_settled` with each port,
-    /// attached or reused, as soon as its VF has sent the AF its last
-    /// rx-mode change (see [`crate::attach::attach_ports_with`]): where
-    /// the runtime restores the kernel PF's receive.
+    /// [`Self::attach_devices`], calling `vf_settled` with each port as
+    /// soon as its kernel PF may be kicked and filling `report` with what
+    /// the pass did through the NIC mailbox (see
+    /// [`crate::attach::attach_ports_with`]): where the runtime restores
+    /// the kernel PF's receive.
     pub fn attach_devices_with(
         &mut self,
         mode: AttachMode,
         vf_settled: &mut dyn FnMut(&str),
+        report: &mut MailboxReport,
     ) -> Result<(), EngineError> {
         // Converging from here, not from `begin_resync`: see
         // `Phase::Attach` for the deadline this sets.
@@ -4013,7 +4017,7 @@ impl ConvergenceEngine {
         let result = match loop_index {
             Ok(idx) => {
                 self.loop_index = Some(idx);
-                attach_ports_with(t, &ports, &known, mode, idx, vf_settled)
+                attach_ports_with(t, &ports, &known, mode, idx, vf_settled, report)
             }
             Err(e) => Err(e),
         };

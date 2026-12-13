@@ -256,6 +256,76 @@ fn kick_or_warn(kick: &mut dyn RxModeKick, port: &str) {
     }
 }
 
+/// How long after the last slow VF step of a pass ([`crate::attach::SLOW_VF_STEP`])
+/// the kernel PF's held kicks wait: the kernel PF keeps relaying a VF's
+/// message to the AF for about 6 s after VPP itself gave up on it (the
+/// paired `AF not responding to VF0 messages` lines on the reference
+/// deployment are 6 s apart), and a PF-side message sent before that
+/// relay ends shares the mailbox with it. One second of margin.
+pub const RELAY_SETTLE: Duration = Duration::from_secs(7);
+
+/// The kernel PF's half of an attach pass that opened devices, held
+/// until VPP is done with the NIC mailbox ([`crate::attach::MailboxReport`]).
+///
+/// Nothing to do for a pass that opened nothing (an adopted VPP's, whose
+/// kicks already ran per port). Otherwise: when a step of the pass was
+/// slow enough to be a VF message VPP gave up on, wait until
+/// [`RELAY_SETTLE`] after it, so the kernel's relay of it is over; then
+/// record the hold in the event log (`pf_mailbox_held`). Returns how long
+/// it waited. The caller kicks the held ports afterwards.
+///
+/// The wait blocks the supervision loop, bounded by [`RELAY_SETTLE`], and
+/// only after a pass that already spent at least
+/// [`crate::attach::SLOW_VF_STEP`] on one step: a pass that slow is a
+/// starved NIC mailbox, and nothing the loop would do in those seconds
+/// is worth putting a PF message into it.
+pub fn hold_pf_mailbox(
+    report: &crate::attach::MailboxReport,
+    now: std::time::Instant,
+    sleep: &mut dyn FnMut(Duration),
+) -> Duration {
+    if report.opened.is_empty() {
+        return Duration::ZERO;
+    }
+    let wait = report.hold_left(now, RELAY_SETTLE);
+    let (slow_port, slow_step, slowest) = report
+        .slowest
+        .as_ref()
+        .map_or(("", "", Duration::ZERO), |(p, s, d)| (p.as_str(), *s, *d));
+    if !wait.is_zero() {
+        tracing::warn!(
+            port = slow_port,
+            step = slow_step,
+            took_ms = slowest.as_millis() as u64,
+            wait_ms = wait.as_millis() as u64,
+            "a VF step of this attach took long enough to be a NIC mailbox message VPP \
+             gave up on; the kernel PF may still be relaying it to the AF, so its \
+             rx-mode kicks wait until that relay has timed out"
+        );
+        sleep(wait);
+    }
+    let held_ms = report
+        .held_since
+        .map_or(0, |t| t.elapsed().as_millis() as u64);
+    let event = if wait.is_zero() {
+        event_log::Event::info(crate::MODULE_NAME, event_kind::PF_MAILBOX_HELD)
+    } else {
+        event_log::Event::warn(crate::MODULE_NAME, event_kind::PF_MAILBOX_HELD)
+    };
+    event
+        .field("ports", report.held.join(","))
+        .field("opened", report.opened.len() as u64)
+        .field("held_ms", held_ms)
+        .field("waited_ms", wait.as_millis() as u64)
+        .field(
+            "slowest_step",
+            format!("{slow_port} {slow_step}").trim().to_string(),
+        )
+        .field("slowest_ms", slowest.as_millis() as u64)
+        .emit();
+    wait
+}
+
 /// No kick installed: tests and harnesses. Deliberately SILENT — the
 /// real implementation logs each kick, so a production attach log
 /// without the kick lines means the wiring did not install
@@ -752,6 +822,10 @@ struct Core {
     /// attach. [`NoKick`] until the attach wiring installs
     /// [`AllmultiKick`] on Linux. See [`RxModeKick`] for the incident.
     rx_kick: Box<dyn RxModeKick>,
+    /// How the kernel PF's held kicks wait out a kernel mailbox relay
+    /// after a pass that opened devices ([`hold_pf_mailbox`]): a thread
+    /// sleep, a seam for tests.
+    mailbox_sleep: Box<dyn FnMut(Duration)>,
     /// The kernel path exempt traffic takes: queue-0 IRQ placement and
     /// the receive counters ([`crate::kernel_path`]).
     /// [`crate::kernel_path::NoKernelPath`] until the attach wiring
@@ -2785,6 +2859,7 @@ impl Runtime {
                 inbound: None,
                 fresh_last_ask: None,
                 rx_kick: Box::new(NoKick),
+                mailbox_sleep: Box::new(std::thread::sleep),
                 kernel_path: Box::new(crate::kernel_path::NoKernelPath),
                 core_fence: None,
                 sender_watch: None,
@@ -3042,6 +3117,12 @@ impl Runtime {
 
     pub fn rx_mode_kick(&self, k: Box<dyn RxModeKick>) {
         self.core.borrow_mut().rx_kick = k;
+    }
+
+    /// Replace how the held kernel rx-mode kicks wait out a kernel
+    /// mailbox relay ([`hold_pf_mailbox`]); a thread sleep by default.
+    pub fn mailbox_sleeper(&self, s: Box<dyn FnMut(Duration)>) {
+        self.core.borrow_mut().mailbox_sleep = s;
     }
 
     /// Install the kernel-path seam: queue-0 IRQ placement while a
@@ -7435,11 +7516,26 @@ impl Effects for EffectsView {
         // but its own MAC while every later port attached, and on an
         // adopted VPP through the IPv6 hand-back setup too: a second or
         // more on a bridge member.
+        //
+        // Except while VPP is still opening devices: a fresh VPP sets up
+        // every later port's buffer pools through the first port's kernel
+        // PF, so those ports' kicks are held to the end of the pass and,
+        // when the pass looked like a stalled mailbox, a little beyond
+        // (`attach::MailboxReport`, `hold_pf_mailbox`).
         let core = &mut *c;
-        let attached = core
-            .engine
-            .attach_devices_with(mode, &mut |port| kick_or_warn(&mut *core.rx_kick, port));
+        let mut report = crate::attach::MailboxReport::default();
+        let attached = core.engine.attach_devices_with(
+            mode,
+            &mut |port| kick_or_warn(&mut *core.rx_kick, port),
+            &mut report,
+        );
         if let Err(e) = attached {
+            // The ports that did settle are owed their kick all the same:
+            // the teardown and backoff that follow can take a while.
+            hold_pf_mailbox(&report, std::time::Instant::now(), &mut *core.mailbox_sleep);
+            for port in &report.held {
+                kick_or_warn(&mut *core.rx_kick, port);
+            }
             return Err(step_error(&mut c.engine, e));
         }
         // The attach built or adopted the hand-back path; an adopted one
@@ -7460,7 +7556,12 @@ impl Effects for EffectsView {
         // And again for every member once the pass is done, after EVERY
         // device attach, adopted ones included: the backstop for anything
         // later in the pass that reached the AF, and the same path a
-        // supervisor respawn takes to re-create the condition.
+        // supervisor respawn takes to re-create the condition. After a
+        // pass that opened devices this is also where the held kicks run.
+        {
+            let core = &mut *c;
+            hold_pf_mailbox(&report, std::time::Instant::now(), &mut *core.mailbox_sleep);
+        }
         for (port, _) in &indices {
             kick_or_warn(&mut *c.rx_kick, port);
         }
@@ -7955,6 +8056,63 @@ mod tests {
     // Only the Linux-gated process tests need these.
     #[cfg(target_os = "linux")]
     use std::sync::{Arc, Mutex};
+
+    /// A pass that opened nothing (an adopted VPP's) holds nothing and
+    /// waits for nothing: its kicks already ran port by port.
+    #[test]
+    fn an_adopted_pass_neither_holds_nor_waits() {
+        let mut slept = Vec::new();
+        let mut r = crate::attach::MailboxReport::default();
+        r.observe(
+            "eth4",
+            "sw_interface_set_flags",
+            Duration::from_secs(5),
+            std::time::Instant::now(),
+        );
+        let waited = hold_pf_mailbox(&r, std::time::Instant::now(), &mut |d| slept.push(d));
+        assert_eq!(waited, Duration::ZERO);
+        assert!(slept.is_empty(), "{slept:?}");
+    }
+
+    /// A fresh pass whose steps were all quick kicks at once: the hold
+    /// was the pass itself.
+    #[test]
+    fn a_quick_fresh_pass_kicks_without_waiting() {
+        let mut slept = Vec::new();
+        let now = std::time::Instant::now();
+        let mut r = crate::attach::MailboxReport {
+            opened: vec!["eth4".into(), "eth5".into()],
+            held: vec!["eth4".into(), "eth5".into()],
+            held_since: Some(now),
+            ..Default::default()
+        };
+        r.observe("eth5", "dev_create_port_if", Duration::from_millis(80), now);
+        let waited = hold_pf_mailbox(&r, now, &mut |d| slept.push(d));
+        assert_eq!(waited, Duration::ZERO);
+        assert!(slept.is_empty(), "{slept:?}");
+    }
+
+    /// After a step slow enough to be a VF message VPP gave up on, the
+    /// kicks wait until [`RELAY_SETTLE`] after it, so the kernel PF's
+    /// relay of that message has timed out before the PF sends its own.
+    /// The 2026-12-12 start on the reference deployment: the second
+    /// port's open took the kernel's whole 6 s relay timeout, twice.
+    #[test]
+    fn a_slow_fresh_pass_waits_out_the_kernel_relay() {
+        let mut slept = Vec::new();
+        let now = std::time::Instant::now();
+        let mut r = crate::attach::MailboxReport {
+            opened: vec!["eth4".into(), "eth5".into()],
+            held: vec!["eth4".into(), "eth5".into()],
+            held_since: Some(now),
+            ..Default::default()
+        };
+        r.observe("eth5", "dev_create_port_if", Duration::from_secs(6), now);
+        let waited = hold_pf_mailbox(&r, now + Duration::from_secs(2), &mut |d| slept.push(d));
+        assert_eq!(waited, RELAY_SETTLE - Duration::from_secs(2));
+        assert_eq!(slept, [waited], "one bounded wait");
+        assert!(waited <= RELAY_SETTLE);
+    }
 
     /// The seeded-mirror door needs every leg, and each one alone is
     /// refused: a seed with no stream, a stream with no seed, a seed the
