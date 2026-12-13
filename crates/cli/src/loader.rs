@@ -2723,6 +2723,13 @@ fn detach_as(
         }
         VppDetach::TearDown => {
             let r = detach_vpp_offload(&state_dir);
+            // Only here, the operator's own detach: an RSS table changed
+            // to keep flows off dead receive queues is kept through every
+            // restart and teardown (a start-failure release included),
+            // because none of those repairs the queues.
+            if caller == DetachCaller::Operator {
+                restore_rss_avoids(&state_dir);
+            }
             let label = vpp_teardown_label(&r);
             if let Err(e) = r {
                 errors.push(e);
@@ -3491,6 +3498,34 @@ fn restore_queue0_irqs(state_dir: &Path) {
         Ok(0) => {}
         Ok(n) => tracing::info!(restored = n, "vpp-offload: queue-0 IRQ affinities restored"),
         Err(e) => tracing::warn!(error = %e, "vpp-offload: queue-0 IRQ affinities left placed"),
+    }
+}
+
+/// Put back every RSS table the daemon changed to take a port's dead
+/// receive queues out of its spread (`packetframe_vpp_offload::rss_avoid`),
+/// while the table is still the one it wrote: `packetframe detach` only.
+/// Each port's repair is checked first, and one not repaired is warned
+/// about by queue. A leftover is reported with the command that does it
+/// by hand, never a reason to refuse the rest of the teardown.
+#[cfg(feature = "vpp-offload")]
+fn restore_rss_avoids(state_dir: &Path) {
+    use packetframe_vpp_offload::kernel_path::current_boot_id;
+    use packetframe_vpp_offload::queue_report::{debugfs_rq_ctx, kernel_rq_drops, RVU_DEBUGFS};
+    use packetframe_vpp_offload::rss_avoid::restore_recorded;
+    let io = packetframe_common::ethtool::SiocEthtool;
+    let mut read = |iface: &str, queues: &[u32]| {
+        kernel_rq_drops(
+            Path::new("/sys/class/net"),
+            Path::new(RVU_DEBUGFS),
+            iface,
+            queues,
+            &mut debugfs_rq_ctx,
+        )
+    };
+    match restore_recorded(state_dir, &io, &current_boot_id(), &mut read) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(restored = n, "vpp-offload: RSS tables put back"),
+        Err(e) => tracing::warn!(error = %e, "vpp-offload: RSS tables left changed"),
     }
 }
 
