@@ -92,6 +92,9 @@ pub mod route_applier;
 #[cfg(target_os = "linux")]
 pub mod programmer;
 
+#[cfg(any(target_os = "linux", test))]
+mod seed_cpu;
+
 #[cfg(target_os = "linux")]
 pub mod route_source_bgp;
 

@@ -123,6 +123,54 @@ mod imp {
         }
     }
 
+    /// Move the caller once. Only after placement has reached this worker:
+    /// SET becomes visible before publish finishes walking the threads.
+    pub(super) fn migrate(
+        placed: &[u16],
+        idle: &[u16],
+        current: u16,
+        read: impl Fn() -> std::io::Result<libc::cpu_set_t>,
+        write: impl Fn(&libc::cpu_set_t) -> std::io::Result<()>,
+    ) -> std::io::Result<Option<u16>> {
+        let own = read()?;
+        if idle.contains(&current)
+            || narrowed(&own, &[current]).is_none()
+            || !narrowed(&own, placed).is_some_and(|m| unsafe { libc::CPU_EQUAL(&own, &m) })
+        {
+            return Ok(None);
+        }
+        let Some((cpu, one)) = idle
+            .iter()
+            .find_map(|&c| narrowed(&own, &[c]).map(|m| (c, m)))
+        else {
+            return Ok(None);
+        };
+
+        // Linux migrates the caller before returning. Give the scheduler
+        // its full choice straight back, before running ANY task code.
+        // A new mask observed from outside wins. A failed read-back
+        // must not skip the restore. Retry once on a transient error.
+        write(&one)?;
+        let restore = || -> std::io::Result<_> {
+            let live = read().or_else(|_| read());
+            if live.is_ok_and(|m| !unsafe { libc::CPU_EQUAL(&m, &one) }) {
+                return Ok(None);
+            }
+            write(&own)?;
+            // A cpuset change can silently trim a successful write.
+            // Do not try to override it or count an unverified move.
+            Ok(unsafe { libc::CPU_EQUAL(&read()?, &own) }.then_some(cpu))
+        };
+        restore().or_else(|_| restore())
+    }
+
+    pub(super) fn prefer_idle(placed: &[u16], idle: &[u16]) -> std::io::Result<Option<u16>> {
+        let Ok(cpu) = u16::try_from(unsafe { libc::sched_getcpu() }) else {
+            return Ok(None);
+        };
+        migrate(placed, idle, cpu, || get(0), |m| set(0, m))
+    }
+
     /// Start time of `tid` as a thread of THIS process, or `None` once
     /// it is not one: `/proc/self/task` lists only our own thread group.
     fn own_thread_started(tid: libc::pid_t) -> Option<u64> {
@@ -406,6 +454,17 @@ pub fn published() -> Option<Vec<u16>> {
     imp::published()
 }
 
+/// Try to move this worker onto the first idle CPU its placement allows.
+/// Restores its own affinity immediately, so neither the work nor another
+/// task subsequently scheduled on the worker runs under a temporary pin.
+#[cfg(target_os = "linux")]
+pub fn prefer_idle(idle: &[u16]) -> std::io::Result<Option<u16>> {
+    let Some(placed) = published() else {
+        return Ok(None);
+    };
+    imp::prefer_idle(&placed, idle)
+}
+
 /// Run `f` with the calling thread's affinity widened to the
 /// thread-group leader's, then put it back — for spawning a child
 /// process from a placed thread.
@@ -443,6 +502,11 @@ pub fn published() -> Option<Vec<u16>> {
 }
 
 #[cfg(not(target_os = "linux"))]
+pub fn prefer_idle(_idle: &[u16]) -> std::io::Result<Option<u16>> {
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn unplaced<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
@@ -468,7 +532,7 @@ mod parse_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::imp::{existing_threads, place_self, place_thread, Outcome};
+    use super::imp::{existing_threads, migrate, place_self, place_thread, Outcome};
     use super::*;
 
     fn mask_of(tid: libc::pid_t) -> Vec<usize> {
@@ -538,6 +602,130 @@ mod tests {
 
             assert_eq!(place_self(&[b]).unwrap(), Outcome::Disjoint);
             assert_eq!(mask_of(0), vec![a as usize], "never widened onto b");
+        });
+    }
+
+    fn mask(cpus: &[usize]) -> libc::cpu_set_t {
+        let mut set = unsafe { std::mem::zeroed() };
+        for &cpu in cpus {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+        set
+    }
+
+    #[test]
+    fn migration_respects_placement_and_worker_affinity() {
+        let own = mask(&[2, 7]);
+        let read = || Ok(own);
+        let no_write = |_: &libc::cpu_set_t| panic!("should not move");
+        for (placed, idle) in [
+            (&[][..], &[7][..]),          // no policy
+            (&[3, 4], &[3]),              // disjoint
+            (&[7], &[7]),                 // publish has not reached this worker
+            (&[2, 4, 7], &[4, u16::MAX]), // outside its own mask
+            (&[2, 7], &[2, 7]),           // already on an idle CPU
+        ] {
+            assert_eq!(migrate(placed, idle, 2, read, no_write).unwrap(), None);
+        }
+        assert!(migrate(&[2, 7], &[7], 2, read, |_| Err(
+            std::io::ErrorKind::PermissionDenied.into()
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn migration_retries_restore_without_undoing_an_external_change() {
+        use std::cell::Cell;
+        for changed in [false, true] {
+            let own = mask(&[2, 7]);
+            let live = Cell::new(own);
+            let writes = Cell::new(0);
+            let moved = migrate(
+                &[2, 4, 7],
+                &[4, 7],
+                2,
+                || Ok(live.get()),
+                |m| {
+                    writes.set(writes.get() + 1);
+                    match writes.get() {
+                        1 => assert!(unsafe { libc::CPU_EQUAL(m, &mask(&[7])) }),
+                        2 => {
+                            if changed {
+                                live.set(mask(&[2]));
+                            }
+                            return Err(std::io::ErrorKind::Interrupted.into());
+                        }
+                        _ => assert!(unsafe { libc::CPU_EQUAL(m, &own) }),
+                    }
+                    live.set(*m);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            if changed {
+                assert_eq!(moved, None);
+                assert_eq!(writes.get(), 2);
+                assert!(unsafe { libc::CPU_EQUAL(&live.get(), &mask(&[2])) });
+            } else {
+                assert_eq!(moved, Some(7));
+                assert_eq!(writes.get(), 3);
+                assert!(unsafe { libc::CPU_EQUAL(&live.get(), &own) });
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_read_back_does_not_strand_the_worker() {
+        use std::cell::Cell;
+        let own = mask(&[2, 7]);
+        let live = Cell::new(own);
+        let moved = migrate(
+            &[2, 7],
+            &[7],
+            2,
+            || {
+                if unsafe { libc::CPU_EQUAL(&live.get(), &own) } {
+                    Ok(own)
+                } else {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                }
+            },
+            |m| {
+                live.set(*m);
+                Ok(())
+            },
+        );
+        assert_eq!(moved.unwrap(), Some(7));
+        assert!(unsafe { libc::CPU_EQUAL(&live.get(), &own) });
+    }
+
+    #[test]
+    fn a_live_migration_returns_the_callers_entire_mask() {
+        on_thread("pf-test-move", || {
+            let own = mask_of(0);
+            if own.len() < 2 {
+                return;
+            }
+            let placed: Vec<_> = own.iter().map(|&c| c as u16).collect();
+            let from = unsafe { libc::sched_getcpu() } as u16;
+            let to = *placed.iter().find(|&&c| c != from).unwrap();
+            let moved = migrate(
+                &placed,
+                &[to],
+                from,
+                || Ok(mask(&mask_of(0))),
+                |set| {
+                    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(set), set) };
+                    assert_eq!(rc, 0);
+                    if unsafe { libc::CPU_COUNT(set) } == 1 {
+                        assert_eq!(unsafe { libc::sched_getcpu() }, i32::from(to));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(moved, Some(to));
+            assert_eq!(mask_of(0), own);
         });
     }
 
