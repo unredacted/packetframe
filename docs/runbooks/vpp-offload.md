@@ -4073,15 +4073,15 @@ releases the VF. Deaf is *frozen counter AND unreachable hosts AND*
 The module handles this itself: it toggles `IFF_ALLMULTI` on each
 member's kernel netdev (the "rx-mode kick" — look for `kernel rx-mode
 re-asserted` in the attach log), which forces the PF driver to resend
-its rx-mode and the AF to re-install its defaults. Each port is kicked
-as soon as its VF has settled (its promisc vote is in), before the next
-port attaches, and every member is kicked again once the attach is
-done. That holds for an adopted VPP too (a keep-VPP restart): the
-attach re-asserts each reused port's state, and that re-assert disables
-the entries again just as a fresh port start does. Kicked only at the
-end, each port stayed deaf while every later port attached, and on an
-adopted VPP through the IPv6 hand-back setup as well: a second or more
-on a bridge member, and multicast on every member. The VPP-side `sw_interface_set_promisc` the attach also sends
+its rx-mode and the AF to re-install its defaults. On an adopted VPP (a
+keep-VPP restart) each port is kicked as soon as its re-asserted state
+is in, before the next port, because that re-assert disables the
+entries again just as a fresh port start does; kicked only at the end,
+a bridge member stayed deaf through every later port and the IPv6
+hand-back setup, over a second. A fresh VPP's ports are kicked once its
+whole attach pass is done, not one by one: see [the kernel PF waits for
+the attach pass](#the-kernel-pf-waits-for-the-attach-pass). Every member
+is kicked again once any attach is done. The VPP-side `sw_interface_set_promisc` the attach also sends
 does NOT re-enable them — only a PF-side event does; that was measured,
 not assumed (w6: five kick cycles, ~1 s recovery each; w8: a stable
 promisc-voting VPP went dark anyway).
@@ -6695,6 +6695,64 @@ Not restored on detach, like the queue IRQ moves. To see them:
 for d in /proc/irq/*/RVU*; do i=${d#/proc/irq/}; i=${i%%/*}; \
   echo "$i ${d##*/} -> cpu $(cat /proc/irq/$i/effective_affinity_list)"; done
 ```
+
+### The kernel PF waits for the attach pass
+
+A VF's mailbox messages reach the AF through its port's kernel PF,
+over the same PF-to-AF mailbox the PF's own messages use. VPP's octeon
+driver opens one NPA (buffer pool) LF for the whole process, on the
+first device it opens, so every later port's pools are created through
+the first port's VF and so through the first port's kernel PF. The
+rx-mode kick above is that same PF's own message (`NIX_SET_RX_MODE`).
+Until this change the first port was kicked as soon as it settled,
+while VPP was still setting up the next ports' pools through its
+mailbox.
+
+On the reference deployment that mailbox stalls at fresh VPP starts
+(`AF not responding to VF0 messages` on the PF relaying for the
+pool-owning VF, in pairs 6 s apart), and what followed a stall was
+worse than a failed pool: two of VPP's aura inits landed in the kernel
+PF's own pool LF and killed two of its receive queues (six days of
+partial loss on that port before anyone saw it), and on another start
+a later port came up with a send queue that never drained. The stall
+itself comes from the AF's mailbox work being starved on a loaded
+host: gateways running the same kicks under lighter control-plane load
+have never logged one. But a PF-side message in the middle of the pool
+setup holds the PF's mailbox lock while the AF is slow, in exactly the
+window where VPP gives up on a message (after 3 s) that the kernel is
+still relaying (for 6 s), and where late replies were misparsed
+(`INVALID ID (0x0) from PF1:VF11` on a box with no VF11).
+
+So a pass that opens devices sends no kernel PF message until it is
+over. Every member is then kicked once. When a step of the pass took 2 s
+or more, the mark of a VF message VPP gave up on, the kicks also wait
+until 7 s after that step, the kernel's relay timeout plus a second, so
+its relay is over first. Both are recorded as one `pf_mailbox_held`
+event per fresh start (a warning when it also waited). The cost: a
+fresh VPP's ports hear only their own MAC (no multicast, and on a bridge
+member nothing for the hosts behind it) until the whole pass is done,
+typically a second or two, plus the wait after a slow step. A fresh
+start already has the eBPF tier carrying transit, which reaches the
+PF's own MAC throughout. An adopted VPP opens no device, so its ports
+are still kicked one by one.
+
+Nothing else PacketFrame sends through a kernel PF happens during a
+fresh attach: steering rules (`ethtool -N`) are torn down before VPP is
+spawned and installed only after verify, and the kernel-path counters
+(`ethtool -S`, which asks the AF for the port's MAC statistics) are
+read only on steered ports. Moving IRQs (the mailbox placement above,
+the IRQ guard) writes `/proc/irq` and sends no mailbox message.
+
+To read it after a fresh start:
+
+```bash
+packetframe events --since 1h --module vpp-offload | grep -E "pf_mailbox_held|adoption_path"
+dmesg | grep -E "AF not responding|NPA_AQ_ENQ|INVALID ID"
+```
+
+A `pf_mailbox_held` warning (`waited_ms` above 0) with `AF not
+responding` beside it is the starved mailbox again: the kicks stayed out
+of it, and the remaining lever is where the AF's mailbox work runs.
 
 ### A port is up in VPP but passes nothing: `PORT QUEUES DEAD`
 

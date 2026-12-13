@@ -217,6 +217,14 @@ pub mod kind {
     /// subset verify disagreed, a dark member carries routes, or the
     /// steering could not be narrowed (`reason`). Retried on its own.
     pub const INBOUND_FIRST_HELD: &str = "inbound_first_held";
+    /// The kernel PF rx-mode kicks of an attach pass that opened devices
+    /// were held until the pass was over, so no PF-side message shared the
+    /// NIC mailbox with VPP's pool setup (`ports` kicked after it,
+    /// `opened` devices, `held_ms` since the first was held, and
+    /// `slowest_step` / `slowest_ms`). A warning when a step was slow
+    /// enough to be a timed-out VF message and the kicks also waited out
+    /// the kernel's relay of it (`waited_ms`).
+    pub const PF_MAILBOX_HELD: &str = "pf_mailbox_held";
     /// The full verify of a load that armed the inbound-first steer ran
     /// (`verdict`, `load_ms`, `routes`, `steered`, and `ready_ms` /
     /// `steered_ms` when the gate opened or the steer landed: how much of
