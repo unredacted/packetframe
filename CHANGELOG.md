@@ -28,14 +28,60 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.15] - UNRELEASED
+## [0.6.16] - UNRELEASED
 
 ### Changes
 
 **vpp-offload**
 
 - When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
+
+## [0.6.15] - 2026-12-13
+
+A release about NIC queues that stop passing traffic while everything else looks healthy. A steered VPP's port queues are now watched all the time, not only when a VPP is new, and a queue that stops draining gets VPP replaced, with its state written down first. A kernel receive queue that the NIC drops everything at is found, and taken out of the port's RSS spread until the port is re-opened. And a fresh VPP's attach no longer interleaves the kernel PF's own mailbox messages with VPP's port setup, which shared one NIC mailbox at the worst moment. Configs, route ledgers and the route-ledger replica format carry over unchanged.
+
+### Upgrading from 0.6.14
+
+1. Install the 0.6.15 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`, as for 0.6.14. VPP, its steering and its routes stay up.
+
+- **Check `state-dir` permissions.** The queue-0 IRQ record and the new RSS record are trusted only if the daemon's own user wrote them, in a `state-dir` (and directories above it) that no other account can write. Otherwise queue-0 IRQ placement and the dead-queue RSS workaround are off for that daemon, and `detach` says why.
+- **The daemon may now replace VPP by itself** when a steered port's queue stays stuck for 20 s, at most once every 15 min, as `packetframe vpp restart` would. The event log shows it as a `vpp_restart` with a request id starting `queues-`.
+- **The daemon may now change a kernel port's RSS table** when one of its receive queues is dead (`dead-queue-avoid on`, the default): only the dead queues' entries move, the old table is recorded under `state-dir` first, and it is put back once the port is re-opened, or on `packetframe detach` (with a warning naming queues still dead). `detach --keep-vpp` and restarts leave it in place.
+- **A fresh VPP's ports hear only their own MAC until the whole attach pass is done**, typically a second or two, before the kernel PF kicks restore multicast and bridged receive. An adopted VPP is unchanged.
+- **Rolling back** to 0.6.14: remove any `dead-queue-avoid` line first, since 0.6.14 refuses the directive. An RSS table this release changed stays changed under 0.6.14; once the port has been re-opened, put it back with `ethtool -X <port> default` (add `xfrm none` if `ethtool` answers `Invalid argument`). Do not roll back to 0.6.12.
+
+### Changes
+
+**vpp-offload**
+
+- A steered VPP's port queues are read every 10 s, not only at verify. A queue faulty at every scan for 20 s (a send queue full and not draining, or a receive pool at limit 0) makes the `ports` row and overall health Unhealthy with `PORT QUEUES STUCK`, and the daemon replaces VPP as `packetframe vpp restart` would, at most once every 15 min. Before that restart it writes the stuck queue's state, as VPP and the kernel's RVU debugfs see it, to `queues-<unix seconds>.txt` in the diagnostics directory. [#483](https://github.com/unredacted/packetframe/pull/483)
+- A steered port's kernel receive queues are checked every 10 s for one that takes no frames while the NIC drops every frame RSS hashes to it, confirmed from the NIC's own per-queue drop count in the RVU debugfs. A queue dead for a minute sets `packetframe_vpp_kernel_rx_queues_dead`, records a `kernel_queue_dead` event, and is taken out of the port's RSS table (only its entries move; the old table is recorded first). The `kernel-path` row reads Degraded, `KERNEL QUEUES WORKED AROUND`, through unsteer and restarts until a port re-open repairs the queue; the table is then put back, as on `detach`, never over a table changed since. `dead-queue-avoid off` leaves the table alone. [#483](https://github.com/unredacted/packetframe/pull/483)
+- The queue-0 IRQ placement record (`vpp-queue0-irqs.json`) is read only if the daemon's own user wrote it, in a `state-dir` no other account can write, and each entry names an interface and a CPU list; otherwise placement is off for that daemon and `detach` says why. [#483](https://github.com/unredacted/packetframe/pull/483)
 - A fresh VPP's attach no longer kicks each port's kernel PF (the allmulti toggle that restores its receive) while later ports are still opening: VPP sets up every port's buffer pools through the first port's PF, and a PF message in the middle of that shares the NIC mailbox with it. The kicks run once the whole pass is done, and after a step slow enough to be a timed-out mailbox message they wait up to 7 s more for the kernel's relay of it to end. A `pf_mailbox_held` event records each hold. Ports of a fresh VPP stay deaf to frames not addressed to their own MAC until the pass ends, typically a second or two; an adopted VPP's ports are still kicked one by one. [#484](https://github.com/unredacted/packetframe/pull/484)
+
+### Known limitations
+
+- The dead receive queue check and the RSS workaround read the RVU admin function's debugfs, so they work on OcteonTX2 RVU NICs only, and only on steered ports. Elsewhere nothing is judged.
+- The RSS table is put back after a port re-open because the re-open resets the queue's NIC drop count. Where it does not, the table stays changed and the row Degraded until `packetframe detach` or a reboot; nothing is lost.
+- The stuck-queue report's kernel half (RVU debugfs, kernel log) needs a debugfs mount and read access to `/dev/kmsg`; without them the report holds VPP's view alone.
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.6.15/packetframe_0.6.15_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.6.15/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.6.15_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 18220f248).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.14...v0.6.15
 
 ## [0.6.14] - 2026-12-08
 
