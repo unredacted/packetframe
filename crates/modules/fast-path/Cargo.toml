@@ -52,4 +52,4 @@ futures.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aya.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
