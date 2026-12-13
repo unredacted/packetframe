@@ -34,7 +34,14 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **fast-path**
 
+- `route-source bgp` uses less memory while loading and replaying routes. Checking which address families the feed carries no longer scans a single-family table. [#487](https://github.com/unredacted/packetframe/pull/487)
 - `packetframe run` skips the XDP trials that could bounce links during startup, including on generic and tc ports. Use `packetframe feasibility --config …` for per-interface XDP trials. [#492](https://github.com/unredacted/packetframe/pull/492)
+- The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
+- BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
+
+**vpp-offload**
+
+- PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
 
 ## [0.6.15] - 2026-12-13
 

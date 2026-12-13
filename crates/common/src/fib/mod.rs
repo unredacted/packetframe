@@ -134,11 +134,8 @@ pub enum RouteEvent {
 /// route under such an id would outlive the session that sent it
 /// (security review finding).
 ///
-/// `Ord` / `PartialOrd` are derived (lexicographic on the wrapped
-/// `u64`) so `PeerId` can key a `BTreeMap` / `BTreeSet`. The
-/// FibProgrammer uses `BTreeMap<(PeerId, Option<u32>), _>` for its
-/// per-advertisement state so iteration order is stable across
-/// process runs without an explicit sort.
+/// The derived ordering on the wrapped `u64` keeps FibProgrammer's
+/// advertisements in stable (peer, path) order across process runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub u64);
 
