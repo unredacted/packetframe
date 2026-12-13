@@ -30,7 +30,7 @@ use crate::linux_impl::{
     VlanResolve, CFG_WRITE_LOCK, FP_CFG_FLAG_HEAD_SHIFT_128, FP_CFG_FLAG_VLAN_PRESENT,
     FP_CFG_VERSION_V2,
 };
-use crate::MODULE_NAME;
+use crate::{allow, MODULE_NAME};
 
 /// Refuse a reload that changes `integrity-authority`, by name.
 ///
@@ -227,8 +227,7 @@ pub fn reconcile(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResul
     refuse_coalesce_change(state, cfg)?;
     refuse_ecmp_max_local_pref_change(state, cfg)?;
     reconcile_cfg(state, cfg)?;
-    let v4 = reconcile_allow_v4(state, cfg)?;
-    let v6 = reconcile_allow_v6(state, cfg)?;
+    let (v4, v6) = reconcile_allowlists(&mut state.ebpf, &cfg.section.directives)?;
     let block_v4 = reconcile_block_v4(state, cfg)?;
     let block_v6 = reconcile_block_v6(state, cfg)?;
     let mss_clamp = reconcile_mss_clamp(state, cfg)?;
@@ -479,58 +478,128 @@ fn reconcile_cfg(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResul
     Ok(())
 }
 
-fn reconcile_allow_v4(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResult<DeltaCount> {
-    let desired: HashSet<(u32, [u8; 4])> = cfg
-        .section
-        .directives
-        .iter()
-        .filter_map(|d| match d {
-            ModuleDirective::AllowPrefix4(p) => Some((u32::from(p.prefix_len), p.addr.octets())),
-            _ => None,
-        })
-        .collect();
+// SAFETY: repr(C), two arrays of four u32s, no padding or invalid bits.
+unsafe impl aya::Pod for allow::Prefix {}
 
-    let map = state
-        .ebpf
-        .map_mut("ALLOW_V4")
-        .ok_or_else(|| ModuleError::other(MODULE_NAME, "ALLOW_V4 map missing from ELF"))?;
-    let mut trie: LpmTrie<_, [u8; 4], u8> = LpmTrie::try_from(map)
-        .map_err(|e| ModuleError::other(MODULE_NAME, format!("ALLOW_V4 try_from: {e}")))?;
-
-    let current: HashSet<(u32, [u8; 4])> = trie
-        .keys()
-        .filter_map(Result::ok)
-        .map(|k| (k.prefix_len(), k.data()))
-        .collect();
-
-    apply_prefix_delta::<[u8; 4]>(&mut trie, &desired, &current, "ALLOW_V4")
+fn set_allow_mode(ebpf: &mut aya::Ebpf, family: u32, mode: u8) -> ModuleResult<()> {
+    let map = ebpf
+        .map_mut("ALLOW_MODE")
+        .ok_or_else(|| ModuleError::other(MODULE_NAME, "ALLOW_MODE missing"))?;
+    Array::<_, u8>::try_from(map)
+        .and_then(|mut modes| modes.set(family, mode, 0))
+        .map_err(|e| ModuleError::other(MODULE_NAME, format!("ALLOW_MODE set: {e}")))
 }
 
-fn reconcile_allow_v6(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResult<DeltaCount> {
-    let desired: HashSet<(u32, [u8; 16])> = cfg
-        .section
-        .directives
-        .iter()
-        .filter_map(|d| match d {
-            ModuleDirective::AllowPrefix6(p) => Some((u32::from(p.prefix_len), p.addr.octets())),
-            _ => None,
-        })
-        .collect();
+/// A selector can outlive any number of SIGHUPs in a running packet.
+/// Intern immutable prefixes across both families until detach, using
+/// the ordinary trie for a new prefix if the bounded pool fills.
+fn prefix_slot(ebpf: &mut aya::Ebpf, prefix: allow::Prefix) -> ModuleResult<u8> {
+    if prefix == allow::Prefix::default() {
+        return Ok(allow::FIRST); // /0, permanently zero
+    }
+    let map = ebpf
+        .map_mut("ALLOW_PREFIX")
+        .ok_or_else(|| ModuleError::other(MODULE_NAME, "ALLOW_PREFIX missing"))?;
+    let err = |e| ModuleError::other(MODULE_NAME, format!("ALLOW_PREFIX: {e}"));
+    let mut slots = Array::<_, allow::Prefix>::try_from(map).map_err(err)?;
+    for id in allow::FIRST + 1..=u8::MAX {
+        let slot = slots.get(&u32::from(id), 0).map_err(err)?;
+        if slot == prefix {
+            return Ok(id);
+        }
+        if slot == allow::Prefix::default() {
+            slots.set(u32::from(id), prefix, 0).map_err(err)?;
+            return Ok(id);
+        }
+    }
+    Ok(allow::TRIE)
+}
 
-    let map = state
-        .ebpf
-        .map_mut("ALLOW_V6")
-        .ok_or_else(|| ModuleError::other(MODULE_NAME, "ALLOW_V6 map missing from ELF"))?;
-    let mut trie: LpmTrie<_, [u8; 16], u8> = LpmTrie::try_from(map)
-        .map_err(|e| ModuleError::other(MODULE_NAME, format!("ALLOW_V6 try_from: {e}")))?;
+fn allow_trie<'a, K: aya::Pod>(
+    ebpf: &'a mut aya::Ebpf,
+    name: &str,
+) -> ModuleResult<LpmTrie<&'a mut aya::maps::MapData, K, u8>> {
+    let map = ebpf
+        .map_mut(name)
+        .ok_or_else(|| ModuleError::other(MODULE_NAME, format!("{name} missing")))?;
+    LpmTrie::try_from(map).map_err(|e| ModuleError::other(MODULE_NAME, format!("{name}: {e}")))
+}
 
-    let current: HashSet<(u32, [u8; 16])> = trie
+/// Read at most two keys from the installed trie. The delta writer can
+/// log and continue on a failed insert/remove, so counting directives
+/// here could bypass the actual policy. Never treat a read error as EOF.
+fn publish_family<K: aya::Pod + AsRef<[u8]>>(
+    ebpf: &mut aya::Ebpf,
+    name: &str,
+    family: u32,
+) -> ModuleResult<()> {
+    let only = {
+        let trie = allow_trie::<K>(ebpf, name)?;
+        let mut keys = trie.keys();
+        let mut next = || {
+            keys.next()
+                .transpose()
+                .map_err(|e| ModuleError::other(MODULE_NAME, format!("{name} read: {e}")))
+        };
+        match next()? {
+            None => None,
+            Some(k) if next()?.is_none() => Some(k),
+            Some(_) => return Ok(()), // already in trie mode
+        }
+    };
+    let mode = match only {
+        None => allow::EMPTY,
+        Some(k) => prefix_slot(ebpf, allow::Prefix::new(k.prefix_len(), k.data().as_ref()))?,
+    };
+    set_allow_mode(ebpf, family, mode)
+}
+
+pub(crate) fn publish_allowlists(ebpf: &mut aya::Ebpf) -> ModuleResult<()> {
+    publish_family::<[u8; 4]>(ebpf, "ALLOW_V4", allow::V4)?;
+    publish_family::<[u8; 16]>(ebpf, "ALLOW_V6", allow::V6)
+}
+
+/// Switch both hooks to the authoritative tries before any delta. A
+/// failure at any subsequent step leaves a usable trie or a complete
+/// snapshot of that family's installed state. As at load, the caller
+/// owns the only writer to these maps.
+pub fn reconcile_allowlists(
+    ebpf: &mut aya::Ebpf,
+    directives: &[ModuleDirective],
+) -> ModuleResult<(DeltaCount, DeltaCount)> {
+    set_allow_mode(ebpf, allow::V4, allow::TRIE)?;
+    set_allow_mode(ebpf, allow::V6, allow::TRIE)?;
+    let mut v4 = HashSet::new();
+    let mut v6 = HashSet::new();
+    for d in directives {
+        match d {
+            ModuleDirective::AllowPrefix4(p) => {
+                v4.insert((u32::from(p.prefix_len), p.network().octets()));
+            }
+            ModuleDirective::AllowPrefix6(p) => {
+                v6.insert((u32::from(p.prefix_len), p.network().octets()));
+            }
+            _ => {}
+        }
+    }
+    let delta4 = reconcile_family(ebpf, "ALLOW_V4", &v4)?;
+    let delta6 = reconcile_family(ebpf, "ALLOW_V6", &v6)?;
+    publish_allowlists(ebpf)?;
+    Ok((delta4, delta6))
+}
+
+fn reconcile_family<K: aya::Pod + Eq + std::hash::Hash + std::fmt::Debug>(
+    ebpf: &mut aya::Ebpf,
+    name: &str,
+    desired: &HashSet<(u32, K)>,
+) -> ModuleResult<DeltaCount> {
+    let mut trie = allow_trie(ebpf, name)?;
+    let current = trie
         .keys()
-        .filter_map(Result::ok)
-        .map(|k| (k.prefix_len(), k.data()))
-        .collect();
-
-    apply_prefix_delta::<[u8; 16]>(&mut trie, &desired, &current, "ALLOW_V6")
+        .map(|k| k.map(|k| (k.prefix_len(), k.data())))
+        .collect::<Result<_, _>>()
+        .map_err(|e| ModuleError::other(MODULE_NAME, format!("{name} read: {e}")))?;
+    apply_prefix_delta(&mut trie, desired, &current, name)
 }
 
 /// Insert every entry in `desired \ current`, then delete every entry
@@ -893,7 +962,7 @@ pub(crate) fn ifindex_exists(ifindex: u32) -> bool {
 
 // --- v0.2.4 additions: block-prefix + mss-clamp reconcile -----------------
 
-/// IPv4 block-prefix delta. Mirrors `reconcile_allow_v4` against the
+/// IPv4 block-prefix delta. Mirrors `reconcile_family` against the
 /// `BLOCK_V4` LPM trie. Closes the v0.2.1 gap where adding/removing
 /// `block-prefix` lines required a full restart.
 fn reconcile_block_v4(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> ModuleResult<DeltaCount> {
@@ -925,7 +994,7 @@ fn reconcile_block_v4(state: &mut ActiveState, cfg: &ModuleConfig<'_>) -> Module
     apply_prefix_delta::<[u8; 4]>(&mut trie, &desired, &current, "BLOCK_V4")
 }
 
-/// IPv6 block-prefix delta. Mirrors `reconcile_allow_v6`. Currently
+/// IPv6 block-prefix delta. Mirrors `reconcile_family`. Currently
 /// the BPF-side `BLOCK_V6` is consulted but the v0.2.1 grammar only
 /// has `block-prefix` for IPv4 (no `block-prefix6` directive); this
 /// path always converges to "remove anything left over" until the v6

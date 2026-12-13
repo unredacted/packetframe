@@ -77,7 +77,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -134,11 +134,9 @@ pub struct LocalPrefixSpec {
     pub addr: IpAddr,
     /// Prefix length in bits: 0..=32 for v4, 0..=128 for v6.
     pub prefix_len: u8,
-    /// The kernel iface name (e.g., `br1337`). Resolved to ifindex
-    /// once at resolver startup via the RTM_GETLINK dump; if the iface
-    /// doesn't exist at startup, the spec is logged and dropped (the
-    /// resolver doesn't gate startup on it because operators may stage
-    /// config before the iface comes up).
+    /// The kernel iface name (e.g., `br1337`). A link missing from
+    /// the startup dump skips the optional sweep. Host routes can
+    /// still be learned after an RTM_NEWLINK for the interface.
     pub iface: String,
     /// v0.2.1: when true, the resolver issues an ARP probe for every
     /// IP in the prefix at startup (capped to /22 = ≤ 1024 hosts to
@@ -398,6 +396,9 @@ pub struct NetlinkNeighborResolver {
     /// kernel neighbour event (and the startup dump) to decide whether
     /// to synthesize a `RouteEvent::Add` for the FibProgrammer.
     local_prefixes: Vec<LocalPrefixSpec>,
+    /// First incarnation only. Kept here so link notifications and
+    /// resyncs can cancel work on a departed or renamed interface.
+    arp_sweeps: VecDeque<ArpSweep>,
     /// v0.2.1: handle to the FibProgrammer for local-prefix /32
     /// emission. `None` when no local-prefix is configured (or when
     /// running under a test harness that doesn't drive a programmer
@@ -604,6 +605,16 @@ impl Unconfirmed {
     }
 }
 
+/// One lazy host iterator per eligible prefix, bound to the link seen
+/// at startup. A replacement link never inherits outstanding probes.
+struct ArpSweep {
+    iface: String,
+    ifindex: u32,
+    net: ipnet::Ipv4Net,
+    hosts: ipnet::Ipv4AddrRange,
+    probed: usize,
+}
+
 /// One multicast subscription: the notifications in arrival order, and
 /// the connection task that reads them off the socket. Dropping it
 /// closes the socket and everything still queued on it.
@@ -703,6 +714,7 @@ impl NetlinkNeighborResolver {
                 cache_misses: 0,
                 applier: None,
                 local_prefixes: Vec::new(),
+                arp_sweeps: VecDeque::new(),
                 prog_handle: None,
                 fallback_default: None,
                 fallback_injected_on: None,
@@ -921,10 +933,7 @@ impl NetlinkNeighborResolver {
                     }
                 }
             };
-            // The incarnation is gone; its subscription must not linger
-            // through the backoff, subscribed and filling a socket nobody
-            // reads. The next incarnation subscribes afresh.
-            self.subscription = None;
+            self.retire_incarnation();
             // `None` is a shutdown, and so is an incarnation that returned
             // because of one: its own shutdown arm can win the race above.
             let Some(cause) = cause.filter(|_| !shutdown.is_cancelled()) else {
@@ -975,6 +984,14 @@ impl NetlinkNeighborResolver {
         }
     }
 
+    /// Stop filling a socket nobody reads during backoff. Discard
+    /// one-shot work bound to this incarnation's view of the links,
+    /// including when the supervisor dropped it mid-probe.
+    fn retire_incarnation(&mut self) {
+        self.subscription = None;
+        self.arp_sweeps.clear();
+    }
+
     /// One incarnation: subscribe, read the kernel, then serve
     /// notifications and resolve requests until shutdown (`Ok`) or until
     /// the multicast stream ends (`Err`). The supervisor in [`Self::run`]
@@ -985,7 +1002,6 @@ impl NetlinkNeighborResolver {
     async fn run_once(&mut self) -> Result<(), NeighError> {
         self.incarnation += 1;
         let incarnation = self.incarnation;
-        let first = incarnation == 1;
         self.status.update(|s| {
             s.phase = Phase::Starting;
             s.incarnation = incarnation;
@@ -1017,7 +1033,7 @@ impl NetlinkNeighborResolver {
         // for what it needs through the resolve queue. A later one
         // reconciles against the view the previous one announced and
         // announces the difference — what it missed while stuck or down.
-        match self.read_kernel(!first).await {
+        match self.read_kernel(incarnation > 1).await {
             // A whole read answers any resync the last incarnation still
             // owed (its schedule did not survive it).
             Ok(()) => self.status.update(|s| {
@@ -1036,6 +1052,17 @@ impl NetlinkNeighborResolver {
             }
         }
 
+        self.serve(ifindex_by_name, Self::issue_arp_probe).await
+    }
+
+    /// Serve the subscribed stream and resolve queue. Tests supply the
+    /// startup snapshot, a synthetic stream and a fake link lookup and probe.
+    async fn serve(
+        &mut self,
+        lookup: fn(&str) -> Option<u32>,
+        mut probe: impl AsyncFnMut(&mut Self, IpAddr, u32),
+    ) -> Result<(), NeighError> {
+        let first = self.incarnation == 1;
         if first {
             // v0.2.1: seed the FibProgrammer with one host route (/32 for
             // v4, /128 for v6) per kernel neighbour entry that lives within
@@ -1054,9 +1081,10 @@ impl NetlinkNeighborResolver {
             //
             // Only once: a later incarnation's reconcile already announced
             // every host whose /32 the previous one had not (`learn`), and
-            // the ARP scavenge inside the seed is a one-time sweep.
+            // ARP scavenging is a one-time startup operation.
             if self.prog_handle.is_some() {
-                self.seed_local_prefix_routes().await;
+                self.seed_local_prefix_routes();
+                self.schedule_arp_sweeps();
             } else if !self.local_prefixes.is_empty() || self.fallback_default.is_some() {
                 warn!(
                     local_prefixes = self.local_prefixes.len(),
@@ -1100,6 +1128,10 @@ impl NetlinkNeighborResolver {
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         housekeeping.tick().await;
 
+        // One budget across all prefixes. Start the pause after the
+        // 50th attempt completes, so delays never buy catch-up bursts.
+        let mut total_probed = 0usize;
+        let mut resume_at = None;
         loop {
             // Re-borrowed every pass: a resync swaps the subscription.
             let messages = &mut self
@@ -1129,6 +1161,25 @@ impl NetlinkNeighborResolver {
                             debug!("resolve request channel closed");
                             self.resolve_closed = true;
                         }
+                    }
+                }
+                // Only wait in select. Advance the cursor and issue one
+                // bounded request after winning, on the same socket as
+                // normal resolves. Every other arm competes again next.
+                _ = async {
+                    if let Some(deadline) = resume_at {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if !self.arp_sweeps.is_empty() && !self.shutdown.is_cancelled() => {
+                    if let Some((ip, ifindex)) = self.next_arp_probe(lookup) {
+                        probe(self, ip, ifindex).await;
+                        total_probed += 1;
+                        resume_at = total_probed.is_multiple_of(50).then(||
+                            tokio::time::Instant::now() + Duration::from_millis(100)
+                        );
+                    }
+                    if self.arp_sweeps.is_empty() {
+                        info!(total_probed, "arp-scavenge finished");
                     }
                 }
                 _ = housekeeping.tick() => self.housekeeping().await,
@@ -2221,6 +2272,10 @@ impl NetlinkNeighborResolver {
             }
         }
         if let Some(name) = link.name {
+            // A rename or recreation changes one half of the binding.
+            // Unrelated links and ordinary carrier updates leave it intact.
+            self.arp_sweeps
+                .retain(|s| (s.ifindex == ifindex) == (s.iface == name));
             let is_fallback = self
                 .fallback_default
                 .as_ref()
@@ -2240,6 +2295,7 @@ impl NetlinkNeighborResolver {
 
     /// An `RTM_DELLINK`, or a link a reconcile no longer finds.
     async fn on_link_gone(&mut self, ifindex: u32) {
+        self.arp_sweeps.retain(|s| s.ifindex != ifindex);
         // Read before the purge below drops the name.
         let carried_fallback = self
             .fallback_default
@@ -2543,7 +2599,7 @@ impl NetlinkNeighborResolver {
     /// concurrently. The
     /// queued resolve requests that do survive become harmless
     /// duplicate cache-hits once the select loop starts.
-    async fn seed_local_prefix_routes(&mut self) {
+    fn seed_local_prefix_routes(&mut self) {
         // Snapshot the cache under a copy so the iteration doesn't
         // borrow self while we call &mut self below for counter
         // updates. Cache is small (low thousands at most on the
@@ -2599,169 +2655,65 @@ impl NetlinkNeighborResolver {
             local_prefixes = self.local_prefixes.len(),
             "local-prefix host-route seed complete (/32 for v4, /128 for v6)"
         );
-
-        // v0.2.1 issue #32: ARP-scavenge any prefix the operator
-        // flagged. For each IP in the CIDR (excluding network and
-        // broadcast), call NeighborResolveHandle::request_resolve via
-        // the resolve_tx channel, the proactive-resolve path then
-        // issues an RTM_NEWNEIGH NUD_NONE which the kernel turns into
-        // an ARP request. Hosts that respond land in the L3 ARP cache,
-        // RTM_NEWNEIGH multicasts back to us, and our existing
-        // multicast handler emits the per-/32 RouteEvent::Add.
-        //
-        // For the in-resolver path we directly enqueue the IPs into
-        // resolve_tx. This bypasses the NeighborResolveHandle's
-        // try_send overflow handling, but the queue is bounded by
-        // RESOLVE_QUEUE_CAPACITY (1024) which is exactly the cap we
-        // require for arp-scavenge prefixes anyway.
-        self.scavenge_local_prefix_arp().await;
     }
 
-    /// v0.2.1 issue #32, with v0.2.2 broadcast-storm safety (#34).
-    /// For every `local-prefix` flagged with `arp-scavenge`, ARP-probe
-    /// every host IP in the CIDR via the **operator-declared iface**
-    /// (NOT the kernel's routing-table OIF, see safety rationale below).
-    /// Capped at /22 (1024 hosts) per config-parse validation.
-    ///
-    /// **Safety: why we use the operator's declared iface, not the
-    /// kernel's OIF.** Pre-v0.2.2 this method called `issue_arp_probe`
-    /// which looked up the kernel's egress for each target IP. On a
-    /// box with multi-VID bridges (the reference EFG's `switch0`
-    /// carries customer VID 1337 alongside IX VIDs 3998/SIX, 3999/KCIX,
-    /// etc.), a misconfigured `local-prefix` whose CIDR happened to
-    /// resolve via an IX VID's bridge subif would broadcast 1024 ARP
-    /// requests onto that IX bridge. That violates IX route-server
-    /// policies (anti-DoS, MANRS) and could trigger session shutdown
-    /// or peer-side complaints.
-    ///
-    /// The fix: pass the operator's declared iface (resolved to ifindex
-    /// at startup via `iface_to_ifindex`) directly to
-    /// `handle.neighbours().add(oif, ip)`. The kernel issues ARP only
-    /// on that iface, regardless of what the routing table says. If
-    /// the operator's iface and the kernel's view disagree, probes
-    /// are sent but no responses come back; the entries time out
-    /// harmlessly. ARP traffic CANNOT escape the operator-declared
-    /// iface's L2 broadcast domain.
-    async fn scavenge_local_prefix_arp(&mut self) {
-        // Snapshot the specs (filter to arp-scavenge enabled) AND
-        // resolve each spec's iface to ifindex up-front. If an iface
-        // doesn't resolve, we refuse the sweep entirely, that's
-        // safer than falling back to kernel-OIF behavior.
-        let specs: Vec<(LocalPrefixSpec, u32)> = self
-            .local_prefixes
-            .iter()
-            .filter(|s| s.arp_scavenge)
-            .filter(|s| {
-                // A sweep is hundreds of broadcast ARP requests; on an
-                // IX-mode interface every one is dropped upstream, so
-                // the sweep can only cost frames and switch counters.
-                let ix = self.ix_interfaces.contains(&s.iface);
-                if ix {
-                    warn!(
-                        iface = %s.iface,
-                        cidr = %format_args!("{}/{}", s.addr, s.prefix_len),
-                        "arp-scavenge on an ix-mode interface refused; its broadcasts are \
-                         dropped upstream and the snooper learns these neighbours instead"
-                    );
-                }
-                !ix
-            })
-            .filter_map(|s| match self.iface_to_ifindex.get(&s.iface).copied() {
-                Some(ifindex) => Some((s.clone(), ifindex)),
-                None => {
-                    warn!(
-                        iface = %s.iface,
-                        cidr = %format_args!("{}/{}", s.addr, s.prefix_len),
-                        "arp-scavenge: iface not resolvable to ifindex; refusing sweep \
-                         (will retry if iface comes up later via RTM_NEWLINK)"
-                    );
-                    None
-                }
-            })
-            .collect();
-        if specs.is_empty() {
-            return;
-        }
-        let mut total_probed = 0usize;
-        for (spec, oif) in specs {
-            // Belt-and-braces: the config parser rejects `arp-scavenge`
-            // on `local-prefix6`, so a v6 spec can never have the flag
-            // set and this is unreachable. It guards against a future
-            // caller constructing LocalPrefixSpec directly — sweeping a
-            // v6 prefix is not merely unsupported but unrepresentable
-            // (a /64 is 2^64 addresses).
-            let IpAddr::V4(net_v4) = spec.addr else {
-                warn!(
-                    iface = %spec.iface,
-                    cidr = %format_args!("{}/{}", spec.addr, spec.prefix_len),
-                    "arp-scavenge is IPv4-only and should have been rejected at config \
-                     parse; ignoring this spec"
-                );
+    /// Sweep only the operator's declared interface (#32, #34). A route
+    /// lookup could send hundreds of broadcasts onto a different bridge,
+    /// including an IX. Never put these on the ordinary resolve queue.
+    fn schedule_arp_sweeps(&mut self) {
+        for spec in self.local_prefixes.iter().filter(|s| s.arp_scavenge) {
+            let iface = &spec.iface;
+            if self.ix_interfaces.contains(iface) {
+                warn!(%iface, cidr = %format_args!("{}/{}", spec.addr, spec.prefix_len),
+                      "arp-scavenge on an ix-mode interface refused");
+                continue;
+            }
+            let Some(&ifindex) = self.iface_to_ifindex.get(iface) else {
+                warn!(%iface, cidr = %format_args!("{}/{}", spec.addr, spec.prefix_len),
+                      "arp-scavenge: iface not resolvable to ifindex; refusing sweep");
                 continue;
             };
-            let net_u32 = u32::from(net_v4);
-            let plen = spec.prefix_len;
-            // Number of host bits + the host range.
-            let host_bits = 32u8.saturating_sub(plen) as u32;
-            let host_count = if host_bits >= 32 {
-                u32::MAX
-            } else {
-                1u32 << host_bits
+            // Also enforce the parser's IPv4 /22 cap for direct callers.
+            let (IpAddr::V4(addr), len @ 22..=32) = (spec.addr, spec.prefix_len) else {
+                warn!(%iface, "arp-scavenge requires an IPv4 prefix of /22 or longer");
+                continue;
             };
-            // Mask off any host bits the operator left set in the
-            // declared CIDR, treat 192.0.2.5/24 as 192.0.2.0/24.
-            let mask: u32 = if plen == 0 {
-                0
-            } else {
-                (!0u32) << (32 - plen as u32)
-            };
-            let net_aligned = net_u32 & mask;
-            // Skip the network and broadcast addresses for /24 and shorter.
-            // For /32 (single host), probe just that. For /31, probe both.
-            let (start_host, end_host) = match plen {
-                32 => (0u32, 1u32),
-                31 => (0u32, 2u32),
-                _ => (1u32, host_count.saturating_sub(1)),
-            };
-            let mut probed = 0u32;
-            for offset in start_host..end_host {
-                let ip = Ipv4Addr::from(net_aligned + offset);
-                // v0.2.2: pass the operator's iface ifindex. ARP only
-                // goes out the iface the operator declared.
-                self.issue_arp_probe(IpAddr::V4(ip), oif).await;
-                probed += 1;
-                // Rate-limit at ~500 probes/sec (50 per 100ms). Without
-                // pacing, a /22 sweep (1024 hosts) issues 1024 ARP
-                // requests in milliseconds, saturates the kernel
-                // neighbour queue and triggers `Neighbour table
-                // overflow` warnings. 500/s is comfortably under the
-                // default `gc_thresh3` (1024) replenishment rate and
-                // matches typical NIC ARP-handling capacity.
-                if probed.is_multiple_of(50) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
-            total_probed += probed as usize;
-            info!(
-                cidr = %format_args!("{}/{}", spec.addr, spec.prefix_len),
-                iface = %spec.iface,
-                ifindex = oif,
-                probed,
-                "arp-scavenge sweep complete (scoped to operator-declared iface)"
-            );
+            let net = ipnet::Ipv4Net::new(addr, len).expect("validated prefix length");
+            self.arp_sweeps.push_back(ArpSweep {
+                iface: iface.clone(),
+                ifindex,
+                net,
+                // Align host bits, omit network and broadcast, keep both
+                // ends of a /31 and the single address of a /32.
+                hosts: net.hosts(),
+                probed: 0,
+            });
         }
-        info!(
-            total_probed,
-            "arp-scavenge total probes issued; live hosts will land in L3 ARP cache \
-             and trigger RTM_NEWNEIGH → /32 fast-path within seconds"
-        );
     }
 
-    /// One-shot ARP probe issued on a caller-specified iface (v0.2.2:
-    /// previously used kernel route lookup, which created the IX
-    /// broadcast-storm risk documented in `scavenge_local_prefix_arp`).
-    /// Over the request socket and bounded like every other request; a
-    /// probe that cannot be sent is skipped, as the sweep is best-effort.
+    fn next_arp_probe(&mut self, lookup: fn(&str) -> Option<u32>) -> Option<(IpAddr, u32)> {
+        let sweep = self.arp_sweeps.front_mut()?;
+        let iface = &sweep.iface;
+        let ifindex = sweep.ifindex;
+        let cidr = sweep.net;
+        let Some(ip) = sweep.hosts.next() else {
+            info!(%cidr, %iface, ifindex, probed = sweep.probed, "arp-scavenge sweep complete");
+            self.arp_sweeps.pop_front();
+            return None;
+        };
+        // A DELLINK or rename can still be queued, or lost in an
+        // overrun. Check the live name before using a saved index.
+        if lookup(iface) != Some(ifindex) {
+            warn!(%cidr, %iface, ifindex, "arp-scavenge cancelled: interface changed");
+            self.arp_sweeps.pop_front();
+            return None;
+        }
+        sweep.probed += 1;
+        Some((IpAddr::V4(ip), ifindex))
+    }
+
+    /// One best-effort, interface-scoped probe over the request socket,
+    /// bounded like every other request.
     async fn issue_arp_probe(&mut self, ip: IpAddr, oif: u32) {
         let Some(handle) = self.requester(Duration::ZERO).await else {
             self.probe_skipped(ip);
@@ -3784,6 +3736,231 @@ mod tests {
             r.iface_to_ifindex.insert((*name).to_string(), *idx);
         }
         r
+    }
+
+    fn scavenge(addr: &str, prefix_len: u8, iface: &str) -> LocalPrefixSpec {
+        LocalPrefixSpec {
+            addr: addr.parse().unwrap(),
+            prefix_len,
+            iface: iface.into(),
+            arp_scavenge: true,
+        }
+    }
+
+    fn subscribe_fake(
+        r: &mut NetlinkNeighborResolver,
+    ) -> futures::channel::mpsc::UnboundedSender<NetlinkMessage<RouteNetlinkMessage>> {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        r.subscription = Some(Subscription {
+            messages: rx.boxed(),
+            _task: AbortOnDrop(tokio::spawn(std::future::pending())),
+        });
+        r.incarnation += 1;
+        tx
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arp_sweeps_serve_warm_requests_and_notifications_during_both_prefixes() {
+        use crate::fib::programmer::recording_handle;
+        use tokio::time::{timeout, Instant};
+
+        let shutdown = CancellationToken::new();
+        let (r, mut events, handle) = NetlinkNeighborResolver::new(shutdown.clone());
+        let (prog, routes) = recording_handle();
+        let mut r = r
+            .with_local_prefixes(
+                vec![
+                    scavenge("192.0.2.5", 26, "lan"),
+                    scavenge("198.51.100.0", 26, "lan"),
+                ],
+                prog.clone(),
+            )
+            .with_fallback_default(
+                FallbackDefaultSpec {
+                    iface: "lan".into(),
+                    nexthop: Ipv4Addr::new(192, 0, 2, 1),
+                },
+                prog,
+            );
+        let packets = subscribe_fake(&mut r);
+        let seeded: IpAddr = "192.0.2.5".parse().unwrap();
+        let warm: IpAddr = "203.0.113.8".parse().unwrap();
+        r.iface_to_ifindex.insert("lan".into(), 42);
+        r.neigh_cache.insert(seeded, (42, [2, 0, 0, 0, 0, 5]));
+        r.neigh_cache.insert(warm, (9, [2, 0, 0, 0, 0, 8]));
+        let (tx, mut probes) = mpsc::unbounded_channel();
+        let serve = r.serve(
+            |_| Some(42),
+            async |r, ip, oif| {
+                assert_eq!(r.fallback_injected_on, Some(42));
+                tx.send((ip, oif, Instant::now())).unwrap();
+            },
+        );
+        let check = async {
+            assert!(
+                matches!(events.recv().await, Some(NeighEvent::Learned { ip, .. }) if ip == seeded)
+            );
+            let mut last = Instant::now();
+            // 62 + 62 targets. The second pause is after host 38 of
+            // the second prefix, not 50: the first used 12 slots.
+            for n in 0..124 {
+                let (ip, oif, at) = probes.recv().await.unwrap();
+                let net = if n < 62 { [192, 0, 2] } else { [198, 51, 100] };
+                let host = Ipv4Addr::new(net[0], net[1], net[2], n % 62 + 1);
+                assert_eq!((ip, oif), (IpAddr::V4(host), 42));
+                if n == 50 || n == 100 {
+                    assert!(at.duration_since(last) >= Duration::from_millis(100));
+                }
+                last = at;
+                if n != 49 && n != 99 {
+                    continue;
+                }
+                // While the sweep is paced, learn a responding host
+                // and answer a cache hit on an unrelated interface.
+                assert!(handle.request_resolve(warm));
+                let reply = msg_with(
+                    NeighbourState::Reachable,
+                    vec![
+                        NeighbourAttribute::Destination(NeighbourAddress::Inet(host)),
+                        NeighbourAttribute::LinkLayerAddress(vec![2, 0, 0, 0, 0, n]),
+                    ],
+                );
+                packets
+                    .unbounded_send(RouteNetlinkMessage::NewNeighbour(reply).into())
+                    .unwrap();
+                let mut expected = HashSet::from([(warm, 9), (ip, 42)]);
+                for _ in 0..2 {
+                    let Some(NeighEvent::Learned { ip, ifindex, .. }) = events.recv().await else {
+                        panic!("expected Learned")
+                    };
+                    assert!(expected.remove(&(ip, ifindex)));
+                }
+                assert_eq!(Instant::now(), at, "neither event needs a pacing tick");
+            }
+            shutdown.cancel();
+        };
+        timeout(Duration::from_secs(1), async {
+            let (result, ()) = tokio::join!(serve, check);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(probes.is_empty());
+        assert!(matches!(routes.events().as_slice(), [
+            RouteEvent::Add { prefix, .. },
+            RouteEvent::Add { prefix: IpPrefix::V4 { prefix_len: 0, .. }, .. },
+            RouteEvent::Add { prefix: a, .. },
+            RouteEvent::Add { prefix: b, .. },
+        ] if *prefix == host_prefix(seeded)
+            && *a == host_prefix("192.0.2.50".parse().unwrap())
+            && *b == host_prefix("198.51.100.38".parse().unwrap())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arp_sweeps_stop_with_the_incarnation_and_never_replay() {
+        let mut r = resolver_with(vec![scavenge("192.0.2.0", 24, "lan")], &[("lan", 42)]);
+        let (prog, _log) = crate::fib::programmer::recording_handle();
+        r.prog_handle = Some(prog);
+        let _packets = subscribe_fake(&mut r);
+        let mut probes = 0;
+        // Drop the incarnation during its first pause, as the
+        // supervisor can at any await.
+        let run = r.serve(|_| Some(42), async |_, _, _| probes += 1);
+        assert!(tokio::time::timeout(Duration::from_millis(25), run)
+            .await
+            .is_err());
+        assert_eq!(probes, 50);
+        r.retire_incarnation();
+        let _fresh = subscribe_fake(&mut r);
+        let shutdown = r.shutdown.clone();
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shutdown.cancel();
+        };
+        let run = r.serve(|_| Some(42), async |_, _, _| panic!("stale probe"));
+        let (result, ()) = tokio::join!(run, stop);
+        result.unwrap();
+        assert!(r.arp_sweeps.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arp_sweeps_stop_on_shutdown_even_with_budget_left() {
+        let mut r = resolver_with(vec![scavenge("192.0.2.0", 24, "lan")], &[("lan", 42)]);
+        r.prog_handle = Some(crate::fib::programmer::recording_handle().0);
+        let _packets = subscribe_fake(&mut r);
+        let mut probes = 0;
+        r.serve(
+            |_| Some(42),
+            async |r, _, _| {
+                probes += 1;
+                r.shutdown.cancel();
+            },
+        )
+        .await
+        .unwrap();
+        r.retire_incarnation();
+        assert_eq!(probes, 1);
+        assert!(r.arp_sweeps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn arp_sweeps_keep_only_eligible_hosts_on_the_original_link() {
+        let mut disabled = scavenge("192.0.2.1", 32, "lan");
+        disabled.arp_scavenge = false;
+        let mut r = resolver_with(
+            vec![
+                disabled,
+                scavenge("192.0.2.1", 32, "ix"),
+                scavenge("192.0.2.2", 32, "absent"),
+                scavenge("2001:db8::", 64, "lan"),
+                scavenge("192.0.2.0", 21, "lan"),
+                scavenge("192.0.2.5", 31, "lan"),
+                scavenge("192.0.2.6", 32, "other"),
+                scavenge("192.0.2.7", 32, "old"),
+                scavenge("192.0.2.8", 32, "lan"),
+                scavenge("192.0.2.9", 32, "other"),
+            ],
+            &[("lan", 42), ("ix", 43), ("other", 44), ("old", 45)],
+        )
+        .with_ix_interfaces(vec!["ix".into()]);
+        r.schedule_arp_sweeps();
+        assert_eq!(r.arp_sweeps.len(), 5);
+        assert_eq!(
+            r.next_arp_probe(|_| Some(42)),
+            Some(("192.0.2.4".parse().unwrap(), 42))
+        );
+        r.on_link(LinkObs {
+            ifindex: 42,
+            name: Some("lan".into()),
+            mac: None,
+        })
+        .await;
+        assert_eq!(
+            r.next_arp_probe(|_| Some(42)),
+            Some(("192.0.2.5".parse().unwrap(), 42))
+        );
+        r.on_link_gone(42).await;
+        r.on_link(LinkObs {
+            ifindex: 42,
+            name: Some("lan".into()),
+            mac: None,
+        })
+        .await;
+        r.on_link(LinkObs {
+            ifindex: 45,
+            name: Some("renamed".into()),
+            mac: None,
+        })
+        .await;
+        assert_eq!(r.arp_sweeps.len(), 2);
+        assert_eq!(
+            r.next_arp_probe(|_| Some(44)),
+            Some(("192.0.2.6".parse().unwrap(), 44))
+        );
+        assert!(r.next_arp_probe(|_| Some(44)).is_none()); // /32 complete
+                                                           // The live index can change before we read the notification.
+        assert!(r.next_arp_probe(|_| Some(99)).is_none());
+        assert!(r.arp_sweeps.is_empty());
     }
 
     #[test]

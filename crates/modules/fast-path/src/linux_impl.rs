@@ -968,7 +968,17 @@ pub fn integrity_authority_from_cfg(
         .unwrap_or(packetframe_common::config::IntegrityAuthoritySpec::Birdc { path: None })
 }
 
+/// Callers with only the fast-path section cannot rule out a sampler
+/// reader. Keep the full ring unless the loader knows the module set.
 pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveState> {
+    load_with_flow_export(cfg, ctx, true)
+}
+
+pub fn load_with_flow_export(
+    cfg: &ModuleConfig<'_>,
+    ctx: &LoaderCtx<'_>,
+    flow_export_configured: bool,
+) -> ModuleResult<ActiveState> {
     if !FAST_PATH_BPF_AVAILABLE {
         return Err(ModuleError::other(
             MODULE_NAME,
@@ -1000,14 +1010,22 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
     pin::ensure_dirs(ctx.bpffs_root)
         .map_err(|e| ModuleError::other(MODULE_NAME, format!("create bpffs pin dirs: {e}")))?;
 
-    // aya doesn't expose an `Ebpf::load_with_options` that'd let us
-    // skip BTF lookup; on the reference EFG (§2.2) BTF is absent but
-    // aya handles that path internally. Use an aligned copy, the
-    // embedded `include_bytes!` slice is 1-byte-aligned which the
-    // object crate's ELF parser rejects.
-    let bytes = aligned_bpf_copy();
-    let mut ebpf = Ebpf::load(&bytes)
-        .map_err(|e| ModuleError::other(MODULE_NAME, format!("aya::Ebpf::load failed: {e}")))?;
+    // Keep every map and pin, shrinking only what cannot be enabled
+    // before a restart. Compare and packetframe-fib can both turn on
+    // fib-cache at reload, even if it starts off.
+    let mut loader = aya::EbpfLoader::new();
+    if forwarding_mode_from_cfg(cfg) == packetframe_common::config::ForwardingMode::KernelFib {
+        loader.set_max_entries("FIB_CACHE_V4", 1);
+        loader.set_max_entries("FIB_CACHE_V6", 1);
+    }
+    if !flow_export_configured {
+        // Aya rounds a positive ring size up to a power-of-two number
+        // of host pages, so one byte requests exactly one page.
+        loader.set_max_entries("SAMPLES", 1);
+    }
+    let mut ebpf = loader.load(&aligned_bpf_copy()).map_err(|e| {
+        ModuleError::other(MODULE_NAME, format!("aya::EbpfLoader::load failed: {e}"))
+    })?;
 
     populate_cfg(&mut ebpf, cfg)?;
     populate_allowlists(&mut ebpf, cfg)?;
@@ -1566,15 +1584,7 @@ fn populate_cfg(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult<()> {
 
     // Option F forwarding-mode → CFG flag bits 3-4. See
     // fib_flags_from_forwarding_mode for the mapping.
-    let forwarding = mcfg
-        .section
-        .directives
-        .iter()
-        .find_map(|d| match d {
-            ModuleDirective::ForwardingMode(m) => Some(*m),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let forwarding = forwarding_mode_from_cfg(mcfg);
     let fib_flags = fib_flags_from_forwarding_mode(forwarding);
 
     // Global mss-clamp value from `mss-clamp <mtu>` (no prefix, no
@@ -1684,7 +1694,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
             ModuleError::other(MODULE_NAME, format!("ALLOW_V4 LpmTrie::try_from: {e}"))
         })?;
         for p in &v4_prefixes {
-            let key = LpmKey::new(u32::from(p.prefix_len), p.addr.octets());
+            let key = LpmKey::new(u32::from(p.prefix_len), p.network().octets());
             trie.insert(&key, 1u8, 0).map_err(|e| {
                 ModuleError::other(
                     MODULE_NAME,
@@ -1702,7 +1712,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
             ModuleError::other(MODULE_NAME, format!("ALLOW_V6 LpmTrie::try_from: {e}"))
         })?;
         for p in &v6_prefixes {
-            let key = LpmKey::new(u32::from(p.prefix_len), p.addr.octets());
+            let key = LpmKey::new(u32::from(p.prefix_len), p.network().octets());
             trie.insert(&key, 1u8, 0).map_err(|e| {
                 ModuleError::other(
                     MODULE_NAME,
@@ -1712,6 +1722,7 @@ fn populate_allowlists(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult
         }
     }
 
+    crate::reconcile::publish_allowlists(ebpf)?;
     info!(
         v4_count = v4_prefixes.len(),
         v6_count = v6_prefixes.len(),
@@ -2140,7 +2151,7 @@ pub fn attach(
     // reports pre-v6.8.
     let attach_dirs = rvu_nicpf_version_gate(attach_dirs, cfg)?;
 
-    // Attach each interface with trial-attach per §2.3: Auto → try
+    // Attach each XDP interface per §2.3: Auto → try
     // native first, fall back to generic on error; explicit Native or
     // Generic uses the requested mode directly (no fallback). Each
     // attach tries to pin its link under
@@ -2228,8 +2239,9 @@ pub fn attach(
     for (iface, mode, ifindex) in xdp_dirs.iter() {
         let master = settle_before_attach(&pacer, iface);
         let carrier_before = crate::attach_pace::carrier_changes(iface);
-        let (effective_mode, link) =
-            try_attach_with_fallback(prog, *ifindex, iface, *mode, &state.bpffs_root)?;
+        let (effective_mode, link) = try_attach_with_fallback(iface, *mode, |flags, label| {
+            attach_and_pin(prog, *ifindex, iface, flags, &state.bpffs_root, label)
+        })?;
         // A native attach reconfigures the driver, and its link may drop
         // after the attach returns; a generic one disturbed it only if the
         // counter moved.
@@ -3411,20 +3423,13 @@ pub fn tc_detach_from_state_dir(state_dir: &Path) -> ModuleResult<usize> {
     ))
 }
 
-/// §2.3: per-interface trial-attach. `Native` and `Generic` are explicit
-/// (no fallback); `Auto` tries native first, falls back to generic on
-/// any error. The spec calls out that `bpftool feature probe` is
-/// unreliable, we find out what works by actually trying. Each
-/// successful attach immediately pins its link under
-/// `<bpffs-root>/fast-path/links/<iface>` so the kernel attach
-/// survives process exit (§8.5).
-fn try_attach_with_fallback(
-    prog: &mut Xdp,
-    ifindex: u32,
+/// §2.3: each attempt attaches and pins the real link. Only Auto can
+/// retry, and only after the native attempt fails.
+fn try_attach_with_fallback<L>(
     iface: &str,
     mode: AttachMode,
-    bpffs_root: &Path,
-) -> ModuleResult<(AttachMode, LinkHandle)> {
+    mut attach: impl FnMut(XdpFlags, &'static str) -> ModuleResult<L>,
+) -> ModuleResult<(AttachMode, L)> {
     match mode {
         // tc attaches are partitioned out before the XDP loop and go
         // through `tc_attach_iface`; reaching here is a caller bug.
@@ -3432,49 +3437,25 @@ fn try_attach_with_fallback(
             MODULE_NAME,
             format!("internal: tc attach for `{iface}` routed to the XDP attach path"),
         )),
-        AttachMode::Native => attach_and_pin(
-            prog,
-            ifindex,
-            iface,
-            XdpFlags::DRV_MODE,
-            bpffs_root,
-            "native",
-        )
-        .map(|p| (AttachMode::Native, p)),
-        AttachMode::Generic => attach_and_pin(
-            prog,
-            ifindex,
-            iface,
-            XdpFlags::SKB_MODE,
-            bpffs_root,
-            "generic",
-        )
-        .map(|p| (AttachMode::Generic, p)),
-        AttachMode::Auto => {
-            match attach_and_pin(
-                prog,
-                ifindex,
-                iface,
-                XdpFlags::DRV_MODE,
-                bpffs_root,
-                "native",
-            ) {
-                Ok(p) => Ok((AttachMode::Native, p)),
-                Err(native_err) => {
-                    warn!(iface, %native_err, "native XDP attach failed; falling back to generic");
-                    attach_and_pin(prog, ifindex, iface, XdpFlags::SKB_MODE, bpffs_root, "generic")
-                        .map(|p| (AttachMode::Generic, p))
-                        .map_err(|generic_err| {
-                            ModuleError::other(
-                                MODULE_NAME,
-                                format!(
-                                    "auto XDP attach to {iface}: native failed ({native_err}), generic failed ({generic_err})"
-                                ),
-                            )
-                        })
-                }
+        AttachMode::Native => attach(XdpFlags::DRV_MODE, "native").map(|p| (mode, p)),
+        AttachMode::Generic => attach(XdpFlags::SKB_MODE, "generic").map(|p| (mode, p)),
+        AttachMode::Auto => match attach(XdpFlags::DRV_MODE, "native") {
+            Ok(p) => Ok((AttachMode::Native, p)),
+            Err(native_err) => {
+                warn!(iface, %native_err, "native XDP attach failed; falling back to generic");
+                attach(XdpFlags::SKB_MODE, "generic")
+                    .map(|p| (AttachMode::Generic, p))
+                    .map_err(|generic_err| {
+                        ModuleError::other(
+                            MODULE_NAME,
+                            format!(
+                                "auto XDP attach to {iface}: native failed ({native_err}), \
+                                 generic failed ({generic_err})"
+                            ),
+                        )
+                    })
             }
-        }
+        },
     }
 }
 
@@ -4016,12 +3997,11 @@ fn name_of(ifindex: u32) -> std::io::Result<Option<String>> {
     Ok(Some(name.to_string_lossy().into_owned()))
 }
 
-/// Per-interface native-XDP trial-attach probe for the feasibility
-/// report (§2.3). Loads a minimal no-op XDP program and tries to
-/// attach it to each interface in native mode, reporting per-interface
-/// verdict. The no-op program is the `fast_path` program itself
-/// any attached program's load/attach path is the same.
+/// Advisory XDP probe for `feasibility --config` (§2.3). Each call loads
+/// the full object and its maps, verifies `fast_path` and immediately
+/// detaches a successful link. Even a brief attach can disturb carrier.
 pub fn trial_attach_native(iface: &str) -> TrialResult {
+    debug!(iface, "starting XDP trial attach");
     if !FAST_PATH_BPF_AVAILABLE {
         return TrialResult::NoBpfBinary;
     }
@@ -4460,6 +4440,68 @@ pub fn bpffs_pin_root(state: &ActiveState) -> PathBuf {
 #[allow(dead_code)]
 pub fn state_dir(state: &ActiveState) -> &Path {
     &state.state_dir
+}
+
+#[cfg(test)]
+mod attach_mode_tests {
+    use super::*;
+    use AttachMode::{Auto, Generic, Native, Tc};
+
+    #[test]
+    fn first_success_is_the_effective_mode() {
+        for (requested, effective, flags) in [
+            (Generic, Generic, XdpFlags::SKB_MODE),
+            (Native, Native, XdpFlags::DRV_MODE),
+            (Auto, Native, XdpFlags::DRV_MODE),
+        ] {
+            let mut calls = Vec::new();
+            let (mode, _) = try_attach_with_fallback("port0", requested, |flag, _| {
+                calls.push(flag.bits());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(mode, effective);
+            assert_eq!(calls, [flags.bits()]);
+        }
+    }
+
+    #[test]
+    fn only_auto_retries_and_reports_both_failures() {
+        for (mode, expected) in [
+            (Generic, &["generic"][..]),
+            (Native, &["native"][..]),
+            (Auto, &["native", "generic"][..]),
+            (Tc, &[][..]),
+        ] {
+            let mut calls = Vec::new();
+            let err = try_attach_with_fallback::<()>("port0", mode, |_, label| {
+                calls.push(label);
+                Err(ModuleError::other(MODULE_NAME, format!("{label} rejected")))
+            })
+            .unwrap_err();
+            assert_eq!(calls, expected);
+            for label in expected {
+                assert!(err.to_string().contains(&format!("{label} rejected")));
+            }
+        }
+    }
+
+    #[test]
+    fn auto_keeps_the_generic_link_when_native_fails() {
+        let mut calls = Vec::new();
+        let result = try_attach_with_fallback("port0", Auto, |flag, _| {
+            calls.push(flag.bits());
+            if flag.contains(XdpFlags::DRV_MODE) {
+                return Err(ModuleError::other(MODULE_NAME, "native rejected"));
+            }
+            Ok("generic link")
+        });
+        assert_eq!(result.unwrap(), (Generic, "generic link"));
+        assert_eq!(
+            calls,
+            [XdpFlags::DRV_MODE.bits(), XdpFlags::SKB_MODE.bits()]
+        );
+    }
 }
 
 #[cfg(test)]
