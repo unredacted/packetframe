@@ -171,16 +171,85 @@ fn record_path(state_dir: &Path) -> PathBuf {
     state_dir.join(RECORD_FILE)
 }
 
-/// Load the record. `Ok(empty)` when there is none.
+/// The most the record may hold: a few ports' tables of at most
+/// [`MAX_TABLE`] entries each, with room to spare. A larger file is
+/// refused unread.
+pub const MAX_RECORD_BYTES: u64 = 4 << 20;
+
+/// The longest RSS indirection table a record may name. otx2's is 256;
+/// the kernel's interface allows more, never this many.
+pub const MAX_TABLE: usize = 1 << 16;
+
+/// Read the record's bytes. On Linux only a file this process can vouch
+/// for: owned by its euid in a directory only it can write, up to `/`,
+/// and at most [`MAX_RECORD_BYTES`]
+/// ([`packetframe_common::statefile::read_owned_no_follow`]). Rejecting
+/// symlinks is not enough for this record: root writes the `prior`
+/// table it holds to a port with `SIOCETHTOOL`, so an account that can
+/// create files in `state-dir` must not be able to choose that table.
+#[cfg(target_os = "linux")]
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    packetframe_common::statefile::read_owned_no_follow(path, MAX_RECORD_BYTES)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    crate::kernel_path::read_record(path).map_err(|e| e.to_string())
+}
+
+/// Whether `iface` is a name a kernel interface could have.
+fn plausible_iface(iface: &str) -> bool {
+    !iface.is_empty()
+        && iface.len() < 16
+        && iface != "."
+        && iface != ".."
+        && !iface
+            .bytes()
+            .any(|b| b == b'/' || b == 0 || b.is_ascii_whitespace())
+}
+
+/// The record's own consistency, checked at load: anything that fails is
+/// not a record this module wrote, and nothing is done from it.
+fn check_record(rec: &AvoidRecord) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("{}: {why}", rec.iface));
+    if !plausible_iface(&rec.iface) {
+        return Err(format!("{:?} is not an interface name", rec.iface));
+    }
+    if rec.queues.is_empty() || rec.queues.windows(2).any(|w| w[0] >= w[1]) {
+        return bad("its queues are empty or not strictly ascending");
+    }
+    if rec.prior.is_empty() || rec.prior.len() > MAX_TABLE || rec.written.len() != rec.prior.len() {
+        return bad("its tables are empty, too long, or of different lengths");
+    }
+    let mut seen = Vec::new();
+    for (q, _) in &rec.drop_pkts {
+        if !rec.queues.contains(q) || seen.contains(q) {
+            return bad("its drop counts name a queue twice or one it does not avoid");
+        }
+        seen.push(*q);
+    }
+    Ok(())
+}
+
+/// Load the record. `Ok(empty)` when there is none; `Err` for one that
+/// cannot be read, is not this process's own, or is not consistent.
 pub fn load(state_dir: &Path) -> Result<AvoidFile, String> {
     let path = record_path(state_dir);
-    match crate::kernel_path::read_record(&path) {
-        Ok(None) => Ok(AvoidFile::default()),
-        Ok(Some(raw)) => {
-            serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+    let raw = match read_file(&path) {
+        Ok(None) => return Ok(AvoidFile::default()),
+        Ok(Some(raw)) => raw,
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let file: AvoidFile =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    for (k, rec) in file.ports.iter().enumerate() {
+        check_record(rec).map_err(|e| format!("{}: {e}", path.display()))?;
+        if file.ports[..k].iter().any(|r| r.iface == rec.iface) {
+            return Err(format!("{}: {} is named twice", path.display(), rec.iface));
         }
-        Err(e) => Err(format!("read {}: {e}", path.display())),
     }
+    Ok(file)
 }
 
 /// Save the record, or remove it when it holds nothing.
@@ -228,10 +297,15 @@ pub fn avoid_table(prior: &[u32], dead: &[u32]) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// Put one record's prior table back, if the port still holds ours.
+/// Put one record's prior table back, if the port still holds ours and
+/// the prior fits the port as it is: as long as its table, and naming
+/// only queues it has. Anything else writes nothing.
 pub fn restore_one(io: &dyn RssIo, rec: &AvoidRecord) -> Restore {
     match io.get_indir(&rec.iface) {
-        Ok(now) if now.table == rec.written => {}
+        Ok(now)
+            if now.table == rec.written
+                && rec.prior.len() == now.table.len()
+                && rec.prior.iter().all(|q| *q < now.rings) => {}
         _ => return Restore::Moved,
     }
     let to = (!rec.prior_default).then_some(rec.prior.as_slice());
@@ -818,7 +892,19 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pf-rss-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        // Closed whatever the umask: on Linux the record is read only
+        // from a directory no other account can write.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
         d
+    }
+
+    /// Write `json` as the record, owner-only like the real writer.
+    fn plant(d: &Path, json: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(d.join(RECORD_FILE), json).unwrap();
+        std::fs::set_permissions(d.join(RECORD_FILE), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
     }
 
     fn avoid(d: &Path, fake: &Fake) -> RssAvoid {
@@ -1108,6 +1194,105 @@ mod tests {
         assert!(e.contains("unreadable"), "{e}");
         assert!(fake.0.borrow().writes.is_empty());
         assert_eq!(std::fs::read(d.join(RECORD_FILE)).unwrap(), b"{not json");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A record that is not one this module could have written is
+    /// refused whole: the daemon changes nothing from it, and detach
+    /// writes nothing from it.
+    #[test]
+    fn records_that_are_not_ours_are_refused_whole() {
+        let good = r#"{"iface":"eth4","queues":[11],"prior":[0,1],"prior_default":false,"written":[0,0],"drop_pkts":[[11,5]],"since":0}"#;
+        let cases = [
+            (
+                "not an interface",
+                good.replace(r#""eth4""#, r#""../eth4""#),
+            ),
+            (
+                "empty queues",
+                good.replace(r#""queues":[11]"#, r#""queues":[]"#),
+            ),
+            (
+                "unsorted queues",
+                good.replace(r#""queues":[11]"#, r#""queues":[13,11]"#),
+            ),
+            (
+                "short table",
+                good.replace(r#""written":[0,0]"#, r#""written":[0]"#),
+            ),
+            (
+                "foreign baseline",
+                good.replace(r#"[[11,5]]"#, r#"[[12,5]]"#),
+            ),
+            ("twice", format!("{good},{good}")),
+        ];
+        for (what, port) in cases {
+            let d = dir("forged");
+            plant(&d, &format!(r#"{{"boot_id":"boot-a","ports":[{port}]}}"#));
+            assert!(load(&d).is_err(), "{what}");
+            let fake = Fake::new(2, 2);
+            fake.0.borrow_mut().table = vec![0, 0];
+            let mut a = avoid(&d, &fake);
+            assert!(a.avoided().is_empty(), "{what}");
+            let counts = RefCell::new(vec![(11, 0)]);
+            assert!(
+                a.apply("eth4", &[1], &mut drops(&counts)).is_err(),
+                "{what}"
+            );
+            let mut read = |_: &str, qs: &[u32]| drops(&counts)(qs);
+            assert!(
+                restore_recorded(&d, &fake, "boot-a", &mut read).is_err(),
+                "{what}"
+            );
+            assert!(fake.0.borrow().writes.is_empty(), "{what}");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        // The well-formed one loads.
+        let d = dir("forged-ok");
+        plant(&d, &format!(r#"{{"boot_id":"boot-a","ports":[{good}]}}"#));
+        assert_eq!(load(&d).unwrap().ports.len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A prior that does not fit the port as it is now (another length,
+    /// or a queue the port no longer has) is never written.
+    #[test]
+    fn a_prior_that_does_not_fit_the_port_is_never_written() {
+        let d = dir("fit");
+        let fake = Fake::new(18, 64);
+        let mut a = avoid(&d, &fake);
+        let counts = RefCell::new(vec![(11, 500)]);
+        a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
+        let writes = fake.0.borrow().writes.len();
+        fake.0.borrow_mut().rings = 8;
+        *counts.borrow_mut() = vec![(11, 0)];
+        assert_eq!(a.check("eth4", &mut drops(&counts)), Check::Moved(vec![11]));
+        assert_eq!(fake.0.borrow().writes.len(), writes);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// On Linux the record is read only if no other account could have
+    /// written it: one others can write is refused, and nothing is
+    /// written from it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_record_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("foreign");
+        let fake = Fake::new(18, 64);
+        let mut a = avoid(&d, &fake);
+        let counts = RefCell::new(vec![(11, 500)]);
+        a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
+        drop(a);
+        let writes = fake.0.borrow().writes.len();
+        std::fs::set_permissions(d.join(RECORD_FILE), std::fs::Permissions::from_mode(0o666))
+            .unwrap();
+        let mut read = |_: &str, qs: &[u32]| drops(&counts)(qs);
+        let e = restore_recorded(&d, &fake, "boot-a", &mut read).unwrap_err();
+        assert!(e.contains("writable by group or others"), "{e}");
+        let b = avoid(&d, &fake);
+        assert!(b.avoided().is_empty());
+        assert_eq!(fake.0.borrow().writes.len(), writes);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

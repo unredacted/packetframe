@@ -6186,7 +6186,14 @@ RSS spreads flows over; nothing restarts and nothing drops.
   and each queue's NIC drop count after the write. It is written before
   the table is; a write that fails leaves it as it was. It outlives the
   daemon: the next daemon, after a `--keep-vpp` or a fresh start, takes
-  the workaround over and keeps showing it.
+  the workaround over and keeps showing it. Because root writes the
+  `prior` table back to the port, the file is read only if this process
+  could have written it: owned by the daemon's user, not writable by
+  group or others, in a directory (and ancestors) no other account can
+  write, at most 4 MiB, and consistent with itself (an interface name,
+  ascending queues, tables of one length). Anything else is refused
+  whole: the module changes no table until it is fixed, and `detach`
+  says why. A table is put back only if it fits the port as it is now.
 - **Shown until repaired.** The row reads `KERNEL QUEUES WORKED AROUND:
   <port> rx queues <n>, <m> dead, worked around (out of RSS); port needs
   re-open`, Degraded, and overall Degraded. It does not go Healthy when
