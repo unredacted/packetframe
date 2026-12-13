@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.16] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
+
 ## [0.6.15] - 2026-12-13
 
 A release about NIC queues that stop passing traffic while everything else looks healthy. A steered VPP's port queues are now watched all the time, not only when a VPP is new, and a queue that stops draining gets VPP replaced, with its state written down first. A kernel receive queue that the NIC drops everything at is found, and taken out of the port's RSS spread until the port is re-opened. And a fresh VPP's attach no longer interleaves the kernel PF's own mailbox messages with VPP's port setup, which shared one NIC mailbox at the worst moment. Configs, route ledgers and the route-ledger replica format carry over unchanged.
