@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.6.15] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- A route-ledger seed waiting for CPU can move to a quieter CPU within its existing control-plane placement. `route_ledger_seeded` reports chunk duration, CPU time and runnable wait where available, and how many times the seed moved. [#500](https://github.com/unredacted/packetframe/pull/500)
+
 ## [0.6.14] - 2026-12-08
 
 A point release on 0.6.13 for HA route-ledger replicas. A primary no longer pushes its table to the standby while its route source is still delivering it, so a restart under a full table cannot replace the standby's whole attested replica with the part loaded so far. Configs, route ledgers and the replica format carry over unchanged, and a 0.6.13 standby accepts a 0.6.14 primary's pushes and the other way round.
