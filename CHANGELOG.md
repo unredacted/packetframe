@@ -38,6 +38,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 
+**vpp-offload**
+
+- PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
+
 ## [0.6.15] - 2026-12-13
 
 A release about NIC queues that stop passing traffic while everything else looks healthy. A steered VPP's port queues are now watched all the time, not only when a VPP is new, and a queue that stops draining gets VPP replaced, with its state written down first. A kernel receive queue that the NIC drops everything at is found, and taken out of the port's RSS spread until the port is re-opened. And a fresh VPP's attach no longer interleaves the kernel PF's own mailbox messages with VPP's port setup, which shared one NIC mailbox at the worst moment. Configs, route ledgers and the route-ledger replica format carry over unchanged.
