@@ -2971,6 +2971,13 @@ impl Runtime {
         self.core.borrow_mut().inbound_first = on;
     }
 
+    /// `dead-queue-avoid on|off`: whether a steered port's dead kernel
+    /// receive queues are taken out of its RSS spread
+    /// ([`crate::rss_avoid`]). Read at attach.
+    pub fn dead_queue_avoid(&self, on: bool) {
+        self.core.borrow_mut().kernel_watch.avoid = on;
+    }
+
     /// Attach the feed session-liveness handle. The small-table
     /// release consults it, because no mirror-side count can
     /// distinguish a loaded small table from the husk a dead session
@@ -3883,9 +3890,11 @@ impl Runtime {
             unresolvable_accepts_unmatched_v6: c.engine.unresolvable_accepts_unmatched(),
             null_drops: c.engine.null_drops(),
             neighbour_counters: c.engine.neighbour_counters(),
-            kernel_path: c
-                .kernel_watch
-                .report(&c.steering.keep_forms(), &c.kernel_path.queue0_irqs()),
+            kernel_path: c.kernel_watch.report(
+                &c.steering.keep_forms(),
+                &c.kernel_path.queue0_irqs(),
+                &c.kernel_path.avoided(),
+            ),
             queues_stuck: c
                 .queue_watch
                 .stuck()
@@ -4498,6 +4507,19 @@ impl Core {
             .map(|p| p.iface.clone())
             .collect();
         self.kernel_path.reconcile_queue0(&want, &hold);
+        // An RSS table changed for a port's dead queues goes back when the
+        // port stops being steered (the teardown's unsteer included): no
+        // daemon would be watching it for the re-open that repairs them.
+        let mut steered: Vec<String> = self
+            .steering
+            .installed()
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        steered.extend(hold);
+        steered.sort();
+        steered.dedup();
+        self.kernel_path.release_avoided(&steered);
     }
 
     /// Point steering at a new target, and invalidate the cached audit.

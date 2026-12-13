@@ -3491,6 +3491,23 @@ fn restore_queue0_irqs(state_dir: &Path) {
     }
 }
 
+/// Put back every RSS table the daemon changed to take a port's dead
+/// receive queues out of its spread (`packetframe_vpp_offload::rss_avoid`),
+/// while the table is still the one it wrote. A leftover is reported with
+/// the command that does it by hand, never a reason to refuse the rest of
+/// the teardown.
+#[cfg(feature = "vpp-offload")]
+fn restore_rss_avoids(state_dir: &Path) {
+    use packetframe_vpp_offload::kernel_path::current_boot_id;
+    use packetframe_vpp_offload::rss_avoid::restore_recorded;
+    let io = packetframe_common::ethtool::SiocEthtool;
+    match restore_recorded(state_dir, &io, &current_boot_id()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(restored = n, "vpp-offload: RSS tables put back"),
+        Err(e) => tracing::warn!(error = %e, "vpp-offload: RSS tables left changed"),
+    }
+}
+
 /// Unmount the VPP sampler's tmpfs if PacketFrame's record and marker say
 /// it is PacketFrame's (`packetframe_vpp_offload::sampler`).
 #[cfg(feature = "vpp-offload")]
@@ -3527,8 +3544,10 @@ fn detach_vpp_offload_with(
         // record (a teardown that released the VFs and could not remove
         // the veth), and this command is the remedy the daemon names for
         // exactly that. No VPP to kill first: there is no record of one.
-        // A queue-0 IRQ placement whose restore failed outlives it too.
+        // A queue-0 IRQ placement whose restore failed outlives it too,
+        // and so does an RSS table changed for dead queues.
         restore_queue0_irqs(state_dir);
+        restore_rss_avoids(state_dir);
         // And a core fence a daemon died holding, which needs no VPP.
         packetframe_vpp_offload::fence::release_stale_live(state_dir);
         // So can the sampler's tmpfs, when a teardown released everything
@@ -3618,8 +3637,10 @@ fn detach_vpp_offload_with(
         tracing::info!("vpp-offload: MCAM steering rules removed");
     }
     // No keep rule is left to pin traffic to queue 0, so any queue-0 IRQ
-    // the daemon placed for one goes back to what it was.
+    // the daemon placed for one goes back to what it was. So does an RSS
+    // table it changed to keep flows off dead receive queues.
     restore_queue0_irqs(state_dir);
+    restore_rss_avoids(state_dir);
     // The rest of the box gets VPP's cores back if a daemon died while its
     // fresh VPP loaded (`packetframe_vpp_offload::fence`).
     packetframe_vpp_offload::fence::release_stale_live(state_dir);

@@ -41,7 +41,10 @@
 //! there was lost, so about one host in nine lost its IPv6 gateway, and
 //! the port's drops (about 30 a second) stayed under
 //! [`DROPS_DEGRADED_PER_SEC`]. Nothing said so for six days. A fresh VPP
-//! does not touch the kernel's queues; re-opening the port does.
+//! does not touch the kernel's queues; re-opening the port does. Until
+//! then PacketFrame takes the dead queues out of the port's RSS spread
+//! itself (`dead-queue-avoid`, [`crate::rss_avoid`]), and puts the table
+//! back once the port has been re-opened.
 //!
 //! ## Unlike the attach-time IRQ moves
 //!
@@ -116,8 +119,13 @@ pub const DEAD_QUEUE_PERSIST: Duration = Duration::from_secs(60);
 /// A dead queue with no fresh evidence for this long stops being
 /// reported: an operator took it out of RSS (the runbook's workaround),
 /// or the flows that hashed to it ended. Taking frames again clears it
-/// at once.
+/// at once. A queue PacketFrame took out of RSS itself stays reported
+/// through its record ([`crate::rss_avoid`]), not this.
 pub const DEAD_EVIDENCE_TTL: Duration = Duration::from_secs(600);
+
+/// After PacketFrame fails to take a port's dead queues out of RSS, it
+/// tries again this long after, or at once when the dead set changes.
+pub const AVOID_RETRY_EVERY: Duration = Duration::from_secs(600);
 
 /// The counters one port's driver exports for its kernel receive path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -295,13 +303,53 @@ pub struct PortReport {
     /// Queues that took nothing while the port dropped, and why the NIC
     /// could not be asked whether they are the ones dropping.
     pub dead_unconfirmed: Option<String>,
+    /// The queues PacketFrame took out of this port's RSS spread
+    /// ([`crate::rss_avoid`]), from its record: held until the port is
+    /// re-opened, whatever the evidence says meanwhile.
+    pub avoided: Option<crate::rss_avoid::Avoided>,
+    /// Why dead queues are still in the RSS spread: PacketFrame's
+    /// attempt to take them out failed, or `dead-queue-avoid off`.
+    pub avoid_failed: Option<String>,
 }
 
 impl PortReport {
     /// Some of this port's receive queues drop everything they are
-    /// handed: see [`DeadQueueWatch`].
+    /// handed, and RSS still hashes flows to them: dead queues not taken
+    /// out of the spread, or taken out and still reached.
     pub fn dead(&self) -> bool {
-        !self.dead_queues.is_empty()
+        !self.dead_unavoided().is_empty() || !self.leaking().is_empty()
+    }
+
+    /// Dead queues ([`DeadQueueWatch`]) still in the RSS spread.
+    pub fn dead_unavoided(&self) -> Vec<u32> {
+        self.dead_queues
+            .iter()
+            .copied()
+            .filter(|q| !self.avoided.as_ref().is_some_and(|a| a.queues.contains(q)))
+            .collect()
+    }
+
+    /// Queues taken out of RSS that frames still reach.
+    pub fn leaking(&self) -> &[u32] {
+        self.avoided.as_ref().map_or(&[], |a| a.leaking.as_slice())
+    }
+
+    /// Dead queues PacketFrame has taken out of the RSS spread: no flow
+    /// is lost to them, and the port still needs a re-open.
+    pub fn worked_around(&self) -> bool {
+        self.avoided.is_some()
+    }
+
+    /// Every queue known dead and not seen repaired: found dead by the
+    /// watch, or taken out of RSS and not yet put back. Ascending.
+    pub fn dead_or_avoided(&self) -> Vec<u32> {
+        let mut q = self.dead_queues.clone();
+        if let Some(a) = &self.avoided {
+            q.extend(&a.queues);
+        }
+        q.sort_unstable();
+        q.dedup();
+        q
     }
 
     /// The kernel path on this port is dropping at the degraded rate.
@@ -531,12 +579,24 @@ pub struct KernelWatch {
     /// ([`crate::runtime::SteeringAudit::keeps_observed`]).
     pub keeps_observed: Vec<(String, KeepForm)>,
     last_sample: Option<Instant>,
+    /// `dead-queue-avoid`: take dead queues out of RSS
+    /// ([`crate::rss_avoid`]). Checking and restoring a workaround
+    /// already in force runs either way: it is PacketFrame's change.
+    pub avoid: bool,
+    /// The last failed attempt per port: `(port, queues, why, when)`.
+    avoid_failed: Vec<(String, Vec<u32>, String, Instant)>,
+    /// Ports whose last check found frames reaching an avoided queue, so
+    /// the event is recorded on the change only.
+    leak_said: Vec<String>,
 }
 
 impl KernelWatch {
-    /// Nothing is steered: forget every port.
+    /// Nothing is steered: forget every port. The configuration stays.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            avoid: self.avoid,
+            ..Self::default()
+        };
     }
 
     /// Sample `ports` if [`SAMPLE_EVERY`] has passed, update the rates,
@@ -559,6 +619,8 @@ impl KernelWatch {
         self.meters.retain(|(i, _)| ports.contains(i));
         self.drops.retain(|(i, _)| ports.contains(i));
         self.dead.retain(|(i, _)| ports.contains(i));
+        self.avoid_failed.retain(|(i, ..)| ports.contains(i));
+        self.leak_said.retain(|i| ports.contains(i));
         self.unreadable.clear();
         self.delivered.clear();
         for iface in ports {
@@ -658,9 +720,21 @@ impl KernelWatch {
             }
         };
         let mut read = |qs: &[u32]| kp.rq_drops(iface, qs);
-        let Some(dead) = self.dead[w].1.observe(now, &deltas, screen, &mut read) else {
-            return;
-        };
+        if let Some(dead) = self.dead[w].1.observe(now, &deltas, screen, &mut read) {
+            // Queues held out of RSS stop giving evidence, and the watch
+            // lets them go: that is the workaround, not a repair, so it
+            // is not "dead: false". The table going back says it.
+            let held = kp.avoided().iter().any(|a| a.iface == iface);
+            if !(dead.is_empty() && held) {
+                Self::dead_changed(iface, queues, &dead);
+            }
+        }
+        let dead = self.dead[w].1.dead().to_vec();
+        self.avoid_dead(now, iface, &dead, kp);
+    }
+
+    /// Say that a port's dead queues changed.
+    fn dead_changed(iface: &str, queues: u32, dead: &[u32]) {
         let ev = if dead.is_empty() {
             tracing::info!(
                 iface = %iface,
@@ -674,12 +748,13 @@ impl KernelWatch {
         } else {
             tracing::warn!(
                 iface = %iface,
-                queues = %queue_list(&dead),
-                workaround = %rss_avoid_command(iface, queues, &dead),
+                queues = %queue_list(dead),
+                workaround = %rss_avoid_command(iface, queues, dead),
                 "KERNEL QUEUES DEAD: these receive queues take no frames and the NIC drops \
                  every frame RSS hashes to them, so the flows that hash there are lost. A \
-                 fresh VPP does not fix it; re-opening the port does. Until then, take \
-                 them out of RSS with the workaround command"
+                 fresh VPP does not fix it; re-opening the port does. Until then they \
+                 come out of RSS: by PacketFrame (dead-queue-avoid), or by the workaround \
+                 command"
             );
             packetframe_common::events::Event::warn(
                 crate::MODULE_NAME,
@@ -688,8 +763,142 @@ impl KernelWatch {
         };
         ev.field("port", iface)
             .field("dead", !dead.is_empty())
-            .field("queues", queue_list(&dead))
+            .field("queues", queue_list(dead))
             .emit();
+    }
+
+    /// Look at the port's RSS workaround, if it has one, and take dead
+    /// queues still in its spread out of it ([`crate::rss_avoid`]).
+    fn avoid_dead(&mut self, now: Instant, iface: &str, dead: &[u32], kp: &mut dyn KernelPath) {
+        use crate::rss_avoid::{emit, Action, Check};
+        let check = kp.check_avoided(iface);
+        let mut leaking = false;
+        match &check {
+            Check::None | Check::Holding => {}
+            Check::Leaking(qs) => {
+                leaking = true;
+                if !self.leak_said.iter().any(|i| i == iface) {
+                    tracing::warn!(
+                        iface = %iface,
+                        queues = %queue_list(qs),
+                        "frames still reach receive queues PacketFrame took out of RSS: the \
+                         driver took the table, the NIC did not. Re-open the port"
+                    );
+                    emit(
+                        iface,
+                        Action::Leaking,
+                        qs,
+                        "frames still reach queues taken out of RSS",
+                    );
+                }
+            }
+            Check::Restored(qs) => {
+                tracing::info!(
+                    iface = %iface,
+                    queues = %queue_list(qs),
+                    "the port was re-opened (the receive-queue contexts were re-created), so \
+                     the RSS table PacketFrame changed for its dead queues is put back"
+                );
+                emit(
+                    iface,
+                    Action::Restored,
+                    qs,
+                    "the port was re-opened: its receive-queue contexts were re-created",
+                );
+            }
+            Check::RestoreFailed(qs, e) => {
+                tracing::warn!(
+                    iface = %iface,
+                    queues = %queue_list(qs),
+                    error = %e,
+                    "the port was re-opened, and the RSS table could not be put back; tried \
+                     again next window"
+                );
+                emit(iface, Action::RestoreFailed, qs, e);
+            }
+            Check::Moved(qs) => {
+                tracing::info!(
+                    iface = %iface,
+                    queues = %queue_list(qs),
+                    "the RSS table PacketFrame wrote for dead queues was changed by something \
+                     else; the record is dropped and nothing is written"
+                );
+                emit(
+                    iface,
+                    Action::Left,
+                    qs,
+                    "the table is no longer the one PacketFrame wrote",
+                );
+            }
+        }
+        self.leak_said.retain(|i| i != iface);
+        if leaking {
+            self.leak_said.push(iface.to_string());
+        }
+        // A table put back this window waits a window: the queues get
+        // frames again, and if they are still dead the watch's evidence
+        // says so afresh.
+        if matches!(check, Check::Restored(_) | Check::Moved(_)) {
+            self.avoid_failed.retain(|(i, ..)| i != iface);
+            return;
+        }
+        let avoided: Vec<u32> = kp
+            .avoided()
+            .into_iter()
+            .find(|a| a.iface == iface)
+            .map(|a| a.queues)
+            .unwrap_or_default();
+        let want: Vec<u32> = dead
+            .iter()
+            .copied()
+            .filter(|q| !avoided.contains(q))
+            .collect();
+        if want.is_empty() {
+            self.avoid_failed.retain(|(i, ..)| i != iface);
+            return;
+        }
+        if !self.avoid {
+            return;
+        }
+        let due = self
+            .avoid_failed
+            .iter()
+            .find(|(i, ..)| i == iface)
+            .is_none_or(|(_, qs, _, at)| {
+                *qs != want || now.saturating_duration_since(*at) >= AVOID_RETRY_EVERY
+            });
+        if !due {
+            return;
+        }
+        self.avoid_failed.retain(|(i, ..)| i != iface);
+        match kp.avoid_queues(iface, &want) {
+            Ok(out) => {
+                tracing::warn!(
+                    iface = %iface,
+                    queues = %queue_list(&out),
+                    "dead receive queues taken out of the port's RSS spread (dead-queue-avoid): \
+                     their flows go to live queues now. The queues stay dead until the port is \
+                     re-opened, after which PacketFrame puts the table back"
+                );
+                emit(
+                    iface,
+                    Action::Applied,
+                    &out,
+                    "dead receive queues taken out of the RSS spread",
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    iface = %iface,
+                    queues = %queue_list(&want),
+                    error = %e,
+                    "could not take dead receive queues out of the port's RSS spread; the \
+                     row's command does it by hand"
+                );
+                emit(iface, Action::Failed, &want, &e);
+                self.avoid_failed.push((iface.to_string(), want, e, now));
+            }
+        }
     }
 
     /// One [`PortReport`] per port with keeps or a sample.
@@ -697,8 +906,10 @@ impl KernelWatch {
         &self,
         keeps: &[crate::ntuple::KeepPort],
         irqs: &[(String, Queue0Irq)],
+        avoided: &[crate::rss_avoid::Avoided],
     ) -> Vec<PortReport> {
         let mut ifaces: Vec<String> = keeps.iter().map(|p| p.iface.clone()).collect();
+        ifaces.extend(avoided.iter().map(|a| a.iface.clone()));
         ifaces.extend(self.meters.iter().map(|(i, _)| i.clone()));
         ifaces.extend(self.unreadable.iter().map(|(i, _)| i.clone()));
         ifaces.extend(self.keeps_observed.iter().map(|(i, _)| i.clone()));
@@ -728,6 +939,22 @@ impl KernelWatch {
                 // absent rather than frozen, as the rates are.
                 let meter = meter.filter(|_| unreadable.is_none());
                 let dead = self.dead.iter().find(|(i, _)| *i == iface).map(|(_, w)| w);
+                let avoided = avoided.iter().find(|a| a.iface == iface).cloned();
+                let unavoided = dead.is_some_and(|w| {
+                    w.dead()
+                        .iter()
+                        .any(|q| !avoided.as_ref().is_some_and(|a| a.queues.contains(q)))
+                });
+                let avoid_failed = if !unavoided {
+                    None
+                } else if !self.avoid {
+                    Some("dead-queue-avoid is off".to_string())
+                } else {
+                    self.avoid_failed
+                        .iter()
+                        .find(|(i, ..)| *i == iface)
+                        .map(|(_, _, why, _)| why.clone())
+                };
                 PortReport {
                     verdict: keeps
                         .iter()
@@ -749,6 +976,8 @@ impl KernelWatch {
                     unreadable,
                     dead_queues: dead.map(|w| w.dead().to_vec()).unwrap_or_default(),
                     dead_unconfirmed: dead.and_then(|w| w.unconfirmed().map(str::to_string)),
+                    avoided,
+                    avoid_failed,
                     iface,
                 }
             })
@@ -782,6 +1011,28 @@ pub trait KernelPath {
     fn rq_drops(&mut self, iface: &str, queues: &[u32]) -> Result<Vec<(u32, u64)>, String> {
         let _ = (iface, queues);
         Err("this kernel path cannot read the NIC's receive-queue contexts".into())
+    }
+    /// Take `dead` out of `iface`'s RSS spread, recorded first
+    /// ([`crate::rss_avoid::RssAvoid::apply`]). Returns every queue now
+    /// out of it.
+    fn avoid_queues(&mut self, iface: &str, dead: &[u32]) -> Result<Vec<u32>, String> {
+        let _ = (iface, dead);
+        Err("this kernel path cannot change a port's RSS table".into())
+    }
+    /// Look at `iface`'s workaround, putting the table back once the port
+    /// has been re-opened ([`crate::rss_avoid::RssAvoid::check`]).
+    fn check_avoided(&mut self, iface: &str) -> crate::rss_avoid::Check {
+        let _ = iface;
+        crate::rss_avoid::Check::None
+    }
+    /// Put the table back on every port not in `steered`: the steer or
+    /// unsteer that took it out of steering, the teardown included.
+    fn release_avoided(&mut self, steered: &[String]) {
+        let _ = steered;
+    }
+    /// Every workaround in force.
+    fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
+        Vec::new()
     }
 }
 
@@ -837,12 +1088,12 @@ fn record_path(state_dir: &Path) -> PathBuf {
 // Same no-follow discipline as fast-path's coalesce record: the daemon
 // is root and `state-dir` may be writable by someone who is not.
 #[cfg(target_os = "linux")]
-fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     packetframe_common::statefile::write_atomic(path, contents)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -852,12 +1103,12 @@ fn write_record(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     packetframe_common::statefile::read_no_follow(path)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(r) => Ok(Some(r)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -865,7 +1116,7 @@ fn read_record(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn remove_record(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_record(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let r = packetframe_common::statefile::remove_state_record(path);
     #[cfg(not(target_os = "linux"))]
@@ -1057,6 +1308,8 @@ pub struct LiveKernelPath {
     rvu_debugfs: PathBuf,
     /// The placement write, a seam for tests.
     write: AffinityWriter,
+    /// Dead receive queues taken out of RSS ([`crate::rss_avoid`]).
+    rss: crate::rss_avoid::RssAvoid,
     unplaced: Vec<(String, String)>,
     placed: Vec<Queue0Record>,
     /// Why the record could not be read, if it could not. Placement is
@@ -1096,11 +1349,17 @@ impl LiveKernelPath {
         boot_id: String,
         stats: StatsReader,
     ) -> Self {
+        let rss = crate::rss_avoid::RssAvoid::new(
+            state_dir.clone(),
+            boot_id.clone(),
+            Box::new(packetframe_common::ethtool::SiocEthtool),
+        );
         let mut me = Self {
             sysfs_net,
             proc_irq,
             sysfs_cpu,
             state_dir,
+            rss,
             vpp_cores,
             avoid,
             boot_id,
@@ -1350,6 +1609,42 @@ impl KernelPath for LiveKernelPath {
             &mut crate::queue_report::debugfs_rq_ctx,
         )
     }
+
+    fn avoid_queues(&mut self, iface: &str, dead: &[u32]) -> Result<Vec<u32>, String> {
+        let (net, dbg) = (&self.sysfs_net, &self.rvu_debugfs);
+        let mut read = |qs: &[u32]| {
+            crate::queue_report::kernel_rq_drops(
+                net,
+                dbg,
+                iface,
+                qs,
+                &mut crate::queue_report::debugfs_rq_ctx,
+            )
+        };
+        self.rss.apply(iface, dead, &mut read)
+    }
+
+    fn check_avoided(&mut self, iface: &str) -> crate::rss_avoid::Check {
+        let (net, dbg) = (&self.sysfs_net, &self.rvu_debugfs);
+        let mut read = |qs: &[u32]| {
+            crate::queue_report::kernel_rq_drops(
+                net,
+                dbg,
+                iface,
+                qs,
+                &mut crate::queue_report::debugfs_rq_ctx,
+            )
+        };
+        self.rss.check(iface, &mut read)
+    }
+
+    fn release_avoided(&mut self, steered: &[String]) {
+        crate::rss_avoid::log_release(&self.rss.release(steered));
+    }
+
+    fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
+        self.rss.avoided()
+    }
 }
 
 impl LiveKernelPath {
@@ -1580,6 +1875,8 @@ mod tests {
             unreadable: None,
             dead_queues: Vec::new(),
             dead_unconfirmed: None,
+            avoided: None,
+            avoid_failed: None,
         };
         assert!(!p.dropping(), "no rates, no verdict");
         p.rates = Some(Rates {
@@ -1639,7 +1936,7 @@ mod tests {
         let ports = vec!["eth2".to_string()];
         let t0 = Instant::now();
         let mut w = KernelWatch::default();
-        let report = |w: &KernelWatch| w.report(&[], &[]).pop().expect("one port");
+        let report = |w: &KernelWatch| w.report(&[], &[], &[]).pop().expect("one port");
         w.tick(t0, &ports, &mut kp, &[]);
         w.tick(t0 + SAMPLE_EVERY, &ports, &mut kp, &[]);
         assert!(report(&w).dropping(), "3,900/s over the first window");
@@ -1978,13 +2275,193 @@ mod tests {
             w.tick(t, &ports, &mut kp, &[]);
             t += SAMPLE_EVERY;
         }
-        let r = w.report(&[], &[]).pop().expect("one port");
+        let r = w.report(&[], &[], &[]).pop().expect("one port");
         assert!(r.dead());
         assert_eq!(r.dead_queues, vec![11, 13]);
         assert!(
             !r.dropping(),
             "320 drops a second is under the degraded rate"
         );
+    }
+
+    /// A port with two dead queues, and a fake RSS workaround: what the
+    /// watch asked for, and what the port does once they are out of RSS
+    /// (they stay silent and their NIC drop count stops).
+    struct Rig {
+        sample: u64,
+        nic: Nic,
+        refuse: Option<String>,
+        applied: Vec<Vec<u32>>,
+        out: Vec<u32>,
+        /// What the next check says, then `Holding`.
+        next_check: Option<crate::rss_avoid::Check>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Rig {
+                sample: 5,
+                nic: Nic::climbing(&[11, 13]),
+                refuse: None,
+                applied: Vec::new(),
+                out: Vec::new(),
+                next_check: None,
+            }
+        }
+    }
+
+    impl KernelPath for Rig {
+        fn reconcile_queue0(&mut self, _: &[String], _: &[String]) {}
+        fn queue0_irqs(&self) -> Vec<(String, Queue0Irq)> {
+            Vec::new()
+        }
+        fn queue0_delivery(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn counters(&mut self, _: &str) -> Result<QueueCounters, String> {
+            self.sample += 1;
+            Ok(port(self.sample, &[11, 13], 5, 140, self.sample * 320))
+        }
+        fn rq_drops(&mut self, _: &str, qs: &[u32]) -> Result<Vec<(u32, u64)>, String> {
+            if self.out.is_empty() {
+                self.nic.read(qs)
+            } else {
+                // Out of RSS: nothing reaches them, the count stands.
+                Ok(qs.iter().map(|q| (*q, 1_000)).collect())
+            }
+        }
+        fn avoid_queues(&mut self, _: &str, dead: &[u32]) -> Result<Vec<u32>, String> {
+            self.applied.push(dead.to_vec());
+            if let Some(e) = &self.refuse {
+                return Err(e.clone());
+            }
+            self.out.extend(dead);
+            self.out.sort_unstable();
+            Ok(self.out.clone())
+        }
+        fn check_avoided(&mut self, _: &str) -> crate::rss_avoid::Check {
+            if let Some(c) = self.next_check.take() {
+                if matches!(c, crate::rss_avoid::Check::Restored(_)) {
+                    self.out.clear();
+                }
+                return c;
+            }
+            if self.out.is_empty() {
+                crate::rss_avoid::Check::None
+            } else {
+                crate::rss_avoid::Check::Holding
+            }
+        }
+        fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
+            if self.out.is_empty() {
+                return Vec::new();
+            }
+            vec![crate::rss_avoid::Avoided {
+                iface: "eth4".into(),
+                queues: self.out.clone(),
+                since: 0,
+                leaking: Vec::new(),
+                unchecked: None,
+            }]
+        }
+    }
+
+    /// Run the watch over `rig` until `until` after `t0`.
+    fn run(w: &mut KernelWatch, rig: &mut Rig, t0: Instant, until: Duration) -> Instant {
+        let ports = vec!["eth4".to_string()];
+        let mut t = t0;
+        while t <= t0 + until {
+            w.tick(t, &ports, rig, &[]);
+            t += SAMPLE_EVERY;
+        }
+        t
+    }
+
+    fn report(w: &KernelWatch, rig: &Rig) -> PortReport {
+        w.report(&[], &[], &rig.avoided()).pop().expect("one port")
+    }
+
+    /// Found dead, taken out of RSS once, and from then on reported as
+    /// worked around, not dead: through the evidence TTL and beyond,
+    /// until the port has been re-opened.
+    #[test]
+    fn dead_queues_are_taken_out_of_rss_once_and_stay_reported_until_repaired() {
+        let mut rig = Rig::new();
+        let mut w = KernelWatch {
+            avoid: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let t = run(&mut w, &mut rig, t0, DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2);
+        assert_eq!(rig.applied, vec![vec![11, 13]]);
+        let r = report(&w, &rig);
+        assert!(!r.dead(), "out of RSS: no flow is lost to them");
+        assert!(r.worked_around());
+        assert_eq!(r.dead_or_avoided(), vec![11, 13]);
+        assert_eq!(r.avoid_failed, None);
+
+        // Long past the evidence TTL: the watch has let them go, the
+        // workaround has not, and nothing is applied twice.
+        let t = run(&mut w, &mut rig, t, DEAD_EVIDENCE_TTL * 2);
+        assert_eq!(rig.applied.len(), 1);
+        let r = report(&w, &rig);
+        assert!(r.dead_queues.is_empty(), "the evidence has gone quiet");
+        assert!(r.worked_around(), "the record keeps the fault visible");
+
+        // The port is re-opened: the table goes back, the row clears.
+        rig.next_check = Some(crate::rss_avoid::Check::Restored(vec![11, 13]));
+        rig.nic = Nic::climbing(&[]);
+        run(&mut w, &mut rig, t, SAMPLE_EVERY);
+        let r = report(&w, &rig);
+        assert!(!r.worked_around());
+        assert_eq!(rig.applied.len(), 1);
+    }
+
+    /// A refused write is retried when the dead set changes or after
+    /// [`AVOID_RETRY_EVERY`], not every window, and the row says why.
+    #[test]
+    fn a_refused_workaround_is_retried_slowly_and_said() {
+        let mut rig = Rig::new();
+        rig.refuse = Some("ethtool -X eth4: Operation not supported".into());
+        let mut w = KernelWatch {
+            avoid: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let t = run(&mut w, &mut rig, t0, DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 5);
+        assert_eq!(rig.applied.len(), 1, "once, not every window");
+        let r = report(&w, &rig);
+        assert!(r.dead());
+        assert_eq!(
+            r.avoid_failed.as_deref(),
+            Some("ethtool -X eth4: Operation not supported")
+        );
+        run(&mut w, &mut rig, t, AVOID_RETRY_EVERY);
+        assert_eq!(rig.applied.len(), 2, "again after the retry interval");
+    }
+
+    /// `dead-queue-avoid off`: nothing is changed, and the row says so.
+    #[test]
+    fn with_the_knob_off_nothing_is_changed() {
+        let mut rig = Rig::new();
+        let mut w = KernelWatch::default();
+        run(
+            &mut w,
+            &mut rig,
+            Instant::now(),
+            DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2,
+        );
+        assert!(rig.applied.is_empty());
+        let r = report(&w, &rig);
+        assert!(r.dead());
+        assert_eq!(r.avoid_failed.as_deref(), Some("dead-queue-avoid is off"));
+        // And `clear` keeps the configuration.
+        let mut on = KernelWatch {
+            avoid: true,
+            ..Default::default()
+        };
+        on.clear();
+        assert!(on.avoid);
     }
 
     /// A throwaway host: `sysfs_net/<iface>/device/msi_irqs/<irq>`,

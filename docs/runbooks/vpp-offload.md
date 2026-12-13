@@ -6157,7 +6157,11 @@ dead):
   VPP that cannot forward, and unsteering would not help;
 - `packetframe_vpp_kernel_rx_queues_dead{port}` counts them;
 - the event log records `kernel_queue_dead` with `dead: true` and the
-  queues, and `dead: false` when none is dead any more.
+  queues, and `dead: false` when none is dead any more (not while
+  PacketFrame holds them out of RSS: `kernel_queue_avoid` `restored`
+  says when they are repaired);
+- PacketFrame takes them out of the port's RSS table (below), and the
+  row moves to Degraded, `KERNEL QUEUES WORKED AROUND`.
 
 If the debugfs cannot be read, nothing is called dead, and the row says
 which queues looked suspect and why they could not be checked.
@@ -6167,10 +6171,75 @@ queues. Re-opening the port rebuilds them (`ip link set <port> down;
 ip link set <port> up`, or a reboot), and interrupts everything on the
 port while it runs, so plan a window.
 
-**Until then, take the dead queues out of RSS.** This changes only
-which queues RSS spreads flows over; nothing restarts and nothing
-drops. The row prints the command for the port. By hand, one weight per
-queue and `0` for each dead one:
+**Until then, PacketFrame takes the dead queues out of RSS**
+(`dead-queue-avoid on`, the default). This changes only which queues
+RSS spreads flows over; nothing restarts and nothing drops.
+
+- **The edit.** Only the RSS table entries that name a dead queue
+  change: each goes, in turn, to the next live queue the table already
+  uses. Every other entry keeps its queue, so flows on live queues are
+  not moved, and an operator's own table keeps its shape. It is written
+  with `ETHTOOL_SRXFHINDIR`, which carries no reserved bytes, so the
+  `xfrm none` problem below cannot arise, and is read back.
+- **Recorded first.** `<state-dir>/vpp-rss-avoid.json` holds the boot
+  id, the table before PacketFrame first wrote it, the table it wrote,
+  and each queue's NIC drop count after the write. It is written before
+  the table is; a write that fails leaves it as it was. It outlives the
+  daemon: a `--keep-vpp` restart keeps the workaround and keeps showing
+  it.
+- **Shown until repaired.** The row reads `KERNEL QUEUES WORKED AROUND:
+  <port> rx queues <n>, <m> dead, worked around (out of RSS); port needs
+  re-open`, Degraded, and overall Degraded. It does not go Healthy when
+  the evidence stops (a queue out of RSS takes no frames, so no
+  evidence comes): the record holds it. `packetframe_vpp_kernel_rx_queues_dead`
+  keeps counting the queues, and `packetframe_vpp_kernel_rx_queues_avoided{port}`
+  counts the ones out of RSS.
+- **What counts as repaired.** Frames cannot say: none reach a queue
+  out of RSS. Its receive-queue context can. Out of RSS, the queue's
+  `drop_pkts` stops where it was after the write. A port re-open
+  re-creates every receive-queue context, and the count starts again
+  from 0. Every 10 s the module reads the avoided queues' counts; when
+  every one of them has fallen below its recorded value, the port has
+  been re-opened, and the table goes back. The otx2 driver keeps a
+  user-set RSS table across a re-open, so the table does not go back
+  by itself. A reboot (a new boot id) also counts: the record is then
+  dropped without a write. If a re-open did not in fact repair a queue,
+  it takes frames again once the table is back, is found dead again a
+  minute later, and is taken out again.
+- **A count that rises** after the write means frames still reach the
+  queue: the driver took the table and the NIC did not. The row goes
+  Unhealthy (`… taken out of RSS still get frames …`); re-open the
+  port.
+- **Put back only over its own table.** A restore writes the old table
+  only while the port holds exactly the table PacketFrame wrote. If
+  anything else changed it since (an `ethtool -X` by hand, a driver
+  re-probe), the record is dropped and nothing is written. An old table
+  that was the driver's default goes back as `ethtool -X <port> default`
+  does, which also clears the kernel's "set by the user" mark.
+- **When else it is put back.** When the port is no longer steered (the
+  module's teardown included), and on `packetframe detach`, because no
+  daemon would be left to watch for the re-open. If the queues were not
+  repaired by then, their flows are lost again: the log says so, with
+  the queues. Take them out by hand (below) if the port stays in
+  service.
+- **Events.** `kernel_queue_avoid` with `action` `applied`, `failed`,
+  `leaking`, `restored`, `restore_failed`, or `left` (the table was no
+  longer PacketFrame's, nothing written).
+
+If the write fails, the row stays Unhealthy, says why, and prints the
+command; the module tries again after 10 minutes, or at once when
+another queue is found dead. If the record cannot be read, the module
+changes nothing until it can (the file is left for inspection).
+
+**Turning it off.** `dead-queue-avoid off` in the vpp-offload section,
+and a restart (it is read at attach). Detection and the row are
+unchanged; the row says the workaround is off. A workaround already in
+force is still checked, and put back as above: it is PacketFrame's
+change.
+
+**By hand**, with `dead-queue-avoid off`, or when the write failed: the
+row prints the command for the port. One weight per queue and `0` for
+each dead one:
 
 ```bash
 ethtool -X <port> weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
@@ -6186,10 +6255,12 @@ ethtool -X <port> xfrm none weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
 ```
 
 Put the default spread back with `ethtool -X <port> default` (`xfrm
-none default` likewise). A reboot or a port re-open also puts it back.
-Once the dead queues take no flows, their evidence stops, and the row
-stops reporting them within 10 minutes. The queues are still broken
-underneath until the port is re-opened.
+none default` likewise). A reboot puts it back; a port re-open does not
+(the driver keeps a table set by hand). Once the dead queues take no
+flows, their evidence stops, and a table changed by hand stops being
+reported within 10 minutes. The queues are still broken underneath
+until the port is re-opened. A hand edit over PacketFrame's table makes
+it drop its record without writing anything.
 
 **Checking by hand.**
 

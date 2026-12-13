@@ -1266,6 +1266,13 @@ impl StatusSnapshot {
             // (the module docs' principle), and unsteering would not
             // help.
             && !self.kernel_path.iter().any(crate::kernel_path::PortReport::dead)
+            // Dead queues taken out of RSS lose no flow, and the port
+            // still needs a re-open: the row says Degraded, so does
+            // overall, until the queues are seen repaired.
+            && !self
+                .kernel_path
+                .iter()
+                .any(crate::kernel_path::PortReport::worked_around)
     }
 
     /// `"; N kernel-delivered"` for the `fib-synced` row when any
@@ -1308,9 +1315,15 @@ impl StatusSnapshot {
     /// drop arm fires.
     ///
     /// UNHEALTHY, port and queues named, when a port has dead receive
-    /// queues ([`crate::kernel_path::DeadQueueWatch`]): every flow RSS
-    /// hashes onto them is lost however lightly the port is loaded, and
-    /// no restart of PacketFrame or VPP brings them back.
+    /// queues ([`crate::kernel_path::DeadQueueWatch`]) still in its RSS
+    /// spread: every flow RSS hashes onto them is lost however lightly
+    /// the port is loaded, and no restart of PacketFrame or VPP brings
+    /// them back. Also when queues taken out of RSS still get frames.
+    ///
+    /// DEGRADED while PacketFrame holds dead queues out of RSS
+    /// ([`crate::rss_avoid`]): nothing is lost, and the queues stay
+    /// broken until the port is re-opened. Never Healthy before that,
+    /// however long the evidence has been quiet.
     fn kernel_path_health(&self) -> Option<SubsystemHealth> {
         if self.kernel_path.is_empty() {
             return None;
@@ -1394,37 +1407,115 @@ impl StatusSnapshot {
             }
             clauses.push(clause);
         }
-        let dead: Vec<String> = self
-            .kernel_path
-            .iter()
-            .filter(|p| p.dead())
-            .map(|p| {
-                let many = p.dead_queues.len() > 1;
+        let queues_word = |n: usize| if n > 1 { "queues" } else { "queue" };
+        let mut dead: Vec<String> = Vec::new();
+        for p in self.kernel_path.iter().filter(|p| p.dead()) {
+            let unavoided = p.dead_unavoided();
+            if !unavoided.is_empty() {
+                let many = unavoided.len() > 1;
                 let fix = p.counters.as_ref().map_or_else(String::new, |c| {
                     format!(
                         "; until then take {} out of RSS: `{}`",
                         if many { "them" } else { "it" },
-                        crate::kernel_path::rss_avoid_command(&p.iface, c.queues, &p.dead_queues)
+                        crate::kernel_path::rss_avoid_command(
+                            &p.iface,
+                            c.queues,
+                            &p.dead_or_avoided()
+                        )
                     )
                 });
-                format!(
-                    "{} rx queue{} {} take{} no frames and the NIC drops every frame hashed to \
-                     {}; a fresh VPP does not fix this, re-opening the port does{fix}",
+                let not_done = p
+                    .avoid_failed
+                    .as_ref()
+                    .map(|why| format!(" (not done automatically: {why})"))
+                    .unwrap_or_default();
+                dead.push(format!(
+                    "{} rx {} {} take{} no frames and the NIC drops every frame hashed to \
+                     {}; a fresh VPP does not fix this, re-opening the port does{fix}{not_done}",
                     p.iface,
-                    if many { "s" } else { "" },
-                    crate::kernel_path::queue_list(&p.dead_queues),
+                    queues_word(unavoided.len()),
+                    crate::kernel_path::queue_list(&unavoided),
                     if many { "" } else { "s" },
                     if many { "them" } else { "it" },
-                )
+                ));
+            }
+            let leaking = p.leaking();
+            if !leaking.is_empty() {
+                dead.push(format!(
+                    "{} rx {} {} taken out of RSS still get frames: the NIC did not take the \
+                     table; re-open the port",
+                    p.iface,
+                    queues_word(leaking.len()),
+                    crate::kernel_path::queue_list(leaking),
+                ));
+            }
+        }
+        let worked: Vec<String> = self
+            .kernel_path
+            .iter()
+            .filter_map(|p| {
+                let a = p.avoided.as_ref()?;
+                let healthy: Vec<u32> = a
+                    .queues
+                    .iter()
+                    .copied()
+                    .filter(|q| !a.leaking.contains(q))
+                    .collect();
+                if healthy.is_empty() {
+                    return None;
+                }
+                Some(format!(
+                    "{} rx {} {} dead, worked around (out of RSS); port needs re-open{}",
+                    p.iface,
+                    queues_word(healthy.len()),
+                    crate::kernel_path::queue_list(&healthy),
+                    a.unchecked
+                        .as_ref()
+                        .map(|u| format!(" (repair not checkable: {u})"))
+                        .unwrap_or_default()
+                ))
             })
             .collect();
         if !dead.is_empty() {
+            let also = if worked.is_empty() {
+                String::new()
+            } else {
+                format!("{}. ", worked.join(". "))
+            };
             return Some(SubsystemHealth {
                 name: SUBSYS_KERNEL_PATH.into(),
                 state: HealthState::Unhealthy,
                 message: Some(format!(
-                    "KERNEL QUEUES DEAD: {}. Exempt traffic RSS puts on those queues is lost. {}",
+                    "KERNEL QUEUES DEAD: {}. Exempt traffic RSS puts on those queues is lost. \
+                     {also}{}",
                     dead.join(". "),
+                    clauses.join(". ")
+                )),
+                last_success_age_seconds: None,
+            });
+        }
+        if !worked.is_empty() {
+            let drops: Vec<String> = dropping
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} dropping {} frames/s in kernel receive",
+                        p.iface,
+                        thousands(p.rates.map_or(0.0, |r| r.drops_ps).round() as u64)
+                    )
+                })
+                .collect();
+            let drops = if drops.is_empty() {
+                String::new()
+            } else {
+                format!("{}. ", drops.join(". "))
+            };
+            return Some(SubsystemHealth {
+                name: SUBSYS_KERNEL_PATH.into(),
+                state: HealthState::Degraded,
+                message: Some(format!(
+                    "KERNEL QUEUES WORKED AROUND: {}. {drops}{}",
+                    worked.join(". "),
                     clauses.join(". ")
                 )),
                 last_success_age_seconds: None,
@@ -3657,16 +3748,36 @@ fn render_kernel_path(out: &mut String, ports: &[crate::kernel_path::PortReport]
             out,
             "packetframe_vpp_kernel_rx_queues_dead",
             "kernel receive queues that take no frames while the NIC drops every frame RSS \
-             hashes to them",
+             hashes to them, or that PacketFrame took out of RSS for that and has not seen \
+             repaired",
         );
         for (port, _) in &sampled {
             let dead = ports
                 .iter()
                 .find(|p| p.iface == *port)
-                .map_or(0, |p| p.dead_queues.len());
+                .map_or(0, |p| p.dead_or_avoided().len());
             let _ = writeln!(
                 out,
                 "packetframe_vpp_kernel_rx_queues_dead{{module=\"{module}\",port=\"{}\"}} {dead}",
+                label(port)
+            );
+        }
+        gauge(
+            out,
+            "packetframe_vpp_kernel_rx_queues_avoided",
+            "dead kernel receive queues PacketFrame took out of the port's RSS table \
+             (dead-queue-avoid); back to 0 when the table is put back",
+        );
+        for (port, _) in &sampled {
+            let avoided = ports
+                .iter()
+                .find(|p| p.iface == *port)
+                .and_then(|p| p.avoided.as_ref())
+                .map_or(0, |a| a.queues.len());
+            let _ = writeln!(
+                out,
+                "packetframe_vpp_kernel_rx_queues_avoided{{module=\"{module}\",port=\"{}\"}} \
+                 {avoided}",
                 label(port)
             );
         }
@@ -8286,6 +8397,8 @@ mod tests {
             unreadable: None,
             dead_queues: Vec::new(),
             dead_unconfirmed: None,
+            avoided: None,
+            avoid_failed: None,
         }
     }
 
@@ -8362,6 +8475,115 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("rx queue 11 took no frames"));
+    }
+
+    /// Dead queues PacketFrame took out of RSS: Degraded, not Healthy,
+    /// for as long as the record holds them, evidence or none; Unhealthy
+    /// again when frames still reach them or another queue dies; and the
+    /// gauges keep counting them dead.
+    #[test]
+    fn worked_around_dead_queues_are_degraded_until_the_port_is_reopened() {
+        use crate::ntuple::KeepForm;
+        use crate::rss_avoid::Avoided;
+        let mut s = snap_of(
+            &steered_supervisor(),
+            &ledger_with(10, 0, 0),
+            ApiHealth::Answering {
+                silent_for: Duration::from_secs(1),
+            },
+            verified(5),
+            ports_up(),
+        );
+        s.kernel_path = vec![kernel_port("eth4", KeepForm::Rss, 0.0)];
+        // Past the evidence TTL: the watch reports nothing dead.
+        s.kernel_path[0].avoided = Some(Avoided {
+            iface: "eth4".into(),
+            queues: vec![11, 13],
+            since: 0,
+            leaking: Vec::new(),
+            unchecked: None,
+        });
+        let row = |s: &StatusSnapshot| {
+            let r = s.report();
+            let row = r
+                .subsystems
+                .iter()
+                .find(|x| x.name == SUBSYS_KERNEL_PATH)
+                .cloned()
+                .expect("present");
+            (r.overall, row.state, row.message.unwrap())
+        };
+        let (overall, state, msg) = row(&s);
+        assert_eq!(state, HealthState::Degraded);
+        assert_eq!(overall, HealthState::Degraded);
+        assert!(
+            msg.starts_with(
+                "KERNEL QUEUES WORKED AROUND: eth4 rx queues 11, 13 dead, worked around (out \
+                 of RSS); port needs re-open"
+            ),
+            "{msg}"
+        );
+        let m = render_metrics(&s, "vpp-offload");
+        assert!(
+            m.contains(
+                "packetframe_vpp_kernel_rx_queues_dead{module=\"vpp-offload\",port=\"eth4\"} 2"
+            ),
+            "{m}"
+        );
+        assert!(
+            m.contains(
+                "packetframe_vpp_kernel_rx_queues_avoided{module=\"vpp-offload\",port=\"eth4\"} 2"
+            ),
+            "{m}"
+        );
+
+        // The repair check could not run: said, still Degraded.
+        s.kernel_path[0].avoided.as_mut().unwrap().unchecked =
+            Some("receive-queue contexts unreadable (no debugfs)".into());
+        let (_, state, msg) = row(&s);
+        assert_eq!(state, HealthState::Degraded);
+        assert!(msg.contains("repair not checkable"), "{msg}");
+
+        // Frames still reach one: the table did not take.
+        s.kernel_path[0].avoided.as_mut().unwrap().leaking = vec![13];
+        let (_, state, msg) = row(&s);
+        assert_eq!(state, HealthState::Unhealthy);
+        assert!(
+            msg.contains("eth4 rx queue 13 taken out of RSS still get frames"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("eth4 rx queue 11 dead, worked around"),
+            "{msg}"
+        );
+
+        // Another queue found dead and not (yet) out of RSS: Unhealthy,
+        // naming only it, and the command covers every dead queue.
+        s.kernel_path[0].avoided.as_mut().unwrap().leaking.clear();
+        s.kernel_path[0].dead_queues = vec![11, 13, 15];
+        s.kernel_path[0].avoid_failed = Some("dead-queue-avoid is off".into());
+        let (_, state, msg) = row(&s);
+        assert_eq!(state, HealthState::Unhealthy);
+        assert!(
+            msg.starts_with("KERNEL QUEUES DEAD: eth4 rx queue 15 takes no frames"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("`ethtool -X eth4 weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 0 1 1`"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("(not done automatically: dead-queue-avoid is off)"),
+            "{msg}"
+        );
+
+        // Put back: the row is the plain one again.
+        s.kernel_path[0].dead_queues.clear();
+        s.kernel_path[0].avoided = None;
+        s.kernel_path[0].avoid_failed = None;
+        let (overall, state, _) = row(&s);
+        assert_eq!(state, HealthState::Healthy);
+        assert_eq!(overall, HealthState::Healthy);
     }
 
     /// The incident's signature — a steered port's PF dropping exempt
@@ -8485,6 +8707,8 @@ mod tests {
             unreadable: Some("the driver exports no `rxq0: frames` statistic".into()),
             dead_queues: Vec::new(),
             dead_unconfirmed: None,
+            avoided: None,
+            avoid_failed: None,
         }];
         let r = s
             .report()

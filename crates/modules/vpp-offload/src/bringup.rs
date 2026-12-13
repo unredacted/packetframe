@@ -1039,6 +1039,7 @@ pub fn bring_up_waiting(
         sampler_dir,
         cfg.steer_at_start,
         cfg.steer_inbound_first,
+        cfg.dead_queue_avoid,
         // `unresolvable-ix block` is no exchange LAN at all: nothing can
         // then wait aside, and every unresolvable route blocks.
         ix_nets.filter(|_| cfg.unresolvable_ix_withhold),
@@ -1158,6 +1159,7 @@ fn finish(
     sampler_dir: crate::sampler::SamplerDir,
     steer_at_start: bool,
     steer_inbound_first: bool,
+    dead_queue_avoid: bool,
     ix_nets: Option<Arc<packetframe_common::fib::SharedPrefixes>>,
     port_watch_inputs: (
         Box<dyn crate::port_wait::PortService + Send>,
@@ -1773,6 +1775,7 @@ fn finish(
             runtime.feed_session(handle);
         }
         runtime.steer_inbound_first(steer_inbound_first);
+        runtime.dead_queue_avoid(dead_queue_avoid);
         if let Some(handle) = ix_nets {
             runtime.ix_nets(handle);
         }
@@ -2216,6 +2219,7 @@ mod completeness_gate_tests {
             require_table_complete: require,
             steer_at_start: false,
             steer_inbound_first: false,
+            dead_queue_avoid: true,
             unresolvable_ix_withhold: true,
             steer_exempts: vec![],
             local_routes: vec![],
