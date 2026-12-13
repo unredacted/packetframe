@@ -46,6 +46,10 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 - IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
 
+**neigh-snoop**
+
+- Route-server coverage uses less memory and spends less time in the capture engine when many received prefixes share a next hop. Coverage counts and configuration stay the same. [#485](https://github.com/unredacted/packetframe/pull/485)
+
 **vpp-offload**
 
 - Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
