@@ -46,11 +46,46 @@
 //! tears VPP down and starts a fresh one under its usual backoff, with
 //! traffic on the eBPF fast path meanwhile, instead of steering into a
 //! port that drops it.
+//!
+//! ## While steered: [`QueueWatch`]
+//!
+//! Verify reads the queues once, when a VPP is new. A queue can also
+//! stop on a VPP that has forwarded for days: on the reference
+//! deployment (2026-12-12) one port's send queue sat at 1024 of 1024
+//! on a VPP five days old, every packet routed out of that port was
+//! dropped at enqueue (`no free tx slots`, ~13k/s), and nothing noticed
+//! — no verify was due, the link was up, the FIB was right — until an
+//! operator restarted VPP by hand. A fresh VPP cleared it, as the
+//! module docs above say it would.
+//!
+//! So a steered VPP's queues are read again every [`WATCH_EVERY`], with
+//! the same reading and the same two-look rule for a full send queue.
+//! One scan is not enough to act on in steady state: a port that is
+//! simply saturated can read full at both looks. A queue is called
+//! stuck only once it has been faulty at every scan for
+//! [`WATCH_PERSIST`] — a healthy queue at line rate drains between
+//! scans ten seconds apart — and then the watch asks for a fresh VPP,
+//! the restart an operator would order ([`crate::restart`]). It asks at
+//! most once per [`WATCH_RESTART_GAP`]: a queue that fills again on
+//! every fresh VPP is something a restart does not fix, and restarting
+//! into it again and again would only add the reload's interruption to
+//! the drops. Inside the gap the fault stays on the `ports` row.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How long after a full send queue it is read again.
 pub const TX_RECHECK: Duration = Duration::from_millis(250);
+
+/// How often a steered VPP's queues are read ([`QueueWatch`]).
+pub const WATCH_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a queue must be faulty at every scan before [`QueueWatch`]
+/// calls it stuck.
+pub const WATCH_PERSIST: Duration = Duration::from_secs(20);
+
+/// The least time between two restarts [`QueueWatch`] asks for.
+pub const WATCH_RESTART_GAP: Duration = Duration::from_secs(15 * 60);
 
 /// The command whose output [`parse`] reads.
 pub const COMMAND: &str = "show device debug";
@@ -95,6 +130,9 @@ pub struct DeviceQueues {
 pub struct QueueFault {
     pub interface: String,
     pub device: String,
+    /// Which queue: `rx 0`, `tx 0`. With the device, what
+    /// [`QueueWatch`] follows from scan to scan.
+    pub queue: String,
     /// What is wrong, in a phrase: `rx queue 0 has no receive buffers
     /// (aura 0xe limit 0)`.
     pub detail: String,
@@ -217,6 +255,7 @@ pub fn faults(first: &[DeviceQueues], second: Option<&[DeviceQueues]>) -> Vec<Qu
                 Queue::Rx { id, aura: Some(a) } if a.limit == 0 => out.push(QueueFault {
                     interface: iface.clone(),
                     device: d.device.clone(),
+                    queue: format!("rx {id}"),
                     detail: format!(
                         "rx queue {id} has no receive buffers (aura {:#x} limit 0: its buffer \
                          pool was never initialised)",
@@ -239,6 +278,7 @@ pub fn faults(first: &[DeviceQueues], second: Option<&[DeviceQueues]>) -> Vec<Qu
                         out.push(QueueFault {
                             interface: iface.clone(),
                             device: d.device.clone(),
+                            queue: format!("tx {id}"),
                             detail: format!(
                                 "tx queue {id} is full and not draining ({}/{} descriptors, \
                                  twice {} ms apart)",
@@ -254,6 +294,91 @@ pub fn faults(first: &[DeviceQueues], second: Option<&[DeviceQueues]>) -> Vec<Qu
         }
     }
     out
+}
+
+/// What one [`QueueWatch`] scan concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchVerdict {
+    /// Nothing faulty, or nothing faulty for long enough yet.
+    Clear,
+    /// Faulty for [`WATCH_PERSIST`] at every scan: replace VPP. The
+    /// watch has recorded the restart as asked for.
+    Restart(Vec<QueueFault>),
+    /// Stuck as above, but a restart was asked for less than
+    /// [`WATCH_RESTART_GAP`] ago: reported, not acted on.
+    Held(Vec<QueueFault>),
+}
+
+/// Follows a steered VPP's queues from scan to scan and decides when a
+/// fault has lasted long enough to replace VPP (module docs, "While
+/// steered"). Pure: the caller does the reading and the restart.
+#[derive(Debug, Default)]
+pub struct QueueWatch {
+    last_scan: Option<Instant>,
+    /// When each faulty queue, `(device, queue)`, was first seen faulty
+    /// in the current unbroken run of scans.
+    since: HashMap<(String, String), Instant>,
+    /// The faults that have lasted [`WATCH_PERSIST`], as last scanned.
+    stuck: Vec<QueueFault>,
+    last_restart: Option<Instant>,
+}
+
+impl QueueWatch {
+    /// Whether a scan is due.
+    pub fn due(&self, now: Instant) -> bool {
+        self.last_scan
+            .is_none_or(|t| now.saturating_duration_since(t) >= WATCH_EVERY)
+    }
+
+    /// Take one scan's faults. A queue missing from them has recovered
+    /// and starts over; one present in every scan for [`WATCH_PERSIST`]
+    /// is stuck.
+    pub fn observe(&mut self, now: Instant, faults: Vec<QueueFault>) -> WatchVerdict {
+        self.last_scan = Some(now);
+        let keys: Vec<(String, String)> = faults
+            .iter()
+            .map(|f| (f.device.clone(), f.queue.clone()))
+            .collect();
+        self.since.retain(|k, _| keys.contains(k));
+        for k in keys {
+            self.since.entry(k).or_insert(now);
+        }
+        self.stuck = faults
+            .into_iter()
+            .filter(|f| {
+                self.since
+                    .get(&(f.device.clone(), f.queue.clone()))
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= WATCH_PERSIST)
+            })
+            .collect();
+        if self.stuck.is_empty() {
+            return WatchVerdict::Clear;
+        }
+        let held = self
+            .last_restart
+            .is_some_and(|t| now.saturating_duration_since(t) < WATCH_RESTART_GAP);
+        if held {
+            return WatchVerdict::Held(self.stuck.clone());
+        }
+        self.last_restart = Some(now);
+        WatchVerdict::Restart(self.stuck.clone())
+    }
+
+    /// VPP is not steered (or is being replaced): what was seen belongs
+    /// to a VPP that is no longer carrying traffic, so the runs start
+    /// over. The restart gap is kept — it is about the port, not the
+    /// process.
+    pub fn reset(&mut self) {
+        self.last_scan = None;
+        self.since.clear();
+        self.stuck.clear();
+    }
+
+    /// The faults that have lasted long enough to be called stuck, as
+    /// of the last scan: what the `ports` row reports.
+    pub fn stuck(&self) -> &[QueueFault] {
+        &self.stuck
+    }
 }
 
 #[cfg(test)]
@@ -396,5 +521,125 @@ device 'pci/0002:03:00.1':
             assert!(!tx_suspect(&d));
             assert!(faults(&d, Some(&d)).is_empty(), "{text}");
         }
+    }
+
+    /// The 2026-12-12 reading: a healthy receive pool, the send queue
+    /// stuck at its size on a long-running VPP.
+    fn stuck_tx() -> Vec<QueueFault> {
+        let text = INCIDENT.replace("count 0 limit 0 avail 0", "count 16 limit 1024 avail 1008");
+        let d = parse(&text);
+        let f = faults(&d, Some(&d));
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].queue, "tx 0");
+        f
+    }
+
+    #[test]
+    fn faults_name_their_queue() {
+        let f = faults(&parse(INCIDENT), Some(&parse(INCIDENT)));
+        let q: Vec<&str> = f.iter().map(|f| f.queue.as_str()).collect();
+        assert_eq!(q, ["rx 0", "tx 0"]);
+    }
+
+    #[test]
+    fn a_queue_stuck_at_every_scan_for_the_persist_time_asks_for_one_restart() {
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        assert!(w.due(t0));
+        assert_eq!(w.observe(t0, stuck_tx()), WatchVerdict::Clear);
+        assert!(
+            w.stuck().is_empty(),
+            "one scan is not steady-state evidence"
+        );
+        assert!(!w.due(t0 + WATCH_EVERY / 2));
+        let t1 = t0 + WATCH_EVERY;
+        assert!(w.due(t1));
+        assert_eq!(w.observe(t1, stuck_tx()), WatchVerdict::Clear);
+        let t2 = t0 + WATCH_PERSIST;
+        match w.observe(t2, stuck_tx()) {
+            WatchVerdict::Restart(f) => {
+                assert_eq!(f.len(), 1);
+                assert_eq!(f[0].interface, "octeon1/0");
+            }
+            other => panic!("expected a restart, got {other:?}"),
+        }
+        assert_eq!(w.stuck().len(), 1, "reported on the ports row");
+        // Still stuck on the next scan: reported, and no second restart.
+        let t3 = t2 + WATCH_EVERY;
+        assert!(matches!(w.observe(t3, stuck_tx()), WatchVerdict::Held(_)));
+    }
+
+    #[test]
+    fn a_queue_that_drains_between_scans_starts_over() {
+        // A saturated port can read full at both looks of one scan; a
+        // healthy one drains by the next.
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        w.observe(t0, stuck_tx());
+        w.observe(t0 + WATCH_EVERY, Vec::new());
+        assert_eq!(
+            w.observe(t0 + WATCH_PERSIST, stuck_tx()),
+            WatchVerdict::Clear,
+            "the run was broken by the clean scan"
+        );
+        assert_eq!(
+            w.observe(t0 + WATCH_PERSIST + WATCH_EVERY, stuck_tx()),
+            WatchVerdict::Clear
+        );
+        assert!(matches!(
+            w.observe(t0 + 2 * WATCH_PERSIST, stuck_tx()),
+            WatchVerdict::Restart(_)
+        ));
+    }
+
+    #[test]
+    fn the_restart_gap_holds_a_second_restart_and_then_lets_it_through() {
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        w.observe(t0, stuck_tx());
+        assert!(matches!(
+            w.observe(t0 + WATCH_PERSIST, stuck_tx()),
+            WatchVerdict::Restart(_)
+        ));
+        // The fresh VPP steers, and the queue sticks again.
+        w.reset();
+        let t1 = t0 + WATCH_PERSIST + Duration::from_secs(120);
+        w.observe(t1, stuck_tx());
+        assert!(
+            matches!(
+                w.observe(t1 + WATCH_PERSIST, stuck_tx()),
+                WatchVerdict::Held(_)
+            ),
+            "inside the gap: reported, not restarted"
+        );
+        let t2 = t0 + WATCH_PERSIST + WATCH_RESTART_GAP;
+        assert!(matches!(
+            w.observe(t2, stuck_tx()),
+            WatchVerdict::Restart(_)
+        ));
+    }
+
+    #[test]
+    fn reset_forgets_the_runs_and_the_report() {
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        w.observe(t0, stuck_tx());
+        w.observe(t0 + WATCH_PERSIST, stuck_tx());
+        assert!(!w.stuck().is_empty());
+        w.reset();
+        assert!(w.stuck().is_empty());
+        assert!(w.due(t0 + WATCH_PERSIST), "a reset watch scans at once");
+        assert_eq!(
+            w.observe(t0 + WATCH_PERSIST, stuck_tx()),
+            WatchVerdict::Clear,
+            "a new run, not the old one"
+        );
+    }
+
+    #[test]
+    fn a_healthy_scan_is_clear() {
+        let mut w = QueueWatch::default();
+        assert_eq!(w.observe(Instant::now(), Vec::new()), WatchVerdict::Clear);
+        assert!(w.stuck().is_empty());
     }
 }

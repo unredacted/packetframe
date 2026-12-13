@@ -173,6 +173,17 @@ pub mod kind {
     /// (`port`, `drops_per_second`, `queue0_share`, `dropping`).
     /// Rate-limited at the source.
     pub const KERNEL_PATH_DROPPING: &str = "kernel_path_dropping";
+    /// A steered port's kernel receive queues were found dead: they take
+    /// no frames while the NIC drops every frame RSS hashes to them
+    /// (`port`, `queues`, `dead: true`), or none is any more (`dead:
+    /// false`).
+    pub const KERNEL_QUEUE_DEAD: &str = "kernel_queue_dead";
+    /// PacketFrame took a steered port's dead kernel receive queues out
+    /// of its RSS indirection table, or put the table back (`port`,
+    /// `queues`, `action`: `applied`, `failed`, `leaking`, `restored`,
+    /// `restore_failed`, `left` when the table was someone else's by
+    /// then and nothing was written).
+    pub const KERNEL_QUEUE_AVOID: &str = "kernel_queue_avoid";
     /// An adopted resync's deferred diff ran: `door` says what released
     /// it (`quiet`, the route source loaded and quiet; `seeded`, the
     /// seeded-mirror door), with `path`, `steered`, `routes` (the mirror
