@@ -404,6 +404,14 @@ pub enum ModuleDirective {
     ///
     /// Default `off`. Read at attach.
     VppSteerInboundFirst(bool),
+    /// `dead-queue-avoid on|off` — whether a steered port's kernel
+    /// receive queues found dead (they take no frames while the NIC drops
+    /// every frame RSS hashes to them) are taken out of the port's RSS
+    /// indirection table, and the table put back once the port has been
+    /// re-opened.
+    ///
+    /// Default `on`. Read at attach.
+    VppDeadQueueAvoid(bool),
     /// `unresolvable-ix withhold|block` — what an unresolvable IPv4 route
     /// does when every next hop is on an exchange LAN (a v4 `prefix` of a
     /// neigh-snoop `ix-mode` bridge) and none has been heard from yet.
@@ -5904,6 +5912,11 @@ fn parse_module_directive(line: usize, s: &str) -> Result<ModuleDirective, Confi
             "off" => Ok(ModuleDirective::VppSteerInboundFirst(false)),
             _ => Err("steer-inbound-first expects on|off".to_string()),
         }),
+        "dead-queue-avoid" => parse_single_arg(line, rest, "dead-queue-avoid", |t| match t {
+            "on" => Ok(ModuleDirective::VppDeadQueueAvoid(true)),
+            "off" => Ok(ModuleDirective::VppDeadQueueAvoid(false)),
+            _ => Err("dead-queue-avoid expects on|off".to_string()),
+        }),
         "unresolvable-ix" => parse_single_arg(line, rest, "unresolvable-ix", |t| match t {
             "withhold" => Ok(ModuleDirective::VppUnresolvableIx(true)),
             "block" => Ok(ModuleDirective::VppUnresolvableIx(false)),
@@ -8780,6 +8793,25 @@ module vpp-offload
         let e = Config::parse(&format!("{base}  steer-inbound-first yes\n")).unwrap_err();
         assert!(
             format!("{e}").contains("steer-inbound-first expects on|off"),
+            "{e}"
+        );
+        for (v, want) in [("on", true), ("off", false)] {
+            let cfg = Config::parse(&format!("{base}  dead-queue-avoid {v}\n")).unwrap();
+            let vpp = cfg
+                .modules
+                .iter()
+                .find(|m| m.name == "vpp-offload")
+                .unwrap();
+            assert!(
+                vpp.directives
+                    .contains(&ModuleDirective::VppDeadQueueAvoid(want)),
+                "{:?}",
+                vpp.directives
+            );
+        }
+        let e = Config::parse(&format!("{base}  dead-queue-avoid yes\n")).unwrap_err();
+        assert!(
+            format!("{e}").contains("dead-queue-avoid expects on|off"),
             "{e}"
         );
         for (v, want) in [("withhold", true), ("block", false)] {
