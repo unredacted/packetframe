@@ -18,7 +18,7 @@
 //!     (they were in the BPF maps from before the reconnect but
 //!     bird didn't re-announce → stale).
 //!
-//! `Resync` and `InitiationComplete` walk the whole mirror, and
+//! `Resync` and a GC with unseen routes walk the whole mirror, and
 //! `PeerDown` the departed peer's prefixes, a [`WALK_CHUNK`] at a time,
 //! with commands held until the walk is done. A shutdown finishes a GC
 //! or a `PeerDown` still under way in one go.
@@ -51,7 +51,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +66,7 @@ use tracing::{debug, info, warn};
 
 use packetframe_common::fib::{IpPrefix, NeighEvent, PeerId, ResolvedRouteSink, RouteEvent};
 
+use crate::fib::advertisements::{Advertisement, Advertisements, NexthopCache, Nexthops};
 use crate::fib::local_nexthops::{
     awaiting_summary, kernel_local_addrs, LocalNexthops, NeighVerdict, SlotAction,
 };
@@ -156,6 +157,11 @@ const REPROBE_BATCH: usize = 256;
 /// copy would be garbage-collected as unseen at the next
 /// `InitiationComplete`, deleting a route the source still has.
 const SEED_CHUNK: usize = 2048;
+
+/// One UPDATE can carry thousands of changes. Bound the time before
+/// neighbour events and other commands get another turn, and the work
+/// already queued if the peer disconnects while the sender is waiting.
+pub(super) const UPDATE_BATCH: usize = 64;
 
 /// Prefixes a `Resync` mark walk, an `InitiationComplete` GC or a
 /// `PeerDown` visits per pass of the run loop, giving the worker back to
@@ -304,6 +310,9 @@ fn family_index(prefix: &IpPrefix) -> usize {
 struct FamilyBudget {
     limit: usize,
     adverts: usize,
+    /// Live route-source advertisements, including unseen ones until GC.
+    /// Counts paths, not distinct prefixes. FIB repair debt is separate.
+    session_adverts: usize,
 }
 
 impl FamilyBudget {
@@ -311,29 +320,42 @@ impl FamilyBudget {
         Self {
             limit: limit as usize,
             adverts: 0,
+            session_adverts: 0,
         }
     }
 
     /// Reserve only growth: a prefix that already holds a slot (`slots`
     /// counts it) and an advertisement that already exists cost nothing.
+    /// `new_advert` is the owner of a new path, or `None` for a refresh.
     fn reserve(
         &mut self,
         slots: usize,
         new_prefix: bool,
-        new_advert: bool,
+        new_advert: Option<PeerId>,
         paths: usize,
     ) -> Result<(), &'static str> {
         if new_prefix && slots >= self.limit {
             return Err("prefix budget exhausted");
         }
-        if new_advert
-            && (self.adverts >= self.limit.saturating_mul(MAX_ECMP_PATHS)
-                || paths >= MAX_ADVERTS_PER_PREFIX)
-        {
-            return Err("advertisement budget exhausted");
+        if let Some(peer) = new_advert {
+            if self.adverts >= self.limit.saturating_mul(MAX_ECMP_PATHS)
+                || paths >= MAX_ADVERTS_PER_PREFIX
+            {
+                return Err("advertisement budget exhausted");
+            }
+            self.adverts += 1;
+            if is_session_peer(peer) {
+                self.session_adverts += 1;
+            }
         }
-        self.adverts += usize::from(new_advert);
         Ok(())
+    }
+
+    fn release(&mut self, peer: PeerId, paths: usize) {
+        self.adverts -= paths;
+        if is_session_peer(peer) {
+            self.session_adverts -= paths;
+        }
     }
 }
 
@@ -343,38 +365,61 @@ mod admission_tests {
 
     #[test]
     fn a_prefix_that_holds_a_slot_is_never_refused_one() {
+        let peer = Some(PeerId(1));
         let mut budget = FamilyBudget::new(2);
-        budget.reserve(0, true, true, 0).unwrap();
-        budget.reserve(1, true, true, 0).unwrap();
-        assert!(budget.reserve(2, true, true, 0).is_err());
+        budget.reserve(0, true, peer, 0).unwrap();
+        budget.reserve(1, true, peer, 0).unwrap();
+        assert!(budget.reserve(2, true, peer, 0).is_err());
         // A refresh, and a new path on a prefix that holds a slot.
-        budget.reserve(2, false, false, 1).unwrap();
-        budget.reserve(2, false, true, 1).unwrap();
+        budget.reserve(2, false, None, 1).unwrap();
+        budget.reserve(2, false, peer, 1).unwrap();
         assert_eq!(budget.adverts, 3);
+        assert_eq!(budget.session_adverts, 3);
     }
 
     #[test]
     fn add_path_and_backup_tiers_have_finite_ownership() {
+        let peer = Some(PeerId(1));
         let mut budget = FamilyBudget::new(1);
         for count in 0..MAX_ECMP_PATHS {
             budget
-                .reserve(usize::from(count > 0), count == 0, true, count)
+                .reserve(usize::from(count > 0), count == 0, peer, count)
                 .unwrap();
         }
-        assert!(budget.reserve(1, false, true, MAX_ECMP_PATHS).is_err());
-        assert!(budget.reserve(1, false, false, MAX_ECMP_PATHS).is_ok());
+        assert!(budget.reserve(1, false, peer, MAX_ECMP_PATHS).is_err());
+        assert!(budget.reserve(1, false, None, MAX_ECMP_PATHS).is_ok());
         assert_eq!(budget.adverts, MAX_ECMP_PATHS);
+        assert_eq!(budget.session_adverts, MAX_ECMP_PATHS);
         let mut larger = FamilyBudget::new(500);
         for count in 0..MAX_ADVERTS_PER_PREFIX {
             larger
-                .reserve(usize::from(count > 0), count == 0, true, count)
+                .reserve(usize::from(count > 0), count == 0, peer, count)
                 .unwrap();
         }
         assert!(larger
-            .reserve(1, false, true, MAX_ADVERTS_PER_PREFIX)
+            .reserve(1, false, peer, MAX_ADVERTS_PER_PREFIX)
             .is_err());
         // Room for another prefix even though this prefix reached its own cap.
-        assert!(larger.reserve(1, true, true, 0).is_ok());
+        assert!(larger.reserve(1, true, peer, 0).is_ok());
+    }
+
+    #[test]
+    fn only_live_session_paths_count_toward_family_presence() {
+        let mut budget = FamilyBudget::new(1);
+        let local = PeerId::local_arp(33);
+        let peer = PeerId(1);
+        budget.reserve(0, true, Some(local), 0).unwrap();
+        assert_eq!(budget.session_adverts, 0);
+        for paths in 1..=3 {
+            budget.reserve(1, false, Some(peer), paths).unwrap();
+        }
+        budget.reserve(1, false, None, 4).unwrap();
+        budget.release(peer, 1);
+        assert_eq!(budget.session_adverts, 2);
+        budget.release(peer, 2);
+        assert_eq!((budget.adverts, budget.session_adverts), (1, 0));
+        budget.release(local, 1);
+        assert_eq!((budget.adverts, budget.session_adverts), (0, 0));
     }
 
     #[test]
@@ -543,6 +588,51 @@ impl FibProgrammerHandle {
         rx.await.map_err(|_| ProgrammerError::Shutdown)?
     }
 
+    /// Dispatch one accepted BGP UPDATE or BMP RouteMonitoring frame.
+    /// Only Add/Del belong here. Await each chunk before constructing the
+    /// next, so neither a later frame nor End-of-RIB can get ahead of it.
+    /// An interrupted wait can still have changed the mirror.
+    pub(super) async fn apply_update(
+        &self,
+        mut changes: impl Iterator<Item = RouteEvent>,
+        resync_owed: &AtomicBool,
+        peer_id: PeerId,
+    ) {
+        let report = |outcome: Result<(), ProgrammerError>| {
+            if let Err(e) = outcome {
+                if !matches!(e, ProgrammerError::Admission(_)) {
+                    warn!(?peer_id, error = %e, "route event dispatch failed");
+                }
+            }
+        };
+        while let Some(first) = changes.next() {
+            resync_owed.store(true, Ordering::Release);
+            let Some(second) = changes.next() else {
+                // Avoid batch allocations for a one-prefix UPDATE.
+                report(self.apply_route_event(first).await);
+                return;
+            };
+            let rest = changes.by_ref().take(UPDATE_BATCH - 2);
+            let mut events = Vec::with_capacity(2 + rest.size_hint().1.unwrap_or(UPDATE_BATCH - 2));
+            events.extend([first, second]);
+            events.extend(rest);
+            let count = events.len();
+            let (reply, rx) = oneshot::channel();
+            let cmd = Command::ApplyRouteBatch(RouteBatch { events, reply });
+            if self.tx.send(cmd).await.is_ok() {
+                if let Ok(outcomes) = rx.await {
+                    outcomes.into_iter().for_each(report);
+                    continue;
+                }
+            }
+            // Same outcome as a failed single send or dropped reply for
+            // each change. Still consume the UPDATE for family tracking.
+            for _ in 0..count {
+                report(Err(ProgrammerError::Shutdown));
+            }
+        }
+    }
+
     /// [`Self::apply_route_event`] without waiting for the event to be
     /// applied: it is queued behind every command sent before it, which
     /// is all the ordering either method gives, and its outcome is not
@@ -625,11 +715,8 @@ impl FibProgrammerHandle {
     /// then revokes, stickily, for a family nobody forgot to declare
     /// (review finding, PR #234).
     ///
-    /// Booleans rather than counts because counts would have to be
-    /// deduplicated: a prefix several sessions advertise sits in every
-    /// one of their sets, so a per-peer sum is an upper bound that
-    /// reads like a measurement. The question being asked is only
-    /// "is this family present at all".
+    /// Each path counts toward presence. For distinct prefixes across
+    /// paths and peers use [`Self::session_route_counts`].
     pub async fn session_families(&self) -> Result<(bool, bool), ProgrammerError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -698,11 +785,28 @@ impl FibProgrammerHandle {
         identity: String,
         written_at_unix: u64,
     ) -> Result<Result<EncodedLedger, &'static str>, String> {
+        self.replica_snapshot_until(
+            identity,
+            written_at_unix,
+            Instant::now() + super::replica::SNAPSHOT_BUDGET,
+        )
+        .await
+    }
+
+    /// The periodic pusher starts its budget before spawning the task
+    /// that queues this request. Don't start encoding past that deadline.
+    pub async fn replica_snapshot_until(
+        &self,
+        identity: String,
+        written_at_unix: u64,
+        deadline: Instant,
+    ) -> Result<Result<EncodedLedger, &'static str>, String> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::ReplicaSnapshot {
                 identity,
                 written_at_unix,
+                deadline,
                 reply: tx,
             })
             .await
@@ -820,13 +924,13 @@ impl ApplyGate {
         self.open.send_replace(true);
     }
 
-    /// How many `ApplyRouteEvent`s have reached the actor, held or not.
+    /// How many apply commands (single or batch) have reached the actor.
     pub(crate) fn arrived(&self) -> usize {
         self.arrived.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-/// [`recording_handle`] whose actor holds the first `ApplyRouteEvent`
+/// [`recording_handle`] whose actor holds the first route apply
 /// until the gate opens: a programmer stalled mid-ingest. Serial like
 /// the real actor, so nothing queued behind the held apply is answered
 /// either — the route source's await on it simply does not return.
@@ -890,18 +994,30 @@ fn spawn_recorder(
     tokio::spawn(async move {
         let mut next_id: NexthopId = 1;
         while let Some(cmd) = rx.recv().await {
+            if matches!(
+                cmd,
+                Command::ApplyRouteEvent { .. } | Command::ApplyRouteBatch(_)
+            ) {
+                if let Some((open, arrived)) = gate.as_mut() {
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // A dropped gate releases too: the test is over.
+                    let _ = open.wait_for(|open| *open).await;
+                }
+            }
             match cmd {
                 Command::ApplyRouteEvent { event, reply } => {
-                    if let Some((open, arrived)) = gate.as_mut() {
-                        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        // A dropped gate releases too: the test is over.
-                        let _ = open.wait_for(|open| *open).await;
-                    }
                     sink.events
                         .lock()
                         .expect("RouteEventLog poisoned")
-                        .push(event.clone());
+                        .push(event);
                     let _ = reply.send(Ok(()));
+                }
+                Command::ApplyRouteBatch(batch) => {
+                    let mut events = sink.events.lock().expect("RouteEventLog poisoned");
+                    batch.apply(|event| {
+                        events.push(event);
+                        Ok(())
+                    });
                 }
                 Command::ReprobeNow => {
                     sink.reprobe_nudges
@@ -952,6 +1068,21 @@ fn spawn_recorder(
     log
 }
 
+struct RouteBatch {
+    events: Vec<RouteEvent>,
+    reply: oneshot::Sender<Vec<Result<(), ProgrammerError>>>,
+}
+
+impl RouteBatch {
+    fn apply(self, change: impl FnMut(RouteEvent) -> Result<(), ProgrammerError>) {
+        // Collect each outcome, including those after an error. Never
+        // coalesce even adjacent changes to the same path.
+        let _ = self
+            .reply
+            .send(self.events.into_iter().map(change).collect());
+    }
+}
+
 enum Command {
     RegisterNexthop {
         ip: IpAddr,
@@ -968,6 +1099,7 @@ enum Command {
         event: RouteEvent,
         reply: oneshot::Sender<Result<(), ProgrammerError>>,
     },
+    ApplyRouteBatch(RouteBatch),
     /// Report `(routes_v4.len(), routes_v6.len())` from the
     /// programmer's mirror state. Used by the integrity checker.
     MirrorCounts {
@@ -979,7 +1111,9 @@ enum Command {
     },
     /// Report whether any route-source peer still holds an
     /// advertisement. See [`FibProgrammerHandle::has_session_routes`].
-    HasSessionRoutes { reply: oneshot::Sender<bool> },
+    HasSessionRoutes {
+        reply: oneshot::Sender<bool>,
+    },
     /// Report which families route-source routes occupy. See
     /// [`FibProgrammerHandle::session_families`].
     SessionFamilies {
@@ -990,7 +1124,9 @@ enum Command {
     /// FIB_CACHE_CFG themselves — the programmer is the map's sole
     /// writer, which serializes enable flips against generation bumps
     /// by construction.
-    SetCacheEnabled { on: bool },
+    SetCacheEnabled {
+        on: bool,
+    },
     /// v0.2.9 FDB-pin: set or clear a nexthop's pinned egress
     /// `(port_ifindex, vid)`. Fire-and-forget from the
     /// NeighborResolver (the only sender), which owns the AF_BRIDGE
@@ -998,7 +1134,10 @@ enum Command {
     /// applies the pin under the same seqlock as every other entry
     /// write. Idempotent: repeats with an unchanged pin are absorbed
     /// by the stored-state comparison.
-    SetNexthopPin { ip: IpAddr, pin: Option<(u32, u16)> },
+    SetNexthopPin {
+        ip: IpAddr,
+        pin: Option<(u32, u16)>,
+    },
     /// Re-probe every unresolved nexthop now. Fire-and-forget. See
     /// [`FibProgrammerHandle::reprobe_unresolved_now`].
     ReprobeNow,
@@ -1014,6 +1153,7 @@ enum Command {
     ReplicaSnapshot {
         identity: String,
         written_at_unix: u64,
+        deadline: Instant,
         reply: oneshot::Sender<Result<Result<EncodedLedger, &'static str>, String>>,
     },
     /// The route source has connected: seed from the standby's replica if
@@ -1116,67 +1256,23 @@ fn is_local_delivery(
     })
 }
 
-/// Per-route state tracked in userspace. The `fib_value` lets
-/// us unwind the BPF map entry on Del without a read-modify-write
-/// dance; `nexthop_ips` lets us decrement refcounts on the right
-/// nexthops; the advertisements map lets PeerDown identify all of a
-/// peer's contributions to this prefix without scanning every
-/// advertisement on the system.
-///
-/// The aggregated model: a prefix can carry contributions from
-/// multiple `(peer_id, path_id)` advertisements simultaneously. The
-/// installed FIB entry is recomputed as the union of next-hops
-/// across all advertisements after each mutation, and dedup'd via
-/// `alloc_ecmp_group`'s signature index.
+/// Advertisements change before recompute. Keep the last successful
+/// installation separately so a failed write can be retried and the
+/// right kernel IDs released when a replacement or withdrawal lands.
 #[derive(Debug)]
 struct RouteRecord {
     /// Per-advertisement nexthop, keyed by `(peer_id, path_id)`. A
     /// non-ADD-PATH source contributes one entry with `path_id =
     /// None`; an ADD-PATH-negotiated source contributes one entry
-    /// per `path_id` the peer transmitted. `BTreeMap` gives stable
-    /// iteration order so deterministic union computation feeds a
-    /// stable ECMP-group signature.
-    advertisements: BTreeMap<(PeerId, Option<u32>), Advertisement>,
+    /// per `path_id` the peer transmitted, in stable key order.
+    advertisements: Advertisements,
     /// Currently-installed FibValue in the BPF FIB map; mirrors
     /// what the data plane is reading.
     fib_value: FibValue,
     /// Currently-installed nexthop IPs (sorted, deduplicated).
     /// Mirrors what `fib_value` points at. Used to release refcounts
     /// when the union changes or the prefix is torn down.
-    nexthop_ips: Vec<IpAddr>,
-}
-
-/// A single advertisement contributing to a prefix's FIB entry.
-///
-/// One `RouteEvent::Add` produces one `Advertisement`; the
-/// per-advertisement nexthop set may be multi-element when the
-/// source is the legacy multi-NH `RouteEvent::Add` shape (e.g.,
-/// netlink-injected ECMP), but ADD-PATH sources emit one NH per
-/// advertisement and let the per-prefix union recompose the ECMP
-/// group.
-///
-/// `local_pref` carries the BGP LOCAL_PREF attribute when supplied
-/// by the source. The per-prefix recompute filters the NH union to
-/// the maximum local-pref tier across the prefix's advertisements,
-/// so an operator-encoded preference (e.g., IX peers at LP 150 vs
-/// transit at LP 100) survives ADD-PATH aggregation. `None` is
-/// treated as RFC 4271's default of 100 for the comparison.
-#[derive(Debug, Clone)]
-struct Advertisement {
-    nexthops: Vec<IpAddr>,
-    local_pref: Option<u32>,
-    /// The AS that originated it ([`RouteEvent::Add`]); `None` from a
-    /// non-BGP source, a path ending in a set, and a seeded advertisement
-    /// until its session announces it again (the ledger keeps no origin).
-    origin_asn: Option<u32>,
-    /// Resync-reconcile bookkeeping: true when this advertisement
-    /// was freshly Add'd (or refreshed) after the most recent
-    /// Resync; false when it was inherited from a prior session and
-    /// hasn't been re-announced. `InitiationComplete` GCs
-    /// advertisements whose flag is still false; the prefix's FIB
-    /// entry is then recomputed. Always true under a `local_arp` peer,
-    /// which belongs to no session ([`is_session_peer`]).
-    seen_this_session: bool,
+    nexthop_ips: Nexthops,
 }
 
 /// RFC 4271 §5.1.5: when LOCAL_PREF is absent, treat as the
@@ -1210,7 +1306,7 @@ const DEFAULT_LOCAL_PREF: u32 = 100;
 /// in (peer, path) order, that names one, among those carrying the chosen
 /// nexthop when there is one path, else in the tier.
 fn select_nexthops(
-    advertisements: &BTreeMap<(PeerId, Option<u32>), Advertisement>,
+    advertisements: &Advertisements,
     cap: Option<u32>,
 ) -> (Vec<IpAddr>, Option<u32>) {
     let lp = |adv: &Advertisement| adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF);
@@ -1310,14 +1406,17 @@ pub struct FibProgrammer {
     /// than the enum wrapper.
     routes_v4: HashMap<([u8; 4], u8), RouteRecord>,
     routes_v6: HashMap<([u8; 16], u8), RouteRecord>,
+    nexthop_lists: NexthopCache,
     /// `ecmp-max-local-pref`: above this LOCAL_PREF a prefix's top tier
     /// installs one nexthop instead of an ECMP group ([`select_nexthops`]).
     /// `None` (the directive absent) forms ECMP at every tier. Fixed for
     /// the process's life ([`Self::set_ecmp_max_local_pref`]).
     ecmp_max_local_pref: Option<u32>,
-    /// Per-peer index for O(1) PeerDown traversal. Values are keys
-    /// into `routes_v4` / `routes_v6`, the bool discriminates.
-    /// `true` = v4, `false` = v6.
+    /// The one listener peer that disconnects with Resync, never PeerDown.
+    /// Its prefixes need no reverse index, even during a ledger seed.
+    bgp_peer: Option<PeerId>,
+    /// PeerDown index for every other peer, including the resolver's.
+    /// Values are keys into `routes_v4` / `routes_v6` (`true` = v4).
     routes_by_peer: HashMap<PeerId, HashSet<(bool, [u8; 16], u8)>>,
 
     /// Indexed by address family (v4 first). No retry key for a refused prefix.
@@ -1349,8 +1448,8 @@ pub struct FibProgrammer {
     ///   over a prefix still installed with the withdrawn stream's
     ///   nexthops — which a second tier reads as "the GC finished, the
     ///   mirror is current".
-    /// - a `PeerDown` takes the peer's key out of `routes_by_peer`
-    ///   when its walk begins, so after a failure nothing else
+    /// - a `PeerDown` drains the peer's advertisements before
+    ///   recomputing, so after a failure nothing else
     ///   records that the prefix may still forward over the departed
     ///   peer's nexthops — which it does whenever another
     ///   advertisement (a `local_arp` /32) keeps the record alive and
@@ -1386,7 +1485,7 @@ pub struct FibProgrammer {
     /// what it holds, which is unsafe to free while the entry exists.
     ///
     /// Each entry holds a prefix slot ([`Self::prefix_slots`]).
-    undeleted: [HashMap<IpPrefix, (FibValue, Vec<IpAddr>)>; 2],
+    undeleted: [HashMap<IpPrefix, (FibValue, Nexthops)>; 2],
 
     // --- Second tier (Phase 4) ---
     /// Where the resolved FIB is announced, when a second forwarding
@@ -1553,10 +1652,7 @@ struct FibWrite {
     value: FibValue,
     /// The nexthops `value` holds references to, to release if the write
     /// fails.
-    allocated_ips: Vec<IpAddr>,
-    /// The record's installed value and nexthops before, to reclaim once
-    /// the write lands.
-    prior: Option<(FibValue, Vec<IpAddr>)>,
+    allocated_ips: Nexthops,
 }
 
 /// What [`FibProgrammer::recompute_prepare`] left to do.
@@ -1595,13 +1691,16 @@ struct PendingSeed {
 /// applied: what it visits, how far in, and the reply owed when it is
 /// done.
 struct PendingWalk {
-    /// Every prefix the walk visits, fixed when it began: for a `Resync`
-    /// or a GC the mirror's, and for a GC also each owed prefix
-    /// ([`FibProgrammer::recompute_owed`]) the mirror no longer holds; for
+    /// Every prefix the walk visits, fixed when it began: the mirror for
+    /// a `Resync` or a GC with unseen advertisements, plus every owed
+    /// prefix at GC (the only work on a fully confirmed mirror); for
     /// a `PeerDown` the departed peer's, out of `routes_by_peer`. Commands
     /// wait for the walk and nothing served between its chunks adds or
     /// removes a record, so the list stays current: a walk removes
     /// records only at its own cursor.
+    ///
+    /// An explicit PeerDown for the unindexed BGP peer can also visit
+    /// unrelated prefixes. Only matching advertisements are drained.
     prefixes: Vec<IpPrefix>,
     next: usize,
     started: Instant,
@@ -1622,9 +1721,8 @@ enum WalkKind {
         /// The first failed recompute. The GC still visits every prefix.
         first_err: Option<ProgrammerError>,
     },
-    /// `PeerDown`: the departed peer, whose advertisements leave every
-    /// prefix visited.
-    PeerDown { peer_id: PeerId },
+    /// `PeerDown`: prefixes that lost one or more of the peer's paths.
+    PeerDown { peer_id: PeerId, removed: usize },
 }
 
 /// A snapshot of the mirror as a ledger, ready to write.
@@ -1793,7 +1891,9 @@ impl FibProgrammer {
                 next_id: 0,
                 routes_v4: HashMap::new(),
                 routes_v6: HashMap::new(),
+                nexthop_lists: NexthopCache::default(),
                 ecmp_max_local_pref: None,
+                bgp_peer: None,
                 routes_by_peer: HashMap::new(),
                 route_budgets,
                 replay: ReplayState::Complete,
@@ -1846,6 +1946,14 @@ impl FibProgrammer {
                 recovery,
             },
         )
+    }
+
+    /// Before [`Self::run`], identify the configured BGP listener's
+    /// stable peer across seed, replay and reconnect. Never infer it
+    /// from the first route: a BMP station can also have just one peer.
+    pub fn set_bgp_peer(&mut self, peer: PeerId) {
+        assert!(is_session_peer(peer));
+        self.bgp_peer = Some(peer);
     }
 
     /// Seed the mirror from a route ledger before serving anything else.
@@ -1901,8 +2009,7 @@ impl FibProgrammer {
                 "seeded-at-start",
                 "this start seeded the route mirror from its own route ledger",
             ))
-        } else if self.session_event_seen || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
-        {
+        } else if self.session_event_seen || self.has_session_advertisements() {
             Some((
                 "mirror-not-empty",
                 "the route source had already sent this process routes",
@@ -2283,6 +2390,7 @@ impl FibProgrammer {
                 let _ = reply.send(self.unregister(ip));
             }
             Command::ApplyRouteEvent { event, reply } => self.on_route_event(event, reply),
+            Command::ApplyRouteBatch(batch) => batch.apply(|event| self.apply_change(event)),
             Command::MirrorCounts { reply } => {
                 let _ = reply.send((self.routes_v4.len(), self.routes_v6.len()));
             }
@@ -2290,42 +2398,11 @@ impl FibProgrammer {
                 let _ = reply.send(self.session_route_counts());
             }
             Command::HasSessionRoutes { reply } => {
-                // `routes_by_peer` drops a peer's entry when its last
-                // prefix goes, so a present key means live
-                // advertisements. Local-arp peers are the resolver's
-                // synthetic /32s, not any session's.
-                // Surviving advertisement owners are not the whole
-                // answer. A recompute that failed leaves the RECORD —
-                // and so the second tier — holding the departed
-                // session's nexthops, while its `PeerDown` has
-                // already removed that peer's key here (review
-                // finding). Anything owed a repair counts as session
-                // state until the repair lands.
                 let _ = reply.send(self.has_session_routes());
             }
             Command::SessionFamilies { reply } => {
-                // Early-exit per family: O(session peers), not O(routes),
-                // and it stops as soon as both answers are known.
-                let (mut v4, mut v6) = (false, false);
-                for (peer, keys) in &self.routes_by_peer {
-                    if !is_session_peer(*peer) {
-                        continue;
-                    }
-                    for (is_v4, _, _) in keys {
-                        if *is_v4 {
-                            v4 = true;
-                        } else {
-                            v6 = true;
-                        }
-                        if v4 && v6 {
-                            break;
-                        }
-                    }
-                    if v4 && v6 {
-                        break;
-                    }
-                }
-                let _ = reply.send((v4, v6));
+                let [v4, v6] = &self.route_budgets;
+                let _ = reply.send((v4.session_adverts != 0, v6.session_adverts != 0));
             }
             Command::SetCacheEnabled { on } => self.set_cache_enabled(on),
             Command::SetNexthopPin { ip, pin } => self.set_nexthop_pin(ip, pin),
@@ -2340,12 +2417,21 @@ impl FibProgrammer {
             Command::ReplicaSnapshot {
                 identity,
                 written_at_unix,
+                deadline,
                 reply,
             } => {
                 use crate::fib::replica::{
                     NOTHING_LOADING, NOTHING_NO_ROUTES, NOTHING_UNCONFIRMED,
                 };
-                let r = if !self.has_session_routes() {
+                // The pusher can time out while its spawned task still
+                // holds the receiver. Check here, after any seed or walk.
+                // A stop's EncodeLedger above has no such deadline.
+                if reply.is_closed() {
+                    return;
+                }
+                let r = if Instant::now() >= deadline {
+                    Err("replica snapshot deadline expired in the programmer queue".into())
+                } else if !self.has_session_routes() {
                     Ok(Err(NOTHING_NO_ROUTES))
                 } else if self.unseen_session > 0 {
                     // Before loading: after a `Resync` both hold, and
@@ -2368,12 +2454,17 @@ impl FibProgrammer {
         }
     }
 
-    /// Whether the mirror holds route-source state: see
-    /// [`Command::HasSessionRoutes`]'s arm.
+    fn has_session_advertisements(&self) -> bool {
+        self.route_budgets.iter().any(|b| b.session_adverts != 0)
+    }
+
+    /// A failed recompute can leave the departed session's nexthops
+    /// installed after its last advertisement went away. Count that
+    /// debt until the repair lands, even with neither family present.
     fn has_session_routes(&self) -> bool {
         self.replay != ReplayState::Complete
             || !self.recompute_owed.is_empty()
-            || self.routes_by_peer.keys().any(|p| is_session_peer(*p))
+            || self.has_session_advertisements()
     }
 
     // --- Route ledger ---
@@ -2499,7 +2590,8 @@ impl FibProgrammer {
         let key = (a.peer, a.path_id);
         if self
             .lookup_mirror(&prefix)
-            .is_some_and(|r| r.advertisements.contains_key(&key))
+            .and_then(|r| r.advertisements.get(&key))
+            .is_some()
         {
             return Ok(false);
         }
@@ -2513,10 +2605,7 @@ impl FibProgrammer {
                 seen_this_session: false,
             },
         );
-        self.routes_by_peer
-            .entry(a.peer)
-            .or_default()
-            .insert(prefix_peer_key(&prefix));
+        self.index_new_advertisement(a.peer, &prefix);
         self.unseen_session += 1;
         Ok(true)
     }
@@ -2688,7 +2777,8 @@ impl FibProgrammer {
 
     /// After an `InitiationComplete` GC: nothing unseen is left, so
     /// nothing is unconfirmed. The first such GC after a seed closes it.
-    /// `unseen` is the GC's recount over every record it visited.
+    /// `unseen` is the GC's recount over every record it visited. A
+    /// repairs-only pass starts with no unseen advertisements.
     fn after_gc(&mut self, removed: Option<usize>, unseen: u64) {
         // The first `InitiationComplete` GC, seed or no seed, when nothing
         // better can say the mirror is whole: with a completeness authority
@@ -2820,7 +2910,7 @@ impl FibProgrammer {
                          fam: &mut super::route_ledger::FamilyCounts| {
             for rec in recs {
                 let mut n = 0u32;
-                for ((peer, _), adv) in &rec.advertisements {
+                for ((peer, _), adv) in rec.advertisements.iter() {
                     if !session(peer, adv) {
                         continue;
                     }
@@ -2829,7 +2919,7 @@ impl FibProgrammer {
                     if peer_set.insert(*peer) {
                         peers.push(*peer);
                     }
-                    for nh in &adv.nexthops {
+                    for nh in adv.nexthops.iter() {
                         if nh_set.insert(*nh) {
                             nexthops.push(*nh);
                         }
@@ -3953,7 +4043,7 @@ impl FibProgrammer {
     // --- Route event handling (Phase 3, RFC 7911 aggregation) ----------
 
     /// Apply `event` and answer `reply` with the outcome: at once, except
-    /// for `Resync` and `InitiationComplete`, which walk the whole mirror,
+    /// for `Resync` and `InitiationComplete`, which can walk the whole mirror,
     /// and a `PeerDown`, which walks the peer's prefixes, all answered
     /// when the walk is done (see [`WALK_CHUNK`]).
     fn on_route_event(
@@ -3961,16 +4051,6 @@ impl FibProgrammer {
         event: RouteEvent,
         reply: oneshot::Sender<Result<(), ProgrammerError>>,
     ) {
-        // Whether a route source has spoken: the replica's adoption window
-        // ([`Self::adopt_replica`]). The resolver's own Add and Del are not
-        // a route source's; `Resync` and `InitiationComplete` only ever are.
-        self.session_event_seen |= match &event {
-            RouteEvent::PeerUp { .. } => false,
-            RouteEvent::Add { peer_id, .. }
-            | RouteEvent::Del { peer_id, .. }
-            | RouteEvent::PeerDown { peer_id } => is_session_peer(*peer_id),
-            RouteEvent::Resync | RouteEvent::InitiationComplete => true,
-        };
         let outcome = match event {
             RouteEvent::PeerUp { peer_id, .. } => {
                 // Informational. Per-peer state is initialized lazily
@@ -3979,35 +4059,29 @@ impl FibProgrammer {
                 Ok(())
             }
             RouteEvent::PeerDown { peer_id } => {
+                self.session_event_seen |= is_session_peer(peer_id);
                 if self.replay == ReplayState::Missed {
                     self.recovery.request();
                 }
-                return self.start_walk(WalkKind::PeerDown { peer_id }, reply);
+                return self.start_walk(
+                    WalkKind::PeerDown {
+                        peer_id,
+                        removed: 0,
+                    },
+                    reply,
+                );
             }
-            RouteEvent::Add {
-                peer_id,
-                prefix,
-                nexthops,
-                path_id,
-                local_pref,
-                origin_asn,
-            } => self.add_route(peer_id, prefix, nexthops, path_id, (local_pref, origin_asn)),
-            RouteEvent::Del {
-                peer_id,
-                prefix,
-                path_id,
-            } => {
-                self.note_session_route(peer_id);
-                self.del_route(peer_id, prefix, path_id)
-            }
+            RouteEvent::Add { .. } | RouteEvent::Del { .. } => self.apply_change(event),
             RouteEvent::Resync => {
                 // The session went down: the next one streams its table
                 // again, and until its `InitiationComplete` the mirror is
                 // not that table.
+                self.session_event_seen = true;
                 self.session_loaded = false;
                 return self.start_walk(WalkKind::Mark { marked: 0 }, reply);
             }
             RouteEvent::InitiationComplete => {
+                self.session_event_seen = true;
                 let gc = WalkKind::Gc {
                     removed: 0,
                     unseen: 0,
@@ -4017,6 +4091,35 @@ impl FibProgrammer {
             }
         };
         let _ = reply.send(outcome);
+    }
+
+    /// Single and batched updates share the same admission, map writes,
+    /// repair tracking and replica adoption window. The resolver's own
+    /// Add and Del do not close that window.
+    fn apply_change(&mut self, event: RouteEvent) -> Result<(), ProgrammerError> {
+        match event {
+            RouteEvent::Add {
+                peer_id,
+                prefix,
+                nexthops,
+                path_id,
+                local_pref,
+                origin_asn,
+            } => {
+                self.session_event_seen |= is_session_peer(peer_id);
+                self.add_route(peer_id, prefix, nexthops, path_id, (local_pref, origin_asn))
+            }
+            RouteEvent::Del {
+                peer_id,
+                prefix,
+                path_id,
+            } => {
+                self.session_event_seen |= is_session_peer(peer_id);
+                self.note_session_route(peer_id);
+                self.del_route(peer_id, prefix, path_id)
+            }
+            _ => unreachable!("UPDATEs carry only Add and Del"),
+        }
     }
 
     /// `attrs`: the announcement's LOCAL_PREF and origin AS.
@@ -4058,16 +4161,24 @@ impl FibProgrammer {
     // --- Resync, InitiationComplete and PeerDown walks ---
 
     /// Begin a walk, owing `reply` until it is done: over the mirror for a
-    /// `Resync` or a GC, over the departed peer's prefixes for a
-    /// `PeerDown`. A `PeerDown` for a peer with nothing in the mirror is
-    /// answered at once.
+    /// `Resync` or a GC, over the departed peer's prefixes for an
+    /// indexed `PeerDown`, with a mirror walk for the BGP peer.
     ///
     /// The prefixes are copied out up front because a `HashMap` or
     /// `HashSet` walk cannot be resumed across the run loop's passes. That
     /// copy is the one pass left unchunked: keys only, no syscall, no
     /// second-tier call, no allocation per prefix.
     fn start_walk(&mut self, kind: WalkKind, reply: oneshot::Sender<Result<(), ProgrammerError>>) {
-        let mut prefixes = match &kind {
+        let prefixes = match &kind {
+            // A seed counts each unseen advertisement, Resync recounts
+            // them and every replacement, withdrawal and peer drain
+            // clears its own marks. With none left, only repairs can
+            // require a recompute, including failed deletes whose record
+            // is gone. Even an empty GC must run finish_walk for admission
+            // recovery, seed reconciliation and replica readiness.
+            WalkKind::Gc { .. } if self.unseen_session == 0 => {
+                self.recompute_owed.iter().copied().collect()
+            }
             WalkKind::Mark { .. } | WalkKind::Gc { .. } => {
                 let mut all = Vec::with_capacity(self.routes_v4.len() + self.routes_v6.len());
                 all.extend(
@@ -4080,11 +4191,22 @@ impl FibProgrammer {
                         .keys()
                         .map(|&(addr, prefix_len)| IpPrefix::V6 { addr, prefix_len }),
                 );
+                if matches!(kind, WalkKind::Gc { .. }) {
+                    all.extend(
+                        self.recompute_owed
+                            .iter()
+                            .filter(|p| self.lookup_mirror(p).is_none())
+                            .copied(),
+                    );
+                }
                 all
+            }
+            WalkKind::PeerDown { peer_id, .. } if Some(*peer_id) == self.bgp_peer => {
+                self.bgp_peer_down_prefixes()
             }
             // The peer's whole index entry goes here rather than prefix by
             // prefix: `drain_peer_advertisements` leaves it to the caller.
-            WalkKind::PeerDown { peer_id } => match self.routes_by_peer.remove(peer_id) {
+            WalkKind::PeerDown { peer_id, .. } => match self.routes_by_peer.remove(peer_id) {
                 Some(keys) => keys.into_iter().map(peer_key_prefix).collect(),
                 None => {
                     let _ = reply.send(Ok(()));
@@ -4092,25 +4214,18 @@ impl FibProgrammer {
                 }
             },
         };
-        if matches!(kind, WalkKind::Gc { .. }) {
-            // Carry forward whatever a previous GC left unreconciled — see
-            // `recompute_owed` — including a prefix whose record is gone.
-            // Starting from nothing is what made a retry report success
-            // over work it had not done.
-            prefixes.extend(
-                self.recompute_owed
-                    .iter()
-                    .filter(|p| self.lookup_mirror(p).is_none())
-                    .copied(),
-            );
-        }
-        self.walk = Some(PendingWalk {
+        let walk = PendingWalk {
             prefixes,
             next: 0,
             started: Instant::now(),
             kind,
             reply,
-        });
+        };
+        if walk.prefixes.is_empty() {
+            self.finish_walk(walk);
+        } else {
+            self.walk = Some(walk);
+        }
     }
 
     /// Apply the next [`WALK_CHUNK`] prefixes of the pending walk,
@@ -4132,7 +4247,9 @@ impl FibProgrammer {
                     *removed += gone;
                     *unseen += left;
                 }
-                WalkKind::PeerDown { peer_id } => self.drop_peer_prefix(*peer_id, prefix),
+                WalkKind::PeerDown { peer_id, removed } => {
+                    *removed += usize::from(self.drop_peer_prefix(*peer_id, prefix));
+                }
             }
         }
         w.next = end;
@@ -4212,23 +4329,49 @@ impl FibProgrammer {
         (removed, unseen)
     }
 
+    /// BGP disconnects with Resync. For an explicit PeerDown from a
+    /// generic caller, snapshot keys only in families with session paths.
+    /// Leave the ownership check to the chunked drain.
+    fn bgp_peer_down_prefixes(&self) -> Vec<IpPrefix> {
+        debug_assert!(self
+            .bgp_peer
+            .is_none_or(|p| !self.routes_by_peer.contains_key(&p)));
+        let [v4, v6] = &self.route_budgets;
+        let mut prefixes = Vec::new();
+        if v4.session_adverts != 0 {
+            prefixes.extend(
+                self.routes_v4
+                    .keys()
+                    .map(|&(addr, prefix_len)| IpPrefix::V4 { addr, prefix_len }),
+            );
+        }
+        if v6.session_adverts != 0 {
+            prefixes.extend(
+                self.routes_v6
+                    .keys()
+                    .map(|&(addr, prefix_len)| IpPrefix::V6 { addr, prefix_len }),
+            );
+        }
+        prefixes
+    }
+
     /// Drop every advertisement `peer_id` contributed to `prefix` and
     /// recompute it: torn down when they were its only ones, otherwise
     /// kept, possibly with a narrower nexthop set, for the other peers'.
-    fn drop_peer_prefix(&mut self, peer_id: PeerId, prefix: IpPrefix) {
+    fn drop_peer_prefix(&mut self, peer_id: PeerId, prefix: IpPrefix) -> bool {
         if self.drain_peer_advertisements(peer_id, &prefix) == 0 {
-            return;
+            return false;
         }
         if let Err(e) = self.recompute_fib_entry(prefix) {
-            // Owed, not merely logged. The peer's key left
-            // `routes_by_peer` when the walk began, so once the
-            // recompute fails nothing else records that this prefix
+            // Owed, not merely logged. The advertisements are gone,
+            // so nothing else records that this prefix
             // may still be forwarding over the departed peer's
             // nexthops — and it does, whenever another advertisement
             // (a `local_arp` /32) keeps the record alive and the
             // mirror keeps its pre-failure `nexthop_ips`.
             warn!(?peer_id, ?prefix, error = %e, "recompute after PeerDown failed");
         }
+        true
     }
 
     /// The walk's last chunk is done: its bookkeeping, its log line and
@@ -4293,10 +4436,10 @@ impl FibProgrammer {
             // `Ok` whatever a recompute did: a failed one is owed, and the
             // BMP station asks the mirror rather than this reply whether
             // the wipe left anything.
-            WalkKind::PeerDown { peer_id } => {
+            WalkKind::PeerDown { peer_id, removed } => {
                 info!(
                     ?peer_id,
-                    prefix_count = w.prefixes.len(),
+                    prefix_count = removed,
                     took_ms,
                     "PeerDown: withdrew peer's advertisements"
                 );
@@ -4315,7 +4458,7 @@ impl FibProgrammer {
         peer: PeerId,
         path: Option<u32>,
         mut nexthops: Vec<IpAddr>,
-    ) -> Result<Vec<IpAddr>, ProgrammerError> {
+    ) -> Result<Nexthops, ProgrammerError> {
         if nexthops.len() > MAX_ECMP_PATHS {
             nexthops.sort_unstable();
             nexthops.dedup();
@@ -4324,14 +4467,20 @@ impl FibProgrammer {
         let new_prefix = !self.holds_slot(&prefix);
         let record = self.lookup_mirror(&prefix);
         let paths = record.map_or(0, |r| r.advertisements.len());
-        let new_advert = record.is_none_or(|r| !r.advertisements.contains_key(&(peer, path)));
+        let previous = record.and_then(|r| r.advertisements.get(&(peer, path)));
+        // Unchanged replay can reuse the exact allocation even if other
+        // prefixes have evicted it from the sharing cache.
+        let reuse = previous
+            .filter(|a| a.nexthops.as_ref() == nexthops)
+            .map(|a| Arc::clone(&a.nexthops));
+        let new_advert = previous.is_none();
         let budget = &mut self.route_budgets[family_index(&prefix)];
         let admitted = if nexthops.is_empty() {
             Err("advertisement has no nexthops")
         } else if nexthops.len() > MAX_ECMP_PATHS {
             Err("advertisement exceeds the supported nexthop width")
         } else {
-            budget.reserve(slots, new_prefix, new_advert, paths)
+            budget.reserve(slots, new_prefix, new_advert.then_some(peer), paths)
         };
         if let Err(reason) = admitted {
             // A replacement confirms the key still exists, even if its new
@@ -4369,20 +4518,18 @@ impl FibProgrammer {
             }
             return Err(ProgrammerError::Admission(reason));
         }
-        nexthops.shrink_to_fit();
-        Ok(nexthops)
+        Ok(reuse.unwrap_or_else(|| self.nexthop_lists.share(&nexthops)))
     }
 
     /// Insert or replace `advertisements[(peer_id, path_id)]` on
-    /// `prefix`'s record, creating the record if absent. Keeps the
-    /// `routes_by_peer` index in sync. Recompute is the caller's
+    /// `prefix`'s record after admission. Recompute is the caller's
     /// responsibility.
     fn upsert_advertisement(
         &mut self,
         peer_id: PeerId,
         prefix: IpPrefix,
         path_id: Option<u32>,
-        nexthops: Vec<IpAddr>,
+        nexthops: Nexthops,
         (local_pref, origin_asn): (Option<u32>, Option<u32>),
     ) {
         let key = (peer_id, path_id);
@@ -4394,10 +4541,9 @@ impl FibProgrammer {
         };
         let rec = self.upsert_empty_record(prefix);
         let prior = rec.advertisements.insert(key, adv);
-        self.routes_by_peer
-            .entry(peer_id)
-            .or_default()
-            .insert(prefix_peer_key(&prefix));
+        if prior.is_none() {
+            self.index_new_advertisement(peer_id, &prefix);
+        }
         self.note_unseen_cleared(peer_id, prior.is_some_and(|p| !p.seen_this_session));
     }
 
@@ -4418,16 +4564,18 @@ impl FibProgrammer {
         let Some(removed) = removed else {
             return false;
         };
-        self.route_budgets[family_index(prefix)].adverts -= 1;
-        self.maybe_clear_peer_index(peer_id, prefix);
+        self.route_budgets[family_index(prefix)].release(peer_id, 1);
+        if Some(peer_id) != self.bgp_peer {
+            self.maybe_clear_peer_index(peer_id, prefix);
+        }
         self.note_unseen_cleared(peer_id, !removed.seen_this_session);
         true
     }
 
     /// Remove every advertisement on `prefix` that originated from
     /// `peer_id`. Returns the number removed. `routes_by_peer`
-    /// cleanup is the caller's responsibility (a `PeerDown` takes the
-    /// peer's whole entry when its walk begins).
+    /// cleanup is the caller's responsibility (a `PeerDown` takes an
+    /// indexed peer's whole entry when its walk begins).
     fn drain_peer_advertisements(&mut self, peer_id: PeerId, prefix: &IpPrefix) -> usize {
         let (drained, unseen) = match self.lookup_mirror_mut(prefix) {
             Some(rec) => {
@@ -4444,12 +4592,23 @@ impl FibProgrammer {
             }
             None => (0, 0),
         };
-        self.route_budgets[family_index(prefix)].adverts -= drained;
+        self.route_budgets[family_index(prefix)].release(peer_id, drained);
         if unseen > 0 && is_session_peer(peer_id) {
             self.unseen_session = self.unseen_session.saturating_sub(unseen as u64);
             self.publish_unconfirmed();
         }
         drained
+    }
+
+    /// Seed and live inserts share this index. A replacement already
+    /// owns its prefix, including on replay.
+    fn index_new_advertisement(&mut self, peer: PeerId, prefix: &IpPrefix) {
+        if Some(peer) != self.bgp_peer {
+            self.routes_by_peer
+                .entry(peer)
+                .or_default()
+                .insert(prefix_peer_key(prefix));
+        }
     }
 
     /// Drop `prefix` from `routes_by_peer[peer_id]` when the peer has
@@ -4565,15 +4724,22 @@ impl FibProgrammer {
         // 1. The desired sorted, deduplicated NH set and the origin AS:
         // the prefix's top local-pref tier, whole or narrowed to one path
         // by `ecmp-max-local-pref` ([`select_nexthops`]).
-        let (desired_nhs, origin): (Vec<IpAddr>, Option<u32>) = match self.lookup_mirror(&prefix) {
-            Some(rec) => select_nexthops(&rec.advertisements, self.ecmp_max_local_pref),
-            None => (Vec::new(), None),
+        // A single path is already canonical, even above the cap.
+        // Only build a union for multiple advertisements or multiple
+        // hops. Compare by value before acquiring an installed reference.
+        let record = self.lookup_mirror(&prefix);
+        let single = record.and_then(|r| r.advertisements.single_path());
+        let (union, origin) = match (single, record) {
+            (Some(a), _) => (Vec::new(), a.origin_asn),
+            (_, Some(r)) => select_nexthops(&r.advertisements, self.ecmp_max_local_pref),
+            _ => (Vec::new(), None),
         };
+        let desired = single.map_or(union.as_slice(), |a| a.nexthops.as_ref());
         // Published whatever becomes of the FIB write below: it is a fact
         // about the routes, and an origin that changed with no nexthop
         // change still has to reach flow export.
         if let Some(table) = &self.asn_table {
-            if desired_nhs.is_empty() {
+            if desired.is_empty() {
                 table.remove(prefix);
             } else {
                 table.set(prefix, origin);
@@ -4581,7 +4747,7 @@ impl FibProgrammer {
         }
 
         // 2. Empty desired set: tear the prefix down.
-        if desired_nhs.is_empty() {
+        if desired.is_empty() {
             // Removal and withdrawal are one step — see
             // `withdraw_from_mirror`. In particular the `?` below can
             // no longer strand the second tier.
@@ -4616,8 +4782,8 @@ impl FibProgrammer {
             // of closing it, so the deferral is unconditional rather
             // than cache-gated — one lifecycle, strictly safer.
             let (fib_value, nexthop_ips) = installed;
-            self.reclaim_prior(Some(fib_value), nexthop_ips);
-            // The only place a prefix leaves the mirror — `desired_nhs`
+            self.reclaim_prior(fib_value, nexthop_ips);
+            // The only place a prefix leaves the mirror — `desired`
             // empty covers an explicit Withdraw, the last advertisement
             // going away, and PeerDown, because all three arrive here by
             // recomputing the union. `withdraw_from_mirror` has exactly
@@ -4629,26 +4795,23 @@ impl FibProgrammer {
         }
 
         // 3. No-change shortcut: identical NH set already installed.
-        let prior_state = self
-            .lookup_mirror(&prefix)
-            .map(|r| (r.fib_value, r.nexthop_ips.clone()));
-        let unchanged = matches!(&prior_state, Some((_, ips)) if *ips == desired_nhs);
-        if unchanged {
+        if record.is_some_and(|r| r.nexthop_ips.as_ref() == desired) {
             return Prepared::Settled(Ok(()));
         }
+        let desired_nhs = match single {
+            Some(a) => Arc::clone(&a.nexthops),
+            None => self.nexthop_lists.share(&union),
+        };
 
-        // 4. Allocate the new FibValue.
+        // 4. Allocate the new FibValue. Only the registered prefix of
+        // the immutable list needs unwinding on a partial failure.
         let mut nh_ids: Vec<NexthopId> = Vec::with_capacity(desired_nhs.len());
-        let mut allocated_ips: Vec<IpAddr> = Vec::with_capacity(desired_nhs.len());
-        for ip in &desired_nhs {
-            match self.register(*ip) {
-                Ok(id) => {
-                    nh_ids.push(id);
-                    allocated_ips.push(*ip);
-                }
+        for (i, &ip) in desired_nhs.iter().enumerate() {
+            match self.register(ip) {
+                Ok(id) => nh_ids.push(id),
                 Err(e) => {
-                    for done in &allocated_ips {
-                        let _ = self.unregister(*done);
+                    for &done in &desired_nhs[..i] {
+                        let _ = self.unregister(done);
                     }
                     return Prepared::Settled(Err(e));
                 }
@@ -4663,7 +4826,7 @@ impl FibProgrammer {
             match self.alloc_ecmp_group(&nh_ids, hash_mode) {
                 Ok(id) => FibValue::ecmp(id),
                 Err(e) => {
-                    for ip in &allocated_ips {
+                    for ip in desired_nhs.iter() {
                         let _ = self.unregister(*ip);
                     }
                     return Prepared::Settled(Err(e));
@@ -4673,8 +4836,7 @@ impl FibProgrammer {
         Prepared::Write(FibWrite {
             prefix,
             value: new_fib_value,
-            allocated_ips,
-            prior: prior_state,
+            allocated_ips: desired_nhs,
         })
     }
 
@@ -4690,7 +4852,6 @@ impl FibProgrammer {
             prefix,
             value: new_fib_value,
             allocated_ips,
-            prior: prior_state,
         } = w;
         // 5. Unwind the new allocation if the write failed, so the error
         // path leaves no lingering refcounts.
@@ -4698,7 +4859,7 @@ impl FibProgrammer {
             if new_fib_value.kind == FIB_KIND_ECMP {
                 self.free_ecmp_group(new_fib_value.idx);
             }
-            for ip in &allocated_ips {
+            for ip in allocated_ips.iter() {
                 let _ = self.unregister(*ip);
             }
             return Err(e);
@@ -4706,34 +4867,26 @@ impl FibProgrammer {
 
         // 6. Commit the swap in the mirror and reclaim prior
         // resources with the grace queue.
-        let (prior_fib, prior_nh_ips) = match prior_state {
-            Some((fv, ips)) => (Some(fv), ips),
-            None => (None, Vec::new()),
-        };
-        {
-            let rec = self
-                .lookup_mirror_mut(&prefix)
-                .expect("record present after upsert");
-            rec.fib_value = new_fib_value;
-            rec.nexthop_ips = allocated_ips;
-        }
+        // Only one write per prefix can be pending (seed_chunk_inner
+        // flushes before a duplicate). Move the old list out on success.
+        let rec = self
+            .lookup_mirror_mut(&prefix)
+            .expect("record present after upsert");
+        let prior_fib = std::mem::replace(&mut rec.fib_value, new_fib_value);
+        let prior_nh_ips = std::mem::replace(&mut rec.nexthop_ips, allocated_ips);
         self.reclaim_prior(prior_fib, prior_nh_ips);
         // The write replaced an entry whose delete had failed: the IDs it
         // pinned are unreferenced now, and its slot is this record's.
         if let Some((fib_value, nexthop_ips)) =
             self.undeleted[family_index(&prefix)].remove(&prefix)
         {
-            self.reclaim_prior(Some(fib_value), nexthop_ips);
+            self.reclaim_prior(fib_value, nexthop_ips);
         }
         // After the mirror commit, never before. The second tier is told
         // what this one *installed*, so the announcement has to follow
         // the write it describes — announcing the intent would republish
         // a set that a later failure in this function had abandoned, and
         // every `?` above returns before reaching here.
-        //
-        // Read back out of the mirror rather than cloning `allocated_ips`
-        // on the way in: it is the same bytes, and it keeps the no-sink
-        // case free of an allocation on the route-install path.
         if let Some(sink) = self.route_sink.as_deref() {
             if let Some(rec) = self.lookup_mirror(&prefix) {
                 // Local-ARP /32s stay OFF the second tier. They
@@ -4783,17 +4936,15 @@ impl FibProgrammer {
     /// Reclaim the prior FibValue and NH set after a FIB-entry
     /// in-place rewrite. Routes through the grace queue so
     /// concurrent XDP reads can finish dereferencing the old IDs.
-    fn reclaim_prior(&mut self, prior_fib: Option<FibValue>, prior_nh_ips: Vec<IpAddr>) {
+    fn reclaim_prior(&mut self, prior_fib: FibValue, prior_nh_ips: Nexthops) {
         let release_at = Instant::now() + DEFAULT_ROUTE_GRACE;
-        if let Some(fv) = prior_fib {
-            if fv.kind == FIB_KIND_ECMP {
-                self.reclaim_queue.push_back(PendingReclaim {
-                    release_at,
-                    kind: ReclaimKind::Ecmp(fv.idx),
-                });
-            }
+        if prior_fib.kind == FIB_KIND_ECMP {
+            self.reclaim_queue.push_back(PendingReclaim {
+                release_at,
+                kind: ReclaimKind::Ecmp(prior_fib.idx),
+            });
         }
-        for ip in prior_nh_ips {
+        for &ip in prior_nh_ips.iter() {
             self.reclaim_queue.push_back(PendingReclaim {
                 release_at,
                 kind: ReclaimKind::Nexthop(ip),
@@ -4827,17 +4978,17 @@ impl FibProgrammer {
                 .routes_v4
                 .entry((addr, prefix_len))
                 .or_insert_with(|| RouteRecord {
-                    advertisements: BTreeMap::new(),
+                    advertisements: Advertisements::default(),
                     fib_value: FibValue::single(0),
-                    nexthop_ips: Vec::new(),
+                    nexthop_ips: Arc::default(),
                 }),
             IpPrefix::V6 { addr, prefix_len } => self
                 .routes_v6
                 .entry((addr, prefix_len))
                 .or_insert_with(|| RouteRecord {
-                    advertisements: BTreeMap::new(),
+                    advertisements: Advertisements::default(),
                     fib_value: FibValue::single(0),
-                    nexthop_ips: Vec::new(),
+                    nexthop_ips: Arc::default(),
                 }),
         }
     }
@@ -5271,22 +5422,20 @@ mod tests {
 
     /// Advertisements keyed as the mirror keys them: `(peer, path id,
     /// nexthop last octet, local-pref, origin)`.
-    fn advs(
-        list: &[(u32, u32, u8, u32, Option<u32>)],
-    ) -> BTreeMap<(PeerId, Option<u32>), Advertisement> {
-        list.iter()
-            .map(|&(peer, path, nh, lp, origin_asn)| {
-                (
-                    (PeerId(u64::from(peer)), Some(path)),
-                    Advertisement {
-                        nexthops: vec![v4([192, 0, 2, nh])],
-                        local_pref: Some(lp),
-                        origin_asn,
-                        seen_this_session: true,
-                    },
-                )
-            })
-            .collect()
+    fn advs(list: &[(u32, u32, u8, u32, Option<u32>)]) -> Advertisements {
+        let mut ads = Advertisements::default();
+        for &(peer, path, nh, lp, origin_asn) in list {
+            ads.insert(
+                (PeerId(u64::from(peer)), Some(path)),
+                Advertisement {
+                    nexthops: Arc::from([v4([192, 0, 2, nh])]),
+                    local_pref: Some(lp),
+                    origin_asn,
+                    seen_this_session: true,
+                },
+            );
+        }
+        ads
     }
 
     /// The reference shape: transits at 100, exchange members at 150.
@@ -5378,7 +5527,7 @@ mod tests {
     #[test]
     fn an_absent_local_pref_counts_as_100_against_the_cap() {
         let mut a = advs(&[(1, 1, 20, 100, None), (1, 2, 21, 100, None)]);
-        for adv in a.values_mut() {
+        for (_, adv) in a.iter_mut() {
             adv.local_pref = None;
         }
         assert_eq!(select_nexthops(&a, Some(100)).0.len(), 2);
@@ -5432,5 +5581,145 @@ mod tests {
             &[v4([192, 0, 2, 50])]
         ));
         assert!(!is_local_delivery(&HOST, std::iter::empty(), &[]));
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    const PEER: PeerId = PeerId(1);
+
+    fn withdrawal(i: usize) -> RouteEvent {
+        RouteEvent::Del {
+            peer_id: PEER,
+            prefix: IpPrefix::V4 {
+                addr: [192, 0, 2, 0],
+                prefix_len: 24,
+            },
+            path_id: Some(i as u32),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_outcome_per_change_even_after_failures() {
+        let (reply, rx) = oneshot::channel();
+        let batch = RouteBatch {
+            events: (0..4).map(withdrawal).collect(),
+            reply,
+        };
+        batch.apply(|event| match event {
+            RouteEvent::Del {
+                path_id: Some(0), ..
+            } => Err(ProgrammerError::Admission("full")),
+            RouteEvent::Del {
+                path_id: Some(2), ..
+            } => Err(ProgrammerError::MapWrite("failed".into())),
+            _ => Ok(()),
+        });
+        assert!(matches!(
+            rx.await.unwrap().as_slice(),
+            [
+                Err(ProgrammerError::Admission(_)),
+                Ok(()),
+                Err(ProgrammerError::MapWrite(_)),
+                Ok(())
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_update_leaves_at_most_one_chunk_before_resync() {
+        let (prog, HeldCommands(mut rx)) = held_handle();
+        let owed = AtomicBool::new(false);
+        prog.apply_update(std::iter::empty(), &owed, PEER).await;
+        assert!(!owed.load(Ordering::Acquire));
+        let mut update =
+            Box::pin(prog.apply_update((0..3 * UPDATE_BATCH).map(withdrawal), &owed, PEER));
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(owed.load(Ordering::Acquire));
+        let Command::ApplyRouteBatch(first) = rx.try_recv().unwrap() else {
+            panic!("expected a batch");
+        };
+        assert_eq!(first.events.len(), UPDATE_BATCH);
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(rx.is_empty(), "must wait for the first reply");
+        drop(update);
+        prog.queue_route_event(RouteEvent::Resync).await.unwrap();
+        first.apply(|_| Ok(()));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::ApplyRouteEvent {
+                event: RouteEvent::Resync,
+                ..
+            }
+        ));
+    }
+
+    /// Time the actual command and reply paths on a single Tokio thread,
+    /// with no parser, map writes or mirror. Assert counts, never timing.
+    #[tokio::test]
+    #[ignore = "measurement: run with --ignored --nocapture"]
+    async fn measure_replay_coordination() {
+        const ROUTES: usize = 65_536;
+        async fn run(width: usize, batched: bool) -> Duration {
+            let (prog, HeldCommands(mut rx)) = held_handle();
+            let actor = tokio::spawn(async move {
+                let (mut commands, mut routes) = (0, 0);
+                let mut consume = |event| {
+                    std::hint::black_box(event);
+                    routes += 1;
+                    Ok(())
+                };
+                while let Some(cmd) = rx.recv().await {
+                    commands += 1;
+                    match cmd {
+                        Command::ApplyRouteEvent { event, reply } => {
+                            reply.send(consume(event)).unwrap()
+                        }
+                        Command::ApplyRouteBatch(batch) => batch.apply(&mut consume),
+                        _ => unreachable!(),
+                    }
+                }
+                (commands, routes)
+            });
+            let owed = AtomicBool::new(false);
+            let started = Instant::now();
+            for _ in 0..ROUTES / width {
+                let changes = (0..width).map(withdrawal);
+                if batched {
+                    prog.apply_update(changes, &owed, PEER).await;
+                } else {
+                    for event in changes {
+                        owed.store(true, Ordering::Release);
+                        prog.apply_route_event(event).await.unwrap();
+                    }
+                }
+            }
+            let took = started.elapsed();
+            drop(prog);
+            let expected = if batched {
+                ROUTES / width * width.div_ceil(UPDATE_BATCH)
+            } else {
+                ROUTES
+            };
+            assert_eq!(actor.await.unwrap(), (expected, ROUTES));
+            took
+        }
+        for width in [1, 2, 8, 64, 128] {
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..5 {
+                for mode in [i % 2, 1 - i % 2] {
+                    times[mode].push(run(width, mode == 1).await);
+                }
+            }
+            for t in &mut times {
+                t.sort_unstable();
+            }
+            eprintln!(
+                "{ROUTES} withdrawals, {width}/UPDATE, median of 5: single {:?}, batched {:?}",
+                times[0][2], times[1][2]
+            );
+        }
     }
 }

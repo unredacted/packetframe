@@ -17,9 +17,11 @@
 //! - No XDP- or TC-only helper calls (`bpf_xdp_adjust_head`,
 //!   `bpf_skb_vlan_push`, ...); those stay in the per-hook modules.
 
+use aya_ebpf::maps::lpm_trie::Key;
 use network_types::ip::{IpProto, Ipv4Hdr, Ipv6Hdr};
 
-use crate::maps::{bump, StatIdx, StatsPtr};
+use crate::allow;
+use crate::maps::{bump, StatIdx, StatsPtr, ALLOW_MODE, ALLOW_PREFIX, ALLOW_V4, ALLOW_V6};
 
 const PROTO_TCP: u8 = IpProto::Tcp as u8;
 const PROTO_UDP: u8 = IpProto::Udp as u8;
@@ -286,6 +288,54 @@ pub fn csum_replace_u16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
     sum = (sum & 0xffff) + (sum >> 16);
     sum = (sum & 0xffff) + (sum >> 16);
     !(sum as u16)
+}
+
+// Read the selector just once. An in-flight packet can finish both
+// comparisons against its original slot even across consecutive reloads.
+#[inline(always)]
+fn allow_mode(family: u32) -> u8 {
+    match ALLOW_MODE.get_ptr(family) {
+        // SAFETY: a valid array element lives for the whole program run.
+        Some(p) => unsafe { core::ptr::read_volatile(p) },
+        None => allow::TRIE,
+    }
+}
+
+#[inline(always)]
+pub fn allow_v4(src: [u8; 4], dst: [u8; 4]) -> (bool, bool) {
+    let mode = allow_mode(allow::V4);
+    if mode == allow::EMPTY {
+        return (false, false);
+    }
+    if mode >= allow::FIRST {
+        if let Some(p) = ALLOW_PREFIX.get(mode as u32) {
+            return (p.matches_v4(src), p.matches_v4(dst));
+        }
+    }
+    (
+        ALLOW_V4.get(&Key::new(32, src)).is_some(),
+        ALLOW_V4.get(&Key::new(32, dst)).is_some(),
+    )
+}
+
+#[inline(always)]
+pub fn allow_v6(src: [u8; 16], dst: [u8; 16]) -> (bool, bool) {
+    let mode = allow_mode(allow::V6);
+    if mode == allow::EMPTY {
+        return (false, false);
+    }
+    if mode >= allow::FIRST {
+        if let Some(p) = ALLOW_PREFIX.get(mode as u32) {
+            return (
+                p.matches_v6(bytes_to_u32x4(&src)),
+                p.matches_v6(bytes_to_u32x4(&dst)),
+            );
+        }
+    }
+    (
+        ALLOW_V6.get(&Key::new(128, src)).is_some(),
+        ALLOW_V6.get(&Key::new(128, dst)).is_some(),
+    )
 }
 
 // --- Counter bookkeeping ---------------------------------------------------

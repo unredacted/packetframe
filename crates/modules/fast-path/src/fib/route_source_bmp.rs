@@ -92,8 +92,8 @@ const BMP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Cap on per-RouteMonitoring `BgpElem` count. Same rationale as
 /// the matching constant in `route_source_bgp.rs`: a single
 /// RouteMonitoring frame embeds one BGP UPDATE, which `Elementor`
-/// fans out into N elems, each costing one `apply_route_event`
-/// `.await`. 8192 is above any realistic bird best-path dump per
+/// fans out into N elems, each still a separate FIB operation.
+/// 8192 is above any realistic bird best-path dump per
 /// frame.
 const MAX_ELEMS_PER_UPDATE: usize = 8192;
 
@@ -894,18 +894,15 @@ impl BmpStation {
                     // route-scaled rates is noise.
                     sess.pulse_n((elems.len() as u64).max(1));
                 }
-                for elem in elems {
-                    let prefix = match network_prefix_to_ip_prefix(&elem.prefix) {
-                        Some(p) => p,
-                        None => continue,
-                    };
-                    let event = match elem.elem_type {
+                let changes = elems.into_iter().filter_map(|elem| {
+                    let prefix = network_prefix_to_ip_prefix(&elem.prefix)?;
+                    Some(match elem.elem_type {
                         ElemType::ANNOUNCE => {
                             let nh = match elem.next_hop {
                                 Some(h) => h,
                                 None => {
                                     debug!(?prefix, "announce without next_hop, skipping");
-                                    continue;
+                                    return None;
                                 }
                             };
                             RouteEvent::Add {
@@ -928,13 +925,11 @@ impl BmpStation {
                             prefix,
                             path_id: None,
                         },
-                    };
-                    if let Err(e) = self.apply_owing_resync(event).await {
-                        if !matches!(e, super::programmer::ProgrammerError::Admission(_)) {
-                            warn!(?peer_id, error = %e, "route event dispatch failed");
-                        }
-                    }
-                }
+                    })
+                });
+                self.prog_handle
+                    .apply_update(changes, &self.resync_owed, peer_id)
+                    .await;
             }
             BmpMessageBody::RouteMirroring(_) => {
                 debug!("RouteMirroring ignored (not consumed in Option F)");
@@ -1174,6 +1169,46 @@ mod tests {
     use super::*;
     use crate::fib::programmer::recording_handle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn one_monitoring_frame_batches_its_withdrawals_in_order() {
+        let (prog, log, gate) = crate::fib::programmer::gated_recording_handle();
+        gate.open();
+        let station = BmpStation::new(
+            "127.0.0.1:0".parse().unwrap(),
+            prog,
+            CancellationToken::new(),
+        );
+        // BMP v3 RouteMonitoring, Loc-RIB per-peer header, then an
+        // UPDATE withdrawing two /24s and carrying no attributes.
+        let mut frame = vec![0; 6 + 42];
+        frame[..7].copy_from_slice(&[3, 0, 0, 0, 79, 0, 3]);
+        frame.extend([0xff; 16]);
+        frame.extend([0, 31, 2, 0, 8, 24, 192, 0, 2, 24, 203, 0, 113, 0, 0]);
+        let msg = parse_bmp_msg(&mut Bytes::from(frame)).unwrap();
+        station.process_msg(msg).await.unwrap();
+        assert!(station.resync_owed.load(Ordering::Acquire));
+        assert_eq!(gate.arrived(), 1);
+        assert!(matches!(
+            log.events().as_slice(),
+            [
+                RouteEvent::Del {
+                    prefix: IpPrefix::V4 {
+                        addr: [192, 0, 2, 0],
+                        ..
+                    },
+                    ..
+                },
+                RouteEvent::Del {
+                    prefix: IpPrefix::V4 {
+                        addr: [203, 0, 113, 0],
+                        ..
+                    },
+                    ..
+                }
+            ]
+        ));
+    }
 
     /// Connections that end without a frame dispatch no route event, so
     /// they owe no Resync: before, each queued a walk over the whole

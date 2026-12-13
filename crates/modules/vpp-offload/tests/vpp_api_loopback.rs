@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
 use packetframe_vpp_offload::fib_sync::{Drainer, FamilyPolicy, PortIndex, ResolvedPath};
-use packetframe_vpp_offload::sink::{Capacity, NexthopMap, PendingMap, RouteLedger};
+use packetframe_vpp_offload::sink::{Capacity, NexthopMap, PendingMap, RouteLedger, RouteState};
 use packetframe_vpp_offload::vpp_api::codec::{Encode, SOCKCLNT_CREATE_MSG_ID};
 #[path = "common/wire.rs"]
 mod wire;
@@ -597,18 +597,116 @@ fn withheld_routes_install_once_headroom_returns() {
         .drain(&mut pending, &mut ledger, &resolve, &ports, &mut t, 100)
         .expect("drain");
     assert_eq!(stats.withdrawn, 1);
-    assert_eq!(stats.released, 3, "parked ops return to the active map");
+    assert_eq!(stats.released, 1, "only one slot opened");
+    assert_eq!(pending.withheld_len(), 2);
 
     // The next drain installs what now fits.
     let stats = Drainer::default()
         .drain(&mut pending, &mut ledger, &resolve, &ports, &mut t, 100)
         .expect("drain");
     assert_eq!(stats.installed, 1, "one slot, one route");
-    assert_eq!(stats.withheld, 2, "the rest park again");
+    assert_eq!(stats.withheld, 0, "the rest stayed parked");
     assert_eq!(ledger.counts().installed, 2);
     // Converged: still full, so nothing is released and the caller is
     // not spun.
     assert_eq!(stats.released, 0);
+}
+
+#[test]
+fn one_slot_releases_one_candidate_under_dual_stack_churn() {
+    let fake = Fake::start("churn", vec![Answer::Ok], None);
+    let mut t = fake.connect();
+    let (mut pending, _, ports, mut map) = fixture();
+    let mut ledger = RouteLedger::new(Capacity::per_family(2, 1));
+    let drainer = Drainer::default().with_families(FamilyPolicy::Both);
+    let v4_route = |i: u32| IpPrefix::V4 {
+        addr: (0x0a00_0000 + i).to_be_bytes(),
+        prefix_len: 32,
+    };
+    let v6_route = |i: u8| IpPrefix::V6 {
+        addr: [0x20, 1, 0x0d, 0xb8, 0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 48,
+    };
+    let nh6 = "2001:db8::1".parse().unwrap();
+    map.set_device(nh6, "eth3");
+    let resolve = resolver(&map);
+    let mut drain = |pending: &mut PendingMap, ledger: &mut RouteLedger| {
+        drainer
+            .drain(pending, ledger, &resolve, &ports, &mut t, 4096)
+            .unwrap()
+    };
+    for i in 0..100_002 {
+        pending.upsert(v4_route(i), vec![nh(192, 0, 2, 1)]);
+    }
+    for i in 0..5 {
+        pending.upsert(v6_route(i), vec![nh6]);
+    }
+    for _ in 0..pending.len().div_ceil(4096) {
+        assert_eq!(drain(&mut pending, &mut ledger).released, 0);
+    }
+    assert!(pending.is_empty());
+    assert_eq!(pending.withheld_len(), 100_004);
+
+    // Start at the far end of each family's parked range, then fall
+    // back to key order. Each newly installed route can free another slot.
+    pending.set_priority(vec![v6_route(4), v4_route(100_001)]);
+    for (old, new) in [
+        (v4_route(0), v4_route(100_001)),
+        (v6_route(0), v6_route(4)),
+        (v4_route(100_001), v4_route(2)),
+        (v6_route(4), v6_route(1)),
+    ] {
+        let parked = pending.withheld_len();
+        pending.withdraw(old);
+        let s = drain(&mut pending, &mut ledger);
+        assert_eq!((s.withdrawn, s.released, pending.len()), (1, 1, 1));
+        let s = drain(&mut pending, &mut ledger);
+        assert_eq!((s.installed, s.withheld, s.released), (1, 0, 0));
+        assert_eq!(ledger.state_of(old), None);
+        assert_eq!(ledger.state_of(new), Some(RouteState::Installed));
+        assert_eq!(pending.withheld_len(), parked - 1);
+        assert!(pending.is_empty());
+        assert_eq!(drain(&mut pending, &mut ledger), Default::default());
+    }
+}
+
+#[test]
+fn a_failed_candidate_replenishes_only_the_unused_slot() {
+    let fake = Fake::start(
+        "refill",
+        vec![Answer::Ok, Answer::Retval(-1), Answer::Ok],
+        None,
+    );
+    let mut t = fake.connect();
+    let (mut pending, _, ports, mut map) = fixture();
+    let mut ledger = RouteLedger::new(Capacity::new(1));
+    let p = |i| v4(198, 51, 100, i, 32);
+    let lost = nh(192, 0, 2, 2);
+    map.set_device(lost, "eth3");
+    ledger.adopt_installed(p(0));
+    for i in 1..=5 {
+        pending.upsert(p(i), vec![if i == 1 { lost } else { nh(192, 0, 2, 1) }]);
+    }
+    let mut drain = |pending: &mut PendingMap, ledger: &mut RouteLedger, map: &NexthopMap| {
+        Drainer::default()
+            .drain(pending, ledger, &resolver(map), &ports, &mut t, 10)
+            .unwrap()
+    };
+    assert_eq!(drain(&mut pending, &mut ledger, &map).withheld, 5);
+    pending.withdraw(p(0));
+    assert_eq!(drain(&mut pending, &mut ledger, &map).released, 1);
+    map.set_device(lost, "eth0");
+    let s = drain(&mut pending, &mut ledger, &map);
+    assert_eq!((s.unresolvable, s.released), (1, 1));
+    let s = drain(&mut pending, &mut ledger, &map);
+    assert_eq!((s.rejected, s.released), (1, 1));
+    assert_eq!(pending.len(), 2, "the refused v4 op is still owed");
+    pending.withdraw(p(2)); // supersede the retry before it can install
+    let s = drain(&mut pending, &mut ledger, &map);
+    assert_eq!((s.withdrawn, s.installed, s.released), (1, 1, 0));
+    assert_eq!(ledger.counts().unresolvable, 1);
+    assert_eq!(pending.withheld_len(), 2);
+    assert!(pending.is_empty());
 }
 
 #[test]

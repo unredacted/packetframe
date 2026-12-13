@@ -521,3 +521,112 @@ fn kernel_lt(target_major: u32, target_minor: u32) -> bool {
     let min: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     (maj, min) < (target_major, target_minor)
 }
+
+/// The XDP and tc hooks share the allowlist and add to the same counters.
+fn check_match(h: &Harness, packet: &[u8], family: StatIdx, src: bool, dst: bool) {
+    let counters = [
+        family,
+        StatIdx::MatchedSrcOnly,
+        StatIdx::MatchedDstOnly,
+        StatIdx::MatchedBoth,
+        StatIdx::FwdDryRun,
+    ];
+    let expected = [src || dst, src && !dst, dst && !src, src && dst, src || dst];
+    let before = counters.map(|c| h.stat(c));
+    assert_eq!(h.run(packet).0, xdp_action::XDP_PASS);
+    assert_eq!(h.run_tc(packet).0, common::tc_action::TC_ACT_OK);
+    for ((counter, hit), old) in counters.into_iter().zip(expected).zip(before) {
+        assert_eq!(h.stat(counter) - old, 2 * u64::from(hit), "{counter:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + BPF build"]
+fn allowlist_reload_selects_per_family_and_preserves_both_hook_counters() {
+    let mut h = Harness::new();
+    h.set_dry_run(true);
+    let v4 = Ipv4TcpBuilder {
+        src_ip: [192, 0, 2, 129],
+        dst_ip: [192, 0, 2, 127],
+        ..Default::default()
+    }
+    .build();
+    let v6 = Ipv6TcpBuilder {
+        src_ip: "2001:db8::7fff:0:0:1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+        dst_ip: "2001:db8::8000:0:0:1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+        ..Default::default()
+    }
+    .build();
+    let check = |h: &Harness, v4_hits: (bool, bool), v6_hits: (bool, bool)| {
+        check_match(h, &v4, StatIdx::MatchedV4, v4_hits.0, v4_hits.1);
+        check_match(h, &v6, StatIdx::MatchedV6, v6_hits.0, v6_hits.1);
+    };
+
+    assert_eq!(h.reload_allowlists(&[]), [1, 1]);
+    check(&h, (false, false), (false, false));
+    // Duplicate networks with different host bits occupy one trie key.
+    let single = [
+        "192.0.2.159/25",
+        "192.0.2.128/25",
+        "2001:db8::ffff:0:0:7/65",
+    ];
+    let modes = h.reload_allowlists(&single);
+    assert!(modes.iter().all(|&m| m >= 3));
+    check(&h, (true, false), (false, true));
+    // The same inputs via the general path must agree.
+    h.set_allow_modes([0, 0]);
+    check(&h, (true, false), (false, true));
+
+    let mixed = h.reload_allowlists(&[
+        "192.0.2.127/32",
+        "2001:db8::/65",
+        "2001:db8::8000:0:0:1/128",
+    ]);
+    assert!(mixed[0] >= 3);
+    assert_eq!(mixed[1], 0);
+    check(&h, (false, true), (true, true));
+    let mixed = h.reload_allowlists(&[
+        "192.0.2.129/32",
+        "192.0.2.127/32",
+        "2001:db8::7fff:0:0:1/128",
+    ]);
+    assert_eq!(mixed[0], 0);
+    assert!(mixed[1] >= 3);
+    check(&h, (true, true), (true, false));
+
+    assert_eq!(h.reload_allowlists(&["0.0.0.0/0", "::/0"]), [2, 2]);
+    check(&h, (true, true), (true, true));
+    assert_eq!(h.reload_allowlists(&single), modes);
+    check(&h, (true, false), (false, true));
+    assert_eq!(h.reload_allowlists(&[]), [1, 1]);
+    check(&h, (false, false), (false, false));
+    // Simulate an in-flight selector from before the last reloads.
+    h.set_allow_modes(modes);
+    check(&h, (true, false), (false, true));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF + BPF build"]
+fn full_prefix_pool_uses_the_trie_without_overwriting_old_slots() {
+    use aya::maps::Array;
+    let mut h = Harness::new();
+    h.set_dry_run(true);
+    // Fill the pool directly to keep the guest's syscall count bounded.
+    let mut slots = Array::<_, [u32; 8]>::try_from(h.bpf.map_mut("ALLOW_PREFIX").unwrap()).unwrap();
+    for i in 3..=255 {
+        slots.set(i, [i; 8], 0).unwrap();
+    }
+    assert_eq!(h.reload_allowlists(&["192.0.2.1/32"]), [0, 1]);
+    let packet = Ipv4TcpBuilder {
+        src_ip: [192, 0, 2, 1],
+        ..Default::default()
+    }
+    .build();
+    check_match(&h, &packet, StatIdx::MatchedV4, true, false);
+}
