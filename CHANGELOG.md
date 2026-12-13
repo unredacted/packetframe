@@ -34,6 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **fast-path**
 
+- `route-source bgp` uses less memory while loading and replaying routes. Checking which address families the feed carries no longer scans a single-family table. [#487](https://github.com/unredacted/packetframe/pull/487)
 - The `packetframe-fib` route mirror uses less memory for large routing tables, especially when many prefixes share the same next hops. Existing configurations and route ledgers carry over unchanged. [#495](https://github.com/unredacted/packetframe/pull/495)
 
 ## [0.6.15] - 2026-12-13

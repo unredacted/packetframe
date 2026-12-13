@@ -39,7 +39,7 @@ use crate::fib::netlink_neigh::{
 };
 use crate::fib::programmer::{FibProgrammer, FibProgrammerHandle, ProgrammerError};
 use crate::fib::route_ledger::{RouteLedger, SharedLedgerStatus};
-use crate::fib::route_source_bgp::{BgpListener, BgpListenerConfig, FeedGcHold};
+use crate::fib::route_source_bgp::{session_peer_id, BgpListener, BgpListenerConfig, FeedGcHold};
 use crate::fib::route_source_bmp::BmpStation;
 use packetframe_common::config::IntegrityAuthoritySpec;
 
@@ -499,8 +499,13 @@ impl RouteController {
         if let Some(watch) = one_way {
             programmer.set_one_way_watch(watch);
         }
-        // Before the seed is applied, so seeded and live prefixes are
-        // computed under the same rule.
+        // Apply the same indexing and ECMP rules to seed and live routes.
+        if let Some(RouteSourceConfig::Bgp {
+            listen, peer_as, ..
+        }) = &route_source
+        {
+            programmer.set_bgp_peer(session_peer_id(*listen, *peer_as));
+        }
         programmer.set_ecmp_max_local_pref(ecmp_max_local_pref);
         if let Some(cap) = ecmp_max_local_pref {
             info!(
