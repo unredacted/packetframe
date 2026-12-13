@@ -51,7 +51,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +66,7 @@ use tracing::{debug, info, warn};
 
 use packetframe_common::fib::{IpPrefix, NeighEvent, PeerId, ResolvedRouteSink, RouteEvent};
 
+use crate::fib::advertisements::{Advertisement, Advertisements, NexthopCache, Nexthops};
 use crate::fib::local_nexthops::{
     awaiting_summary, kernel_local_addrs, LocalNexthops, NeighVerdict, SlotAction,
 };
@@ -1116,67 +1117,23 @@ fn is_local_delivery(
     })
 }
 
-/// Per-route state tracked in userspace. The `fib_value` lets
-/// us unwind the BPF map entry on Del without a read-modify-write
-/// dance; `nexthop_ips` lets us decrement refcounts on the right
-/// nexthops; the advertisements map lets PeerDown identify all of a
-/// peer's contributions to this prefix without scanning every
-/// advertisement on the system.
-///
-/// The aggregated model: a prefix can carry contributions from
-/// multiple `(peer_id, path_id)` advertisements simultaneously. The
-/// installed FIB entry is recomputed as the union of next-hops
-/// across all advertisements after each mutation, and dedup'd via
-/// `alloc_ecmp_group`'s signature index.
+/// Advertisements change before recompute. Keep the last successful
+/// installation separately so a failed write can be retried and the
+/// right kernel IDs released when a replacement or withdrawal lands.
 #[derive(Debug)]
 struct RouteRecord {
     /// Per-advertisement nexthop, keyed by `(peer_id, path_id)`. A
     /// non-ADD-PATH source contributes one entry with `path_id =
     /// None`; an ADD-PATH-negotiated source contributes one entry
-    /// per `path_id` the peer transmitted. `BTreeMap` gives stable
-    /// iteration order so deterministic union computation feeds a
-    /// stable ECMP-group signature.
-    advertisements: BTreeMap<(PeerId, Option<u32>), Advertisement>,
+    /// per `path_id` the peer transmitted, in stable key order.
+    advertisements: Advertisements,
     /// Currently-installed FibValue in the BPF FIB map; mirrors
     /// what the data plane is reading.
     fib_value: FibValue,
     /// Currently-installed nexthop IPs (sorted, deduplicated).
     /// Mirrors what `fib_value` points at. Used to release refcounts
     /// when the union changes or the prefix is torn down.
-    nexthop_ips: Vec<IpAddr>,
-}
-
-/// A single advertisement contributing to a prefix's FIB entry.
-///
-/// One `RouteEvent::Add` produces one `Advertisement`; the
-/// per-advertisement nexthop set may be multi-element when the
-/// source is the legacy multi-NH `RouteEvent::Add` shape (e.g.,
-/// netlink-injected ECMP), but ADD-PATH sources emit one NH per
-/// advertisement and let the per-prefix union recompose the ECMP
-/// group.
-///
-/// `local_pref` carries the BGP LOCAL_PREF attribute when supplied
-/// by the source. The per-prefix recompute filters the NH union to
-/// the maximum local-pref tier across the prefix's advertisements,
-/// so an operator-encoded preference (e.g., IX peers at LP 150 vs
-/// transit at LP 100) survives ADD-PATH aggregation. `None` is
-/// treated as RFC 4271's default of 100 for the comparison.
-#[derive(Debug, Clone)]
-struct Advertisement {
-    nexthops: Vec<IpAddr>,
-    local_pref: Option<u32>,
-    /// The AS that originated it ([`RouteEvent::Add`]); `None` from a
-    /// non-BGP source, a path ending in a set, and a seeded advertisement
-    /// until its session announces it again (the ledger keeps no origin).
-    origin_asn: Option<u32>,
-    /// Resync-reconcile bookkeeping: true when this advertisement
-    /// was freshly Add'd (or refreshed) after the most recent
-    /// Resync; false when it was inherited from a prior session and
-    /// hasn't been re-announced. `InitiationComplete` GCs
-    /// advertisements whose flag is still false; the prefix's FIB
-    /// entry is then recomputed. Always true under a `local_arp` peer,
-    /// which belongs to no session ([`is_session_peer`]).
-    seen_this_session: bool,
+    nexthop_ips: Nexthops,
 }
 
 /// RFC 4271 §5.1.5: when LOCAL_PREF is absent, treat as the
@@ -1210,7 +1167,7 @@ const DEFAULT_LOCAL_PREF: u32 = 100;
 /// in (peer, path) order, that names one, among those carrying the chosen
 /// nexthop when there is one path, else in the tier.
 fn select_nexthops(
-    advertisements: &BTreeMap<(PeerId, Option<u32>), Advertisement>,
+    advertisements: &Advertisements,
     cap: Option<u32>,
 ) -> (Vec<IpAddr>, Option<u32>) {
     let lp = |adv: &Advertisement| adv.local_pref.unwrap_or(DEFAULT_LOCAL_PREF);
@@ -1310,6 +1267,7 @@ pub struct FibProgrammer {
     /// than the enum wrapper.
     routes_v4: HashMap<([u8; 4], u8), RouteRecord>,
     routes_v6: HashMap<([u8; 16], u8), RouteRecord>,
+    nexthop_lists: NexthopCache,
     /// `ecmp-max-local-pref`: above this LOCAL_PREF a prefix's top tier
     /// installs one nexthop instead of an ECMP group ([`select_nexthops`]).
     /// `None` (the directive absent) forms ECMP at every tier. Fixed for
@@ -1386,7 +1344,7 @@ pub struct FibProgrammer {
     /// what it holds, which is unsafe to free while the entry exists.
     ///
     /// Each entry holds a prefix slot ([`Self::prefix_slots`]).
-    undeleted: [HashMap<IpPrefix, (FibValue, Vec<IpAddr>)>; 2],
+    undeleted: [HashMap<IpPrefix, (FibValue, Nexthops)>; 2],
 
     // --- Second tier (Phase 4) ---
     /// Where the resolved FIB is announced, when a second forwarding
@@ -1553,10 +1511,7 @@ struct FibWrite {
     value: FibValue,
     /// The nexthops `value` holds references to, to release if the write
     /// fails.
-    allocated_ips: Vec<IpAddr>,
-    /// The record's installed value and nexthops before, to reclaim once
-    /// the write lands.
-    prior: Option<(FibValue, Vec<IpAddr>)>,
+    allocated_ips: Nexthops,
 }
 
 /// What [`FibProgrammer::recompute_prepare`] left to do.
@@ -1792,6 +1747,7 @@ impl FibProgrammer {
                 next_id: 0,
                 routes_v4: HashMap::new(),
                 routes_v6: HashMap::new(),
+                nexthop_lists: NexthopCache::default(),
                 ecmp_max_local_pref: None,
                 routes_by_peer: HashMap::new(),
                 route_budgets,
@@ -2495,7 +2451,8 @@ impl FibProgrammer {
         let key = (a.peer, a.path_id);
         if self
             .lookup_mirror(&prefix)
-            .is_some_and(|r| r.advertisements.contains_key(&key))
+            .and_then(|r| r.advertisements.get(&key))
+            .is_some()
         {
             return Ok(false);
         }
@@ -2816,7 +2773,7 @@ impl FibProgrammer {
                          fam: &mut super::route_ledger::FamilyCounts| {
             for rec in recs {
                 let mut n = 0u32;
-                for ((peer, _), adv) in &rec.advertisements {
+                for ((peer, _), adv) in rec.advertisements.iter() {
                     if !session(peer, adv) {
                         continue;
                     }
@@ -2825,7 +2782,7 @@ impl FibProgrammer {
                     if peer_set.insert(*peer) {
                         peers.push(*peer);
                     }
-                    for nh in &adv.nexthops {
+                    for nh in adv.nexthops.iter() {
                         if nh_set.insert(*nh) {
                             nexthops.push(*nh);
                         }
@@ -4311,7 +4268,7 @@ impl FibProgrammer {
         peer: PeerId,
         path: Option<u32>,
         mut nexthops: Vec<IpAddr>,
-    ) -> Result<Vec<IpAddr>, ProgrammerError> {
+    ) -> Result<Nexthops, ProgrammerError> {
         if nexthops.len() > MAX_ECMP_PATHS {
             nexthops.sort_unstable();
             nexthops.dedup();
@@ -4320,7 +4277,13 @@ impl FibProgrammer {
         let new_prefix = !self.holds_slot(&prefix);
         let record = self.lookup_mirror(&prefix);
         let paths = record.map_or(0, |r| r.advertisements.len());
-        let new_advert = record.is_none_or(|r| !r.advertisements.contains_key(&(peer, path)));
+        let previous = record.and_then(|r| r.advertisements.get(&(peer, path)));
+        // Unchanged replay can reuse the exact allocation even if other
+        // prefixes have evicted it from the sharing cache.
+        let reuse = previous
+            .filter(|a| a.nexthops.as_ref() == nexthops)
+            .map(|a| Arc::clone(&a.nexthops));
+        let new_advert = previous.is_none();
         let budget = &mut self.route_budgets[family_index(&prefix)];
         let admitted = if nexthops.is_empty() {
             Err("advertisement has no nexthops")
@@ -4365,8 +4328,7 @@ impl FibProgrammer {
             }
             return Err(ProgrammerError::Admission(reason));
         }
-        nexthops.shrink_to_fit();
-        Ok(nexthops)
+        Ok(reuse.unwrap_or_else(|| self.nexthop_lists.share(&nexthops)))
     }
 
     /// Insert or replace `advertisements[(peer_id, path_id)]` on
@@ -4378,7 +4340,7 @@ impl FibProgrammer {
         peer_id: PeerId,
         prefix: IpPrefix,
         path_id: Option<u32>,
-        nexthops: Vec<IpAddr>,
+        nexthops: Nexthops,
         (local_pref, origin_asn): (Option<u32>, Option<u32>),
     ) {
         let key = (peer_id, path_id);
@@ -4561,15 +4523,22 @@ impl FibProgrammer {
         // 1. The desired sorted, deduplicated NH set and the origin AS:
         // the prefix's top local-pref tier, whole or narrowed to one path
         // by `ecmp-max-local-pref` ([`select_nexthops`]).
-        let (desired_nhs, origin): (Vec<IpAddr>, Option<u32>) = match self.lookup_mirror(&prefix) {
-            Some(rec) => select_nexthops(&rec.advertisements, self.ecmp_max_local_pref),
-            None => (Vec::new(), None),
+        // A single path is already canonical, even above the cap.
+        // Only build a union for multiple advertisements or multiple
+        // hops. Compare by value before acquiring an installed reference.
+        let record = self.lookup_mirror(&prefix);
+        let single = record.and_then(|r| r.advertisements.single_path());
+        let (union, origin) = match (single, record) {
+            (Some(a), _) => (Vec::new(), a.origin_asn),
+            (_, Some(r)) => select_nexthops(&r.advertisements, self.ecmp_max_local_pref),
+            _ => (Vec::new(), None),
         };
+        let desired = single.map_or(union.as_slice(), |a| a.nexthops.as_ref());
         // Published whatever becomes of the FIB write below: it is a fact
         // about the routes, and an origin that changed with no nexthop
         // change still has to reach flow export.
         if let Some(table) = &self.asn_table {
-            if desired_nhs.is_empty() {
+            if desired.is_empty() {
                 table.remove(prefix);
             } else {
                 table.set(prefix, origin);
@@ -4577,7 +4546,7 @@ impl FibProgrammer {
         }
 
         // 2. Empty desired set: tear the prefix down.
-        if desired_nhs.is_empty() {
+        if desired.is_empty() {
             // Removal and withdrawal are one step — see
             // `withdraw_from_mirror`. In particular the `?` below can
             // no longer strand the second tier.
@@ -4612,8 +4581,8 @@ impl FibProgrammer {
             // of closing it, so the deferral is unconditional rather
             // than cache-gated — one lifecycle, strictly safer.
             let (fib_value, nexthop_ips) = installed;
-            self.reclaim_prior(Some(fib_value), nexthop_ips);
-            // The only place a prefix leaves the mirror — `desired_nhs`
+            self.reclaim_prior(fib_value, nexthop_ips);
+            // The only place a prefix leaves the mirror — `desired`
             // empty covers an explicit Withdraw, the last advertisement
             // going away, and PeerDown, because all three arrive here by
             // recomputing the union. `withdraw_from_mirror` has exactly
@@ -4625,26 +4594,23 @@ impl FibProgrammer {
         }
 
         // 3. No-change shortcut: identical NH set already installed.
-        let prior_state = self
-            .lookup_mirror(&prefix)
-            .map(|r| (r.fib_value, r.nexthop_ips.clone()));
-        let unchanged = matches!(&prior_state, Some((_, ips)) if *ips == desired_nhs);
-        if unchanged {
+        if record.is_some_and(|r| r.nexthop_ips.as_ref() == desired) {
             return Prepared::Settled(Ok(()));
         }
+        let desired_nhs = match single {
+            Some(a) => Arc::clone(&a.nexthops),
+            None => self.nexthop_lists.share(&union),
+        };
 
-        // 4. Allocate the new FibValue.
+        // 4. Allocate the new FibValue. Only the registered prefix of
+        // the immutable list needs unwinding on a partial failure.
         let mut nh_ids: Vec<NexthopId> = Vec::with_capacity(desired_nhs.len());
-        let mut allocated_ips: Vec<IpAddr> = Vec::with_capacity(desired_nhs.len());
-        for ip in &desired_nhs {
-            match self.register(*ip) {
-                Ok(id) => {
-                    nh_ids.push(id);
-                    allocated_ips.push(*ip);
-                }
+        for (i, &ip) in desired_nhs.iter().enumerate() {
+            match self.register(ip) {
+                Ok(id) => nh_ids.push(id),
                 Err(e) => {
-                    for done in &allocated_ips {
-                        let _ = self.unregister(*done);
+                    for &done in &desired_nhs[..i] {
+                        let _ = self.unregister(done);
                     }
                     return Prepared::Settled(Err(e));
                 }
@@ -4659,7 +4625,7 @@ impl FibProgrammer {
             match self.alloc_ecmp_group(&nh_ids, hash_mode) {
                 Ok(id) => FibValue::ecmp(id),
                 Err(e) => {
-                    for ip in &allocated_ips {
+                    for ip in desired_nhs.iter() {
                         let _ = self.unregister(*ip);
                     }
                     return Prepared::Settled(Err(e));
@@ -4669,8 +4635,7 @@ impl FibProgrammer {
         Prepared::Write(FibWrite {
             prefix,
             value: new_fib_value,
-            allocated_ips,
-            prior: prior_state,
+            allocated_ips: desired_nhs,
         })
     }
 
@@ -4686,7 +4651,6 @@ impl FibProgrammer {
             prefix,
             value: new_fib_value,
             allocated_ips,
-            prior: prior_state,
         } = w;
         // 5. Unwind the new allocation if the write failed, so the error
         // path leaves no lingering refcounts.
@@ -4694,7 +4658,7 @@ impl FibProgrammer {
             if new_fib_value.kind == FIB_KIND_ECMP {
                 self.free_ecmp_group(new_fib_value.idx);
             }
-            for ip in &allocated_ips {
+            for ip in allocated_ips.iter() {
                 let _ = self.unregister(*ip);
             }
             return Err(e);
@@ -4702,34 +4666,26 @@ impl FibProgrammer {
 
         // 6. Commit the swap in the mirror and reclaim prior
         // resources with the grace queue.
-        let (prior_fib, prior_nh_ips) = match prior_state {
-            Some((fv, ips)) => (Some(fv), ips),
-            None => (None, Vec::new()),
-        };
-        {
-            let rec = self
-                .lookup_mirror_mut(&prefix)
-                .expect("record present after upsert");
-            rec.fib_value = new_fib_value;
-            rec.nexthop_ips = allocated_ips;
-        }
+        // Only one write per prefix can be pending (seed_chunk_inner
+        // flushes before a duplicate). Move the old list out on success.
+        let rec = self
+            .lookup_mirror_mut(&prefix)
+            .expect("record present after upsert");
+        let prior_fib = std::mem::replace(&mut rec.fib_value, new_fib_value);
+        let prior_nh_ips = std::mem::replace(&mut rec.nexthop_ips, allocated_ips);
         self.reclaim_prior(prior_fib, prior_nh_ips);
         // The write replaced an entry whose delete had failed: the IDs it
         // pinned are unreferenced now, and its slot is this record's.
         if let Some((fib_value, nexthop_ips)) =
             self.undeleted[family_index(&prefix)].remove(&prefix)
         {
-            self.reclaim_prior(Some(fib_value), nexthop_ips);
+            self.reclaim_prior(fib_value, nexthop_ips);
         }
         // After the mirror commit, never before. The second tier is told
         // what this one *installed*, so the announcement has to follow
         // the write it describes — announcing the intent would republish
         // a set that a later failure in this function had abandoned, and
         // every `?` above returns before reaching here.
-        //
-        // Read back out of the mirror rather than cloning `allocated_ips`
-        // on the way in: it is the same bytes, and it keeps the no-sink
-        // case free of an allocation on the route-install path.
         if let Some(sink) = self.route_sink.as_deref() {
             if let Some(rec) = self.lookup_mirror(&prefix) {
                 // Local-ARP /32s stay OFF the second tier. They
@@ -4779,17 +4735,15 @@ impl FibProgrammer {
     /// Reclaim the prior FibValue and NH set after a FIB-entry
     /// in-place rewrite. Routes through the grace queue so
     /// concurrent XDP reads can finish dereferencing the old IDs.
-    fn reclaim_prior(&mut self, prior_fib: Option<FibValue>, prior_nh_ips: Vec<IpAddr>) {
+    fn reclaim_prior(&mut self, prior_fib: FibValue, prior_nh_ips: Nexthops) {
         let release_at = Instant::now() + DEFAULT_ROUTE_GRACE;
-        if let Some(fv) = prior_fib {
-            if fv.kind == FIB_KIND_ECMP {
-                self.reclaim_queue.push_back(PendingReclaim {
-                    release_at,
-                    kind: ReclaimKind::Ecmp(fv.idx),
-                });
-            }
+        if prior_fib.kind == FIB_KIND_ECMP {
+            self.reclaim_queue.push_back(PendingReclaim {
+                release_at,
+                kind: ReclaimKind::Ecmp(prior_fib.idx),
+            });
         }
-        for ip in prior_nh_ips {
+        for &ip in prior_nh_ips.iter() {
             self.reclaim_queue.push_back(PendingReclaim {
                 release_at,
                 kind: ReclaimKind::Nexthop(ip),
@@ -4823,17 +4777,17 @@ impl FibProgrammer {
                 .routes_v4
                 .entry((addr, prefix_len))
                 .or_insert_with(|| RouteRecord {
-                    advertisements: BTreeMap::new(),
+                    advertisements: Advertisements::default(),
                     fib_value: FibValue::single(0),
-                    nexthop_ips: Vec::new(),
+                    nexthop_ips: Arc::default(),
                 }),
             IpPrefix::V6 { addr, prefix_len } => self
                 .routes_v6
                 .entry((addr, prefix_len))
                 .or_insert_with(|| RouteRecord {
-                    advertisements: BTreeMap::new(),
+                    advertisements: Advertisements::default(),
                     fib_value: FibValue::single(0),
-                    nexthop_ips: Vec::new(),
+                    nexthop_ips: Arc::default(),
                 }),
         }
     }
@@ -5267,22 +5221,20 @@ mod tests {
 
     /// Advertisements keyed as the mirror keys them: `(peer, path id,
     /// nexthop last octet, local-pref, origin)`.
-    fn advs(
-        list: &[(u32, u32, u8, u32, Option<u32>)],
-    ) -> BTreeMap<(PeerId, Option<u32>), Advertisement> {
-        list.iter()
-            .map(|&(peer, path, nh, lp, origin_asn)| {
-                (
-                    (PeerId(u64::from(peer)), Some(path)),
-                    Advertisement {
-                        nexthops: vec![v4([192, 0, 2, nh])],
-                        local_pref: Some(lp),
-                        origin_asn,
-                        seen_this_session: true,
-                    },
-                )
-            })
-            .collect()
+    fn advs(list: &[(u32, u32, u8, u32, Option<u32>)]) -> Advertisements {
+        let mut ads = Advertisements::default();
+        for &(peer, path, nh, lp, origin_asn) in list {
+            ads.insert(
+                (PeerId(u64::from(peer)), Some(path)),
+                Advertisement {
+                    nexthops: Arc::from([v4([192, 0, 2, nh])]),
+                    local_pref: Some(lp),
+                    origin_asn,
+                    seen_this_session: true,
+                },
+            );
+        }
+        ads
     }
 
     /// The reference shape: transits at 100, exchange members at 150.
@@ -5374,7 +5326,7 @@ mod tests {
     #[test]
     fn an_absent_local_pref_counts_as_100_against_the_cap() {
         let mut a = advs(&[(1, 1, 20, 100, None), (1, 2, 21, 100, None)]);
-        for adv in a.values_mut() {
+        for (_, adv) in a.iter_mut() {
             adv.local_pref = None;
         }
         assert_eq!(select_nexthops(&a, Some(100)).0.len(), 2);
