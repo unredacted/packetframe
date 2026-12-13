@@ -119,8 +119,7 @@ pub enum EngineMsg {
     },
     /// The FRR gate reconciler's verdict for one tick.
     Gate(GateSnapshot),
-    /// One route server's received routes, `(prefix, next-hop)` pairs
-    /// plus the dump's wall time.
+    /// One route server's prefix counts by next-hop and the dump's wall time.
     RsRoutes {
         bridge_idx: usize,
         rs: IpAddr,
@@ -1939,7 +1938,7 @@ impl Engine {
                 let snap = match (result, b.ifindex) {
                     (Ok((received, dump_ms)), Some(ifindex)) => {
                         let j = rs_coverage::join(
-                            &received.routes,
+                            &received,
                             &b.cfg,
                             ifindex,
                             &self.mirror,
@@ -2569,8 +2568,8 @@ async fn coverage_task(
 }
 
 /// Route-server coverage: dump each configured route server's received
-/// routes every `interval` and hand the pairs to the engine for the
-/// join against the kernel mirror, one route server at a time. Idles
+/// routes every `interval` and hand counts to the engine to join against
+/// its current peers and kernel mirror, one route server at a time. Idles
 /// while no target is configured. A failed dump is reported as that
 /// route server's error, never as an empty table.
 async fn rs_task(

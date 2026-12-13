@@ -29,6 +29,7 @@
 //! JSON tree builds every one of them. The parser is portable; the
 //! dump runs through the gate's `Vtysh` runner.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
@@ -38,59 +39,73 @@ use crate::cfg::BridgeCfg;
 use crate::snapshot::Ratio;
 use crate::table::KernelMirror;
 
-/// The parsed dump: `(prefix, next-hop)` for every received route with
-/// a parsable next-hop, plus how many entries had none. The latter is
-/// kept so `received_prefixes` stays the true count and a silently
-/// understated coverage figure is impossible.
+/// Only counts cross from the parsing worker to the engine. Prefixes
+/// without a usable next-hop count towards the snapshot's received
+/// total, but take no part in the join.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReceivedRoutes {
-    pub routes: Vec<(String, IpAddr)>,
+    /// Unique, in address order so the engine can take the first
+    /// unresolved addresses without collecting and sorting them all.
+    by_nexthop: Vec<(IpAddr, u64)>,
     pub unparsed: u64,
 }
+
+/// Borrow ordinary keys and addresses from the dump. Escapes (e.g.
+/// `\/` in a prefix) need an owned, decoded string for equality.
+#[derive(Deserialize, PartialEq, Eq, Hash)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// Unknown fields are skipped without being built, which is where the
 /// memory goes in a generic tree.
 #[derive(Deserialize)]
-struct Dump {
-    #[serde(rename = "receivedRoutes")]
-    received: Option<HashMap<String, Entry>>,
-    #[serde(rename = "advertisedRoutes")]
-    advertised: Option<HashMap<String, Entry>>,
+struct Dump<'a> {
+    #[serde(borrow, rename = "receivedRoutes")]
+    received: Option<HashMap<Text<'a>, ParsedHop>>,
+    #[serde(borrow, rename = "advertisedRoutes")]
+    advertised: Option<HashMap<Text<'a>, ParsedHop>>,
     /// FRR's answer when it has no table to show (no such neighbour,
     /// soft-reconfiguration off).
     warning: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Entry {
-    #[serde(rename = "nextHopGlobal")]
-    next_hop_global: Option<String>,
-    #[serde(rename = "nextHop")]
-    next_hop: Option<String>,
-    #[serde(default)]
-    nexthops: Vec<Nexthop>,
+struct Entry<'a> {
+    #[serde(borrow, rename = "nextHopGlobal")]
+    next_hop_global: Option<Text<'a>>,
+    #[serde(borrow, rename = "nextHop")]
+    next_hop: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    nexthops: Vec<Nexthop<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Nexthop {
-    ip: Option<String>,
+struct Nexthop<'a> {
+    #[serde(borrow)]
+    ip: Option<Text<'a>>,
 }
 
-impl Entry {
+/// Reduce each row as it is decoded, before storing it for deduplication.
+#[derive(Deserialize)]
+#[serde(from = "Entry<'de>")]
+struct ParsedHop(Option<IpAddr>);
+
+impl From<Entry<'_>> for ParsedHop {
     /// `nextHopGlobal`, else `nextHop`, else the first `nexthops[]`
     /// address that is not link-local.
-    fn nexthop(&self) -> Option<IpAddr> {
-        let parse = |s: &String| s.parse::<IpAddr>().ok();
-        self.next_hop_global
-            .as_ref()
+    fn from(entry: Entry<'_>) -> Self {
+        let parse = |s: Text<'_>| s.0.parse::<IpAddr>().ok();
+        let hop = entry
+            .next_hop_global
             .and_then(parse)
-            .or_else(|| self.next_hop.as_ref().and_then(parse))
+            .or_else(|| entry.next_hop.and_then(parse))
             .or_else(|| {
-                self.nexthops
-                    .iter()
-                    .filter_map(|n| n.ip.as_ref().and_then(parse))
+                entry
+                    .nexthops
+                    .into_iter()
+                    .filter_map(|n| n.ip.and_then(parse))
                     .find(|ip| !matches!(ip, IpAddr::V6(v) if v.is_unicast_link_local()))
-            })
+            });
+        Self(hop)
     }
 }
 
@@ -127,17 +142,22 @@ pub fn parse_received_routes(out: &str) -> Result<ReceivedRoutes, String> {
             })
         }
     };
-    let mut parsed = ReceivedRoutes {
-        routes: Vec::with_capacity(routes.len()),
-        unparsed: 0,
-    };
-    for (prefix, entry) in routes {
-        match entry.nexthop() {
-            Some(nh) => parsed.routes.push((prefix, nh)),
-            None => parsed.unparsed += 1,
+    // Count only after the map has kept the last row for each decoded
+    // prefix, even when that row replaces a valid hop with no hop.
+    let mut counts = HashMap::<IpAddr, u64>::new();
+    let mut unparsed = 0;
+    for ParsedHop(hop) in routes.into_values() {
+        match hop {
+            Some(nh) => *counts.entry(nh).or_default() += 1,
+            None => unparsed += 1,
         }
     }
-    Ok(parsed)
+    let mut by_nexthop: Vec<_> = counts.into_iter().collect();
+    by_nexthop.sort_unstable_by_key(|&(nh, _)| nh);
+    Ok(ReceivedRoutes {
+        by_nexthop,
+        unparsed,
+    })
 }
 
 /// Byte offsets of the lines that open a JSON object.
@@ -156,7 +176,7 @@ fn json_starts(out: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The first JSON value at `start`; whatever follows it is ignored.
-fn dump_at(out: &str, start: usize) -> Result<Dump, serde_json::Error> {
+fn dump_at(out: &str, start: usize) -> Result<Dump<'_>, serde_json::Error> {
     Dump::deserialize(&mut serde_json::Deserializer::from_str(&out[start..]))
 }
 
@@ -182,6 +202,7 @@ pub fn received_routes_command(rs: IpAddr) -> String {
 /// The join: which received prefixes the gate currently demotes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RsJoin {
+    /// Prefixes with a parsable next-hop. The snapshot adds `unparsed`.
     pub received_prefixes: u64,
     pub nexthops: Ratio,
     pub unresolved_nexthops: Vec<IpAddr>,
@@ -192,7 +213,7 @@ pub struct RsJoin {
 /// A next-hop is "preferred" by the gate when it is a bilateral peer
 /// (the static list) or resolves in the kernel (the runtime list).
 pub fn join(
-    routes: &[(String, IpAddr)],
+    routes: &ReceivedRoutes,
     bridge: &BridgeCfg,
     ifindex: u32,
     mirror: &KernelMirror,
@@ -204,34 +225,20 @@ pub fn join(
         .filter(|p| !p.route_server)
         .flat_map(|p| p.addrs.iter().copied())
         .collect();
-    let mut nexthops: HashSet<IpAddr> = HashSet::new();
-    let mut demoted = 0u64;
-    for (_, nh) in routes {
-        nexthops.insert(*nh);
-        let ok = bilateral.contains(nh) || mirror.get(ifindex, nh).is_some_and(|e| e.resolves());
-        if !ok {
-            demoted += 1;
+    let mut joined = RsJoin::default();
+    joined.nexthops.total = routes.by_nexthop.len() as u64;
+    for (nh, count) in &routes.by_nexthop {
+        joined.received_prefixes += count;
+        if bilateral.contains(nh) || mirror.get(ifindex, nh).is_some_and(|e| e.resolves()) {
+            joined.nexthops.resolved += 1;
+        } else {
+            joined.demoted_prefixes += count;
+            if joined.unresolved_nexthops.len() < sample_max {
+                joined.unresolved_nexthops.push(*nh);
+            }
         }
     }
-    let mut unresolved: Vec<IpAddr> = nexthops
-        .iter()
-        .filter(|nh| {
-            !bilateral.contains(nh) && !mirror.get(ifindex, nh).is_some_and(|e| e.resolves())
-        })
-        .copied()
-        .collect();
-    unresolved.sort();
-    let resolved = nexthops.len() as u64 - unresolved.len() as u64;
-    unresolved.truncate(sample_max);
-    RsJoin {
-        received_prefixes: routes.len() as u64,
-        nexthops: Ratio {
-            resolved,
-            total: nexthops.len() as u64,
-        },
-        unresolved_nexthops: unresolved,
-        demoted_prefixes: demoted,
-    }
+    joined
 }
 
 #[cfg(test)]
@@ -239,6 +246,10 @@ mod tests {
     use super::*;
     use crate::cfg::PeerCfg;
     use crate::table::{MirrorEntry, NudState};
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
 
     const SAMPLE: &str = r#"{
       "bgpTableVersion": 7, "bgpLocalRouterId": "192.0.2.1",
@@ -256,11 +267,14 @@ mod tests {
     fn parses_both_nexthop_shapes_and_counts_broken_entries() {
         let parsed = parse_received_routes(SAMPLE).unwrap();
         assert_eq!(parsed.unparsed, 1);
-        let mut r = parsed.routes;
-        r.sort();
-        assert_eq!(r.len(), 4);
-        assert!(r.contains(&("203.0.113.0/24".into(), "192.0.2.10".parse().unwrap())));
-        assert!(r.contains(&("203.0.113.128/25".into(), "192.0.2.11".parse().unwrap())));
+        assert_eq!(
+            parsed.by_nexthop,
+            vec![
+                (ip("192.0.2.10"), 2),
+                (ip("192.0.2.11"), 1),
+                (ip("192.0.2.12"), 1)
+            ]
+        );
         assert!(parse_received_routes("{}").is_err());
         assert!(parse_received_routes("not json").is_err());
         assert_eq!(
@@ -274,34 +288,85 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_row_for_each_decoded_prefix_counts() {
+        let json = r#"{"receivedRoutes":{
+            "203.0.113.0/24":{"nextHop":"192.0.2.10"},
+            "198.51.100.0/24":{"nextHop":"192.0.2.11"},
+            "2001:db8::/48":{},
+            "203.0.113.0\/24":{"nextHop":"192.0.2.\u0031\u0032"},
+            "198.51.100.0/24":{"nextHop":"invalid"},
+            "2001:db8::/48":{"nextHopGlobal":"2001:db8::1"},
+            "2001:db8:1::/48":{"nextHopGlobal":"2001:0db8::1"}
+        }}"#;
+        let r = parse_received_routes(json).unwrap();
+        assert_eq!(r.unparsed, 1);
+        assert_eq!(
+            r.by_nexthop,
+            vec![(ip("192.0.2.12"), 1), (ip("2001:db8::1"), 2)]
+        );
+    }
+
+    #[test]
+    fn advertised_fallback_and_hop_precedence() {
+        let json = r#"{"receivedRoutes":null,"advertisedRoutes":{
+            "a":{"nextHopGlobal":"2001:db8::1","nextHop":"192.0.2.10"},
+            "b":{"nextHopGlobal":"invalid","nextHop":"192.0.2.11","nexthops":[{"ip":"192.0.2.10"}]},
+            "c":{"nextHop":null,"nexthops":[{},{"ip":"bad"},{"ip":"192.0.2.11"},{"ip":"192.0.2.10"}]}
+        }}"#;
+        let r = parse_received_routes(json).unwrap();
+        assert_eq!(r.unparsed, 0);
+        assert_eq!(
+            r.by_nexthop,
+            vec![(ip("192.0.2.11"), 2), (ip("2001:db8::1"), 1)]
+        );
+        let r = parse_received_routes(
+            r#"{"advertisedRoutes":{"x":{}},"receivedRoutes":{},"warning":"ignored"}"#,
+        )
+        .unwrap();
+        assert_eq!(r, ReceivedRoutes::default());
+    }
+
+    #[test]
     fn join_counts_demoted_prefixes_not_nexthops() {
-        let routes = parse_received_routes(SAMPLE).unwrap().routes;
-        let bridge = BridgeCfg {
+        let routes = parse_received_routes(SAMPLE).unwrap();
+        let mut bridge = BridgeCfg {
             name: "br0".into(),
             ix_mode: true,
             prefixes: vec!["192.0.2.0/24".parse().unwrap()],
             peers: vec![
                 PeerCfg {
-                    addrs: vec!["192.0.2.11".parse().unwrap()],
+                    addrs: vec![ip("192.0.2.11")],
                     route_server: false,
                 },
                 PeerCfg {
-                    addrs: vec!["192.0.2.2".parse().unwrap()],
+                    addrs: vec![ip("192.0.2.12")],
                     route_server: true,
                 },
             ],
         };
         let mut mirror = KernelMirror::default();
+        // .10 accounts for two demotions even when the sample omits .12.
+        let j = join(&routes, &bridge, 7, &mirror, 1);
+        assert_eq!(j.demoted_prefixes, 3);
+        assert_eq!(
+            j.nexthops,
+            Ratio {
+                resolved: 1,
+                total: 3
+            }
+        );
+        assert_eq!(j.unresolved_nexthops, [ip("192.0.2.10")]);
+
         mirror.upsert(
             7,
-            "192.0.2.10".parse().unwrap(),
+            ip("192.0.2.10"),
             MirrorEntry {
                 state: NudState::Stale,
                 mac: Some([2, 0, 0, 0, 0, 1]),
             },
         );
-        // .10 resolves (two prefixes), .11 is bilateral (one), .12 is
-        // neither (one prefix demoted).
+        // .10 resolves (two prefixes), .11 is bilateral (one), .12
+        // is a route server so it gets no bilateral exemption.
         let j = join(&routes, &bridge, 7, &mirror, 10);
         assert_eq!(j.received_prefixes, 4);
         assert_eq!(
@@ -311,11 +376,23 @@ mod tests {
                 total: 3
             }
         );
-        assert_eq!(
-            j.unresolved_nexthops,
-            vec!["192.0.2.12".parse::<IpAddr>().unwrap()]
-        );
+        assert_eq!(j.unresolved_nexthops, [ip("192.0.2.12")]);
         assert_eq!(j.demoted_prefixes, 1);
+
+        // A hot reload during the dump can change the bilateral peers
+        // and the bridge can be recreated with a different ifindex.
+        bridge.peers[1].route_server = false;
+        let j = join(&routes, &bridge, 8, &mirror, 0);
+        assert_eq!(j.received_prefixes, 4);
+        assert_eq!(j.demoted_prefixes, 2);
+        assert_eq!(
+            j.nexthops,
+            Ratio {
+                resolved: 2,
+                total: 3
+            }
+        );
+        assert!(j.unresolved_nexthops.is_empty());
     }
 
     /// `show bgp ipv6 unicast neighbors <rs> received-routes json` as
@@ -335,23 +412,16 @@ mod tests {
 
     #[test]
     fn parses_frr10_ipv6_next_hop_global() {
-        let mut r = parse_received_routes(V6_FRR10).unwrap();
+        let r = parse_received_routes(V6_FRR10).unwrap();
         assert_eq!(
             r.unparsed, 0,
             "the production failure: every v6 route unparsed"
         );
-        r.routes.sort();
         assert_eq!(
-            r.routes,
+            r.by_nexthop,
             vec![
-                (
-                    "2001:db8:100::/48".to_string(),
-                    "2001:db8:16::10".parse().unwrap()
-                ),
-                (
-                    "2001:db8:ffff:ffff:ffff:ffff::/96".to_string(),
-                    "2001:db8:16:ffff:ffff:ffff:ffff:ffff".parse().unwrap()
-                ),
+                (ip("2001:db8:16::10"), 1),
+                (ip("2001:db8:16:ffff:ffff:ffff:ffff:ffff"), 1),
             ]
         );
     }
@@ -368,20 +438,10 @@ mod tests {
           "2001:db8:3::/48":{"nexthops":[
             {"ip":"fe80::2:ff:fe00:3","afi":"ipv6","scope":"link-local"}]}
         }}"#;
-        let mut r = parse_received_routes(json).unwrap();
-        r.routes.sort();
+        let r = parse_received_routes(json).unwrap();
         assert_eq!(
-            r.routes,
-            vec![
-                (
-                    "2001:db8:1::/48".to_string(),
-                    "2001:db8:16::11".parse().unwrap()
-                ),
-                (
-                    "2001:db8:2::/48".to_string(),
-                    "2001:db8:16::12".parse().unwrap()
-                ),
-            ]
+            r.by_nexthop,
+            vec![(ip("2001:db8:16::11"), 1), (ip("2001:db8:16::12"), 1)]
         );
         assert_eq!(r.unparsed, 1, "a link-local alone is no participant");
     }
@@ -393,13 +453,7 @@ mod tests {
             r#"{"receivedRoutes":{"203.0.113.0/24":{"nextHopGlobal":"2001:db8:16::13"}}}"#,
         )
         .unwrap();
-        assert_eq!(
-            r.routes,
-            vec![(
-                "203.0.113.0/24".to_string(),
-                "2001:db8:16::13".parse().unwrap()
-            )]
-        );
+        assert_eq!(r.by_nexthop, vec![(ip("2001:db8:16::13"), 1)]);
     }
 
     #[test]
@@ -410,18 +464,11 @@ mod tests {
                    \"2001:db8:100::/48\": {\n      \"nextHopGlobal\": \"2001:db8:16::10\"\n    },\n    \
                    \"203.0.113.0\\/24\": {\n      \"nextHop\": \"192.0.2.10\"\n    }\n  }\n}\n\
                    % trailing notice\n";
-        let mut r = parse_received_routes(out).unwrap();
-        r.routes.sort();
+        let r = parse_received_routes(out).unwrap();
         assert_eq!(r.unparsed, 0);
         assert_eq!(
-            r.routes,
-            vec![
-                (
-                    "2001:db8:100::/48".to_string(),
-                    "2001:db8:16::10".parse().unwrap()
-                ),
-                ("203.0.113.0/24".to_string(), "192.0.2.10".parse().unwrap()),
-            ]
+            r.by_nexthop,
+            vec![(ip("192.0.2.10"), 1), (ip("2001:db8:16::10"), 1)]
         );
     }
 
@@ -442,6 +489,10 @@ mod tests {
         assert!(parse_received_routes("{\"receivedRoutes\": {").is_err());
         // A type FRR never writes fails the dump rather than hiding.
         assert!(parse_received_routes(r#"{"receivedRoutes":{"x":{"nextHop":7}}}"#).is_err());
+        assert!(parse_received_routes(
+            r#"{"receivedRoutes":{"x":{"nextHop":"192.0.2.10","nexthops":[{"ip":7}]},"x":{}}}"#
+        )
+        .is_err());
         // An empty table is a real, empty answer.
         let r = parse_received_routes(r#"{"receivedRoutes":{}}"#).unwrap();
         assert_eq!(r, ReceivedRoutes::default());
@@ -449,7 +500,7 @@ mod tests {
 
     #[test]
     fn join_resolves_ipv6_next_hops_against_the_mirror() {
-        let routes = parse_received_routes(V6_FRR10).unwrap().routes;
+        let routes = parse_received_routes(V6_FRR10).unwrap();
         let bridge = BridgeCfg {
             name: "br0".into(),
             ix_mode: true,
