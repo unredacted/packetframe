@@ -487,6 +487,28 @@ fn a_full_v6_pool_cannot_withhold_v4() {
         "a withheld v6 route says nothing about a steered v4 packet"
     );
     assert!(c.v6.unwrap().degraded(), "but v6 is visibly incomplete");
+
+    // A full walk can supersede a capacity retry before it drains. The
+    // new snapshot restores v6(0) and drops both the released candidate
+    // and the two still parked. All three withdrawals must reach VPP.
+    v6_only.changes.borrow_mut().push(SourceChanges {
+        routes: vec![(v6(0), None)],
+        neighbours: vec![],
+    });
+    e.apply_changes(&v6_only, 64).unwrap();
+    assert_eq!(e.drain_batch().unwrap().1.released, 1);
+    assert_eq!(e.pending().withheld_len(), 2);
+    let plan = e.begin_resync(&DualStack::new(4, 2));
+    assert_eq!((plan.upserts, plan.withdrawals), (1, 3));
+    let (done, stats) = e.drain_batch().unwrap();
+    assert!(done);
+    assert_eq!(
+        (stats.installed, stats.withdrawn, stats.released),
+        (1, 3, 0)
+    );
+    assert_eq!(e.pending().withheld_len(), 0);
+    let v6c = e.counts().v6.unwrap();
+    assert_eq!((v6c.installed, v6c.withheld), (2, 0));
 }
 
 /// A preserved ledger carries both families across a restart: the next

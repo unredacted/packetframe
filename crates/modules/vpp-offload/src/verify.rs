@@ -727,29 +727,80 @@ fn xorshift(state: &mut u64) -> u64 {
     x
 }
 
-/// Pick up to `n` distinct prefixes from `all`.
-///
-/// Partial Fisher-Yates over indices: distinct by construction, and
-/// O(n) rather than O(len), which matters when `all` is the whole
-/// installed table and `n` is 64.
-pub fn sample(all: &[IpPrefix], n: usize, seed: u64) -> Vec<IpPrefix> {
-    if all.is_empty() {
-        return Vec::new();
-    }
-    let take = n.min(all.len());
-    // Seed 0 is a fixed point for xorshift — it would return the same
-    // index forever and silently collapse the sample to one prefix.
+/// Partial Fisher-Yates in draw order. An untouched slot holds its own
+/// index. After drawing slot j we retire i, so only j's replacement
+/// needs storing, at most one entry per probe.
+fn sample_indices(len: usize, n: usize, seed: u64) -> impl ExactSizeIterator<Item = usize> {
+    let take = n.min(len);
+    let mut moved = std::collections::HashMap::with_capacity(take);
+    // Zero is a fixed point for xorshift and would always draw the first slots.
     let mut state = if seed == 0 {
         0x9E37_79B9_7F4A_7C15
     } else {
         seed
     };
-    let mut idx: Vec<usize> = (0..all.len()).collect();
-    for i in 0..take {
-        let j = i + (xorshift(&mut state) as usize) % (idx.len() - i);
-        idx.swap(i, j);
+    (0..take).map(move |i| {
+        let j = i + (xorshift(&mut state) as usize) % (len - i);
+        let at_i = moved.remove(&i).unwrap_or(i);
+        if j == i {
+            at_i
+        } else {
+            moved.insert(j, at_i).unwrap_or(j)
+        }
+    })
+}
+
+/// Pick up to `n` distinct prefixes from `all`.
+pub fn sample(all: &[IpPrefix], n: usize, seed: u64) -> Vec<IpPrefix> {
+    sample_indices(all.len(), n, seed).map(|i| all[i]).collect()
+}
+
+/// Draw independently per family, then find the probes in one forward
+/// walk. Only the sample needs storage, even on a full Internet table.
+fn verification_probes(
+    ledger: &RouteLedger,
+    sample_size: usize,
+    seed: u64,
+    families: FamilyPolicy,
+) -> (VerifyOutcome, Vec<IpPrefix>) {
+    let counts = ledger.counts();
+    let v6_counts = families.carries_v6().then(|| ledger.v6_counts());
+    let v4_len = counts.installed as usize;
+    let v6_len = v6_counts.map_or(0, |c| c.installed as usize);
+    let v4 = sample_indices(v4_len, sample_size, seed);
+    let v6 = sample_indices(v6_len, sample_size, seed.rotate_left(32) ^ 0x6666);
+    let out = VerifyOutcome {
+        sampled: v4.len(),
+        table: counts.installed,
+        unresolvable: counts.unresolvable,
+        withheld: counts.withheld,
+        v6: v6_counts.map(|c| FamilyVerify {
+            sampled: v6.len(),
+            table: c.installed,
+            unresolvable: c.unresolvable,
+            withheld: c.withheld,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // installed_entries is in PrefixKey order: all installed v4 routes
+    // precede all installed v6 routes. Keep the draw slot so sorting by
+    // ledger position doesn't change lookup order or mismatch reports.
+    let mut ranks: Vec<_> = v4.chain(v6.map(|i| v4_len + i)).enumerate().collect();
+    ranks.sort_unstable_by_key(|&(_, rank)| rank);
+    let mut installed = ledger.installed_entries();
+    let mut next = 0;
+    let mut probes = vec![None; ranks.len()];
+    for (slot, rank) in ranks {
+        probes[slot] = installed.nth(rank - next).map(|(prefix, _)| prefix);
+        next = rank + 1;
     }
-    idx[..take].iter().map(|&i| all[i]).collect()
+    let probes = probes
+        .into_iter()
+        .map(|p| p.expect("installed counts match the immutable ledger"))
+        .collect();
+    (out, probes)
 }
 
 /// Probe a random sample of installed prefixes against VPP's FIB.
@@ -802,39 +853,8 @@ pub fn verify_paths(
     check_paths: bool,
     families: FamilyPolicy,
 ) -> Result<VerifyOutcome, TransportError> {
-    let counts = ledger.counts();
-    let (v4_pool, v6_pool): (Vec<IpPrefix>, Vec<IpPrefix>) = ledger
-        .verifiable_prefixes()
-        .into_iter()
-        .partition(|p| matches!(p, IpPrefix::V4 { .. }));
-    let mut probes = sample(&v4_pool, sample_size, seed);
-    let v4_probes = probes.len();
+    let (mut out, probes) = verification_probes(ledger, sample_size, seed, families);
     let owned = ports.indices();
-
-    let mut out = VerifyOutcome {
-        sampled: v4_probes,
-        // The pool itself, which is `counts.installed`: both are the
-        // ledger's IPv4 routes in `Installed`, so the coverage check
-        // compares like with like.
-        table: v4_pool.len() as u64,
-        unresolvable: counts.unresolvable,
-        withheld: counts.withheld,
-        ..Default::default()
-    };
-    if families.carries_v6() {
-        let v6c = ledger.v6_counts();
-        // A different seed, so the two samples are not the same index
-        // walk over two pools; still a pure function of `seed`.
-        let v6_probes = sample(&v6_pool, sample_size, seed.rotate_left(32) ^ 0x6666);
-        out.v6 = Some(FamilyVerify {
-            sampled: v6_probes.len(),
-            table: v6_pool.len() as u64,
-            unresolvable: v6c.unresolvable,
-            withheld: v6c.withheld,
-            ..Default::default()
-        });
-        probes.extend(v6_probes);
-    }
     let mut v6_mismatches = Vec::new();
 
     // Link state, before the probes. A VF that is admin-up with no
@@ -1126,6 +1146,7 @@ impl ReverifySchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sink::Capacity;
 
     fn v4(a: u8, b: u8) -> IpPrefix {
         IpPrefix::V4 {
@@ -1138,6 +1159,107 @@ mod tests {
         (0..n)
             .map(|i| v4((i / 256) as u8, (i % 256) as u8))
             .collect()
+    }
+
+    fn v6(i: u8) -> IpPrefix {
+        IpPrefix::V6 {
+            addr: [0x20, 1, 0x0d, 0xb8, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            prefix_len: 48,
+        }
+    }
+
+    // The original full permutation, independent of the sparse swaps.
+    fn dense_sample(all: &[IpPrefix], n: usize, seed: u64) -> Vec<IpPrefix> {
+        let take = n.min(all.len());
+        let mut state = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+        let mut idx: Vec<_> = (0..all.len()).collect();
+        for i in 0..take {
+            let j = i + (xorshift(&mut state) as usize) % (idx.len() - i);
+            idx.swap(i, j);
+        }
+        idx[..take].iter().map(|&i| all[i]).collect()
+    }
+
+    fn check_probes(ledger: &RouteLedger) {
+        let (v4_pool, v6_pool): (Vec<_>, Vec<_>) = ledger
+            .verifiable_prefixes()
+            .into_iter()
+            .partition(|p| matches!(p, IpPrefix::V4 { .. }));
+        let c4 = ledger.counts();
+        let c6 = ledger.v6_counts();
+        // Include a seed whose IPv6 derivation is zero.
+        for seed in (0..32).chain([u64::MAX, 0x6666_u64.rotate_right(32)]) {
+            for n in [0, 1, 7, DEFAULT_SAMPLE, usize::MAX] {
+                let mut expected = dense_sample(&v4_pool, n, seed);
+                assert_eq!(sample(&v4_pool, n, seed), expected);
+                let (out, probes) = verification_probes(ledger, n, seed, FamilyPolicy::V4Only);
+                assert_eq!(probes, expected, "v4 only, n={n}, seed={seed}");
+                assert!(out.v6.is_none());
+                assert_eq!(out.table, v4_pool.len() as u64);
+                assert_eq!(out.sampled, expected.len());
+                assert_eq!(
+                    (out.unresolvable, out.withheld),
+                    (c4.unresolvable, c4.withheld)
+                );
+
+                let v6 = dense_sample(&v6_pool, n, seed.rotate_left(32) ^ 0x6666);
+                let (both, probes) = verification_probes(ledger, n, seed, FamilyPolicy::Both);
+                assert_eq!((both.table, both.sampled), (out.table, out.sampled));
+                let family = both.v6.unwrap();
+                assert_eq!(family.table, v6_pool.len() as u64);
+                assert_eq!(family.sampled, v6.len());
+                assert_eq!(
+                    (family.unresolvable, family.withheld),
+                    (c6.unresolvable, c6.withheld)
+                );
+                expected.extend(v6);
+                assert_eq!(probes, expected, "both families, n={n}, seed={seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_probes_replay_the_dense_draw_order_per_family() {
+        for (n4, n6) in [
+            (0, 0),
+            (1, 0),
+            (0, 73),
+            (7, 1),
+            (63, 65),
+            (64, 64),
+            (300, 117),
+        ] {
+            let mut ledger = RouteLedger::new(Capacity::new(500));
+            for p in (0..n6).rev().map(v6).chain(table(n4)) {
+                ledger.adopt_installed(p);
+            }
+            check_probes(&ledger);
+        }
+    }
+
+    #[test]
+    fn probe_ranks_follow_only_currently_installed_routes() {
+        let mut ledger = RouteLedger::new(Capacity::per_family(3, 2));
+        for p in [v4(0, 1), v4(0, 3), v6(1), v6(3)] {
+            ledger.adopt_installed(p);
+        }
+        check_probes(&ledger);
+        ledger.classify_resolved(v4(0, 1), 1); // replacement in flight
+        ledger.classify_resolved(v4(0, 2), 1); // new install in flight
+        ledger.classify_resolved(v4(0, 4), 0); // unresolvable
+        ledger.classify_resolved(v6(2), 1); // withheld
+        check_probes(&ledger);
+        ledger.fail_install(v4(0, 1)); // old route back in the pool
+        ledger.commit_installed(v4(0, 2));
+        ledger.forget(v6(1));
+        ledger.classify_resolved(v6(2), 1);
+        ledger.commit_installed(v6(2));
+        ledger.classify_resolved(v6(3), 0);
+        check_probes(&ledger);
     }
 
     #[test]
@@ -1168,13 +1290,13 @@ mod tests {
         assert_eq!(sample(&all, 32, 99), sample(&all, 32, 99));
     }
 
-    /// Seed 0 is a xorshift fixed point. Unguarded it would return one
-    /// index forever, collapsing a 64-probe verify to a single route
-    /// while still reporting 64 samples.
+    /// Seed 0 is a xorshift fixed point. Guard against always drawing
+    /// the first 64 routes in order.
     #[test]
     fn seed_zero_does_not_collapse_the_sample() {
         let all = table(500);
         let got = sample(&all, 64, 0);
+        assert_ne!(got, all[..64]);
         let uniq: std::collections::HashSet<_> = got.iter().collect();
         assert_eq!(uniq.len(), 64);
     }

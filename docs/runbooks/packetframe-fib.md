@@ -640,8 +640,15 @@ every reconnect deleted them (and FRR on UniFi reconnects at every
 config upload); a host route came back at the kernel's next update
 of its neighbour entry, the default only at a daemon restart.
 
-The disconnect's `Resync`, the `InitiationComplete` GC and a BMP
-`PeerDown` each walk the mirror 2,048 prefixes at a time and give the
+BGP and BMP send up to 64 changes from one UPDATE to the programmer
+at a time. The programmer applies each in order and reports each
+result before the route source moves on to the next batch or End-of-RIB.
+When every inherited advertisement has been confirmed or withdrawn,
+`InitiationComplete` visits only prefixes still awaiting a repair,
+including failed deletes. If none are owed, it finishes without a walk.
+
+The disconnect's `Resync`, a GC with unconfirmed advertisements and a BMP
+`PeerDown` walk their prefixes 2,048 at a time and give the
 control-plane runtime back between chunks, so the neighbour resolver,
 the integrity checker and the route source keep running through a
 full-table sweep. Route updates queue until the walk is done. Each
@@ -1117,10 +1124,16 @@ The optional tail flag forces a one-shot ARP sweep at startup:
 local-prefix 203.0.113.64/26 via br88 arp-scavenge
 ```
 
-Capped at /22 (≤ 1024 hosts) at config-parse time. Rate-limited at
-500 probes/sec internally. Live hosts respond → kernel ARPs them →
-multicast event lands the /32. Operator opt-in (default off) because
-it generates noticeable ARP traffic.
+The resolver queues known host routes first, then the configured
+`fallback-default`. It probes one address at a time between normal
+neighbour requests and notifications. Replies arrive as multicast
+notifications and add the responding hosts' /32s.
+
+Each prefix is capped at /22. All sweeps share a 100 ms pause after
+every 50 attempts (at most about 500 probes/sec). A missing, renamed
+or replaced interface skips the remaining probes for that link.
+Restarting the resolver within the daemon drops unfinished sweeps.
+The option defaults to off because it generates noticeable ARP traffic.
 
 **Safety guarantee (v0.2.2+).** ARP probes are issued ONLY on the
 operator-declared `via <iface>`. The resolver does NOT consult the

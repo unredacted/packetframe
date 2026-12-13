@@ -254,6 +254,11 @@ fn tc_detach_spares_filters_on_a_recreated_device() {
     .expect("persist stale-to-be record");
     run(&["ip", "link", "del", RE_A]);
 
+    // An interface can disappear after startup validation. The real tc
+    // attach must report the failure and identify the missing device.
+    let err = tc_attach_iface(&mut bpf, RE_A).expect_err("attach after device removal");
+    assert!(err.to_string().contains(RE_A), "{err}");
+
     // Recreate the same name (new ifindex) and give the REPLACEMENT
     // its own filter — auto-allocation typically hands back the same
     // (priority, handle) tuple, the collision the ifindex check

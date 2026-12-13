@@ -39,7 +39,7 @@ use crate::fib::netlink_neigh::{
 };
 use crate::fib::programmer::{FibProgrammer, FibProgrammerHandle, ProgrammerError};
 use crate::fib::route_ledger::{RouteLedger, SharedLedgerStatus};
-use crate::fib::route_source_bgp::{BgpListener, BgpListenerConfig, FeedGcHold};
+use crate::fib::route_source_bgp::{session_peer_id, BgpListener, BgpListenerConfig, FeedGcHold};
 use crate::fib::route_source_bmp::BmpStation;
 use packetframe_common::config::IntegrityAuthoritySpec;
 
@@ -499,8 +499,13 @@ impl RouteController {
         if let Some(watch) = one_way {
             programmer.set_one_way_watch(watch);
         }
-        // Before the seed is applied, so seeded and live prefixes are
-        // computed under the same rule.
+        // Apply the same indexing and ECMP rules to seed and live routes.
+        if let Some(RouteSourceConfig::Bgp {
+            listen, peer_as, ..
+        }) = &route_source
+        {
+            programmer.set_bgp_peer(session_peer_id(*listen, *peer_as));
+        }
         programmer.set_ecmp_max_local_pref(ecmp_max_local_pref);
         if let Some(cap) = ecmp_max_local_pref {
             info!(
@@ -1158,15 +1163,19 @@ fn replica_snapshotter(
 ) -> impl FnMut() -> Result<crate::fib::replica::Pushable, String> + Send + 'static {
     use crate::fib::replica::SNAPSHOT_BUDGET;
     move || {
+        let deadline = Instant::now() + SNAPSHOT_BUDGET;
         let written_at_unix = crate::fib::route_ledger::now_unix();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let prog = prog.clone();
         let identity = identity.clone();
         // A box not being fed has nothing to push, which is not a failure.
         rt.spawn(async move {
-            let _ = tx.send(prog.replica_snapshot(identity, written_at_unix).await);
+            let _ = tx.send(
+                prog.replica_snapshot_until(identity, written_at_unix, deadline)
+                    .await,
+            );
         });
-        match rx.recv_timeout(SNAPSHOT_BUDGET) {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(Err(nothing))) => Ok(Err(nothing)),
             Ok(Ok(Ok(e))) => Ok(Ok(crate::fib::replica::Snapshot {
                 bytes: e.bytes,

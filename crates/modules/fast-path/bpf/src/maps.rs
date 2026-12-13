@@ -646,6 +646,14 @@ impl FpFibCfg {
 
 // --- Maps ---------------------------------------------------------------
 
+/// One byte per family selects the trie, a known miss or a prefix slot.
+/// Never update a multi-word prefix under a reader (including on SIGHUP).
+#[map]
+pub static ALLOW_MODE: Array<u8> = Array::with_max_entries(2, 0);
+
+#[map]
+pub static ALLOW_PREFIX: Array<crate::allow::Prefix> = Array::with_max_entries(256, 0);
+
 /// IPv4 allowlist, src-or-dst match (SPEC §4.2). Key is
 /// `{prefix_len: u32, addr: [u8;4]}` via `LpmTrie`'s `Key<T>`.
 /// Value is the truthiness byte; only presence is consulted.
