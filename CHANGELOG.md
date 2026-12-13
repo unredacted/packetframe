@@ -54,6 +54,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **vpp-offload**
 
 - Checking unchanged routes that share next hops takes less CPU, and a fresh route load uses less temporary memory. No configuration changes are needed. [#494](https://github.com/unredacted/packetframe/pull/494)
+- VPP route checks keep reusing previously resolved paths when a batch reaches 256 distinct next-hop lists. [#503](https://github.com/unredacted/packetframe/pull/503)
 - Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
 - IPv4 updates refused by VPP and routes waiting for an interface index no longer block unrelated updates. They stay pending until resolved, and retries alone no longer extend the resync deadline. [#497](https://github.com/unredacted/packetframe/pull/497)
 - PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
