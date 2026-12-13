@@ -57,6 +57,11 @@ use std::time::{Duration, Instant};
 /// here, so the cadence lives in the driver, not in every caller.
 pub const API_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Give other threads a turn after this much continuous feed work.
+/// Every batch still returns through supervision and status publication.
+const FEED_BURST_BUDGET: Duration = Duration::from_millis(50);
+const FEED_YIELD: Duration = Duration::from_millis(1);
+
 /// How often a wanted-but-absent steer may be re-attempted.
 ///
 /// The pacing half of [`Event::SteerUnblocked`]. The trigger is the
@@ -142,9 +147,8 @@ pub enum Drain {
     /// ran (`runtime`'s `ReleaseWalk`); more remains. Progress either way,
     /// and a pass asked for at once.
     More,
-    /// The adopted resync is deliberately deferred: the route source
-    /// holds `have` routes against a floor of `want`. See
-    /// [`crate::runtime::ADOPTED_SOURCE_FLOOR_DIVISOR`].
+    /// An adopted resync is deferred or a fresh one is holding verify.
+    /// The latter can still consume live changes ([`Observe::feed_batch_ready`]).
     AwaitingSource { have: u64, want: u64 },
 }
 
@@ -268,6 +272,13 @@ pub trait Observe {
     /// place and only the second fails the convergence.
     fn drain_batch(&mut self, now: Instant) -> Result<Drain, StepError>;
 
+    /// The last successful drain consumed a full batch and the source
+    /// still has work. A scheduling hint only: the engine can be idle
+    /// or a fresh convergence still waiting for its authority.
+    fn feed_batch_ready(&self) -> bool {
+        false
+    }
+
     /// How long the last [`Self::drain_batch`] call took, on the real
     /// clock.
     ///
@@ -383,6 +394,8 @@ pub struct Driver {
     /// the next tick measures the loop's own time away against. Every
     /// tick sets it, whatever the state, so a gap is always pass to pass.
     last_pass: Option<(Instant, Duration)>,
+    /// When the first prompt re-tick in this feed burst was requested.
+    feed_burst_since: Option<Instant>,
     /// [`Observe::api_wait`] at the last answer (or when the detector
     /// first saw a tick), so a wedge report can say how much of the
     /// silence VPP kept the loop waiting. Dropped with the detector.
@@ -416,6 +429,7 @@ impl Driver {
             resume_attempts: 0,
             convergence_budget: crate::supervisor::CONVERGENCE_BUDGET,
             last_pass: None,
+            feed_burst_since: None,
             api_wait_at_answer: None,
             answers_seen: None,
             wedge_report: None,
@@ -495,6 +509,7 @@ impl Driver {
         let before = self.sup.state();
         let mut events = Vec::new();
         let mut more_to_drain = false;
+        let mut feed_batch_ready_at = None;
         // Whether THIS tick's drain proved the engine has nothing left to
         // send. The steer retry's precondition — see `poll_steer_retry`.
         // False until a drain says so, so a tick that did not drain at
@@ -648,6 +663,9 @@ impl Driver {
                 // what every extension below is measured from. See
                 // `Observe::last_drain_took`.
                 let done_at = now + obs.last_drain_took();
+                if drained.is_ok() && obs.feed_batch_ready() {
+                    feed_batch_ready_at = Some(done_at);
+                }
                 match drained {
                     // Empty means the resync is done — and only the
                     // drain can say so, which is why this is observed
@@ -791,6 +809,21 @@ impl Driver {
 
         let mut tick = self.apply(now, events, fx);
         self.settle_after(now, before, more_to_drain, &mut tick);
+        // Only shorten an ordinary wait. A failed ping or a transition
+        // (especially into backoff) keeps its own schedule. A continuous
+        // feed gets a short pause at the budget, never past a nearer timer.
+        let since = self.feed_burst_since.take();
+        if let Some(at) = feed_batch_ready_at.filter(|_| {
+            self.state() == before && !self.reconnect_wanted && tick.outcome.failures.is_empty()
+        }) {
+            let start = since.unwrap_or(at);
+            if at.saturating_duration_since(start) < FEED_BURST_BUDGET {
+                self.feed_burst_since = Some(start);
+                tick.sleep = Some(Duration::ZERO);
+            } else {
+                tick.sleep = Some(tick.sleep.map_or(FEED_YIELD, |s| s.min(FEED_YIELD)));
+            }
+        }
         tick
     }
 
@@ -1426,6 +1459,7 @@ mod tests {
         api: bool,
         /// Batches remaining before the drain reports empty.
         batches: usize,
+        feed_batch_ready: bool,
         /// Drain calls that report `AwaitingSource` before any batch
         /// moves — the deferred adopted resync.
         deferred_ticks: usize,
@@ -1501,6 +1535,9 @@ mod tests {
         }
         fn poll_reverify(&mut self, _now: Instant) {
             self.reverify_polls += 1;
+        }
+        fn feed_batch_ready(&self) -> bool {
+            self.feed_batch_ready
         }
         fn last_drain_took(&self) -> Duration {
             self.drain_took
@@ -1964,6 +2001,7 @@ mod tests {
         assert_eq!(d.state(), State::Ready);
 
         let readies_before = w.api_readies;
+        w.feed_batch_ready = true; // A previous pull cannot rush a failed drain.
         w.drain_fails = true;
         let t = d.tick(at(t0, 100), &mut w, &mut fx);
 
@@ -3517,6 +3555,42 @@ mod tests {
     }
 
     // ---- A stale verdict, re-run ----
+
+    #[test]
+    fn a_feed_burst_yields_and_keeps_idle_reverify_and_pings() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            ..Default::default()
+        };
+        d.inject(t0, Event::StartRequested, &mut fx);
+        settle(&mut d, t0, &mut w, &mut fx);
+        d.inject(at(t0, 10), Event::VerifyPassed, &mut fx);
+        w.feed_batch_ready = true;
+
+        let start = at(t0, 20);
+        let first = d.tick(start, &mut w, &mut fx);
+        assert_eq!(first.sleep, Some(Duration::ZERO));
+        assert_eq!(w.reverify_polls, 1, "the engine is idle");
+        let pause = d.tick(start + FEED_BURST_BUDGET, &mut w, &mut fx);
+        assert_eq!(pause.sleep, Some(FEED_YIELD));
+
+        let due = t0 + PING_INTERVAL;
+        let next = d.tick(due, &mut w, &mut fx);
+        assert_eq!(next.sleep, Some(Duration::ZERO));
+        assert_eq!(w.pings, 1);
+        assert_eq!(w.reverify_polls, 3);
+        w.ping_fails = true;
+        let failed = d.tick(due + PING_INTERVAL, &mut w, &mut fx);
+        assert_eq!(
+            failed.sleep,
+            Some(PING_INTERVAL),
+            "reconnect at the usual pace"
+        );
+        assert_eq!(w.reverify_polls, 3);
+    }
 
     /// The re-run is offered only where nothing converges — `Ready` or
     /// `Steered` — on a tick whose drain proved the engine idle, with the
