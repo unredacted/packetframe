@@ -52,6 +52,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
+- Checking unchanged routes that share next hops takes less CPU, and a fresh route load uses less temporary memory. No configuration changes are needed. [#494](https://github.com/unredacted/packetframe/pull/494)
 - Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
 - PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
 - When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
