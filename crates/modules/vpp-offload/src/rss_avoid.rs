@@ -26,9 +26,9 @@
 //! table before PacketFrame first wrote it, the table it wrote, the boot
 //! id, and the NIC's drop count at each avoided queue. It is written
 //! before the table is, with the no-follow file discipline of the
-//! queue-0 IRQ record, and it outlives the daemon: a `--keep-vpp`
-//! restart hands the workaround to the next daemon, which keeps showing
-//! it, and `packetframe detach` restores from it with no daemon at all.
+//! queue-0 IRQ record, and it outlives the daemon: the next daemon
+//! takes the workaround over and keeps showing it, and `packetframe
+//! detach` restores from it with no daemon at all.
 //!
 //! ## Restored only over our own table
 //!
@@ -46,14 +46,17 @@
 //! A queue out of RSS takes no frames, so frames cannot prove it works
 //! again. Its receive-queue context can. While a queue is out of RSS no
 //! frame reaches it, so the NIC's `drop_pkts` for it stops where it was
-//! when the table was written. A port re-open re-creates every receive
-//! queue context (`NIX_AQ_INSTOP_INIT`), and with it the pools behind
-//! them, so the count starts again from zero: a count BELOW the recorded
-//! one means the context was re-created. When every avoided queue's
-//! count has fallen, the port has been re-opened, and the table goes
-//! back. The otx2 driver keeps a user-set table across a re-open
-//! (`otx2_rss_init` skips the default when the table is marked user-set),
-//! so without this the workaround would outlive the fault for good.
+//! when the table was written. A port re-open (`ip link set <port>
+//! down; up`) rewrites every receive-queue, aura and pool context of the
+//! port from scratch (`NIX_AQ_INSTOP_INIT`; seen on a 5.15 otx2 PF), so
+//! the count starts again from zero: a count BELOW the recorded one
+//! means the context was re-created. That the count reads 0 after a
+//! re-open follows from the rewrite and has not yet been read on
+//! hardware. When every avoided queue's count has fallen, the port has
+//! been re-opened, and the table goes back. The otx2 driver keeps a
+//! user-set table across a re-open (`otx2_rss_init` skips the default
+//! when the table is marked user-set; seen on the same PF), so without
+//! this the workaround would outlive the fault for good.
 //!
 //! A new boot id is the other answer: a reboot re-creates the queues and
 //! the default table, and another boot's record is dropped unrestored.
@@ -67,10 +70,17 @@
 //! accepted did not reach the NIC (otx2 programs it over the admin
 //! mailbox and does not report a failed send). That is said, Unhealthy.
 //!
-//! The rest of the restore cases: the port stops being steered (the
-//! module's teardown included), `packetframe detach`, and a table
-//! someone else has changed (no write). A dead queue left in the table
-//! by a restore is said in the log with the command that takes it out.
+//! ## Kept through restarts
+//!
+//! Nothing else puts the table back. An unsteer, the module's teardown, a
+//! `--keep-vpp` restart and a fresh start all leave it, because the
+//! queues are as dead after them as before: the next daemon loads the
+//! record, keeps checking for the repair, and keeps the row at "worked
+//! around, port needs re-open". A port PacketFrame no longer steers is
+//! still checked while it holds a record. The one other restore is an
+//! explicit `packetframe detach` ([`restore_recorded`]), which checks the
+//! repair first and warns, naming the queues, when it has not happened.
+//! A table someone else has changed is never written over.
 
 use std::path::{Path, PathBuf};
 
@@ -258,10 +268,35 @@ pub fn restore_command(rec: &AvoidRecord) -> String {
     }
 }
 
+/// Whether every avoided queue's NIC drop count is below the one recorded
+/// after the write: each queue's context was re-created, the port has
+/// been re-opened.
+pub fn repaired(rec: &AvoidRecord, counts: &[(u32, u64)]) -> bool {
+    !rec.queues.is_empty()
+        && rec.queues.iter().all(|q| {
+            let was = rec.drop_pkts.iter().find(|(p, _)| p == q).map(|(_, n)| *n);
+            let now = counts.iter().find(|(p, _)| p == q).map(|(_, n)| *n);
+            matches!((was, now), (Some(b), Some(n)) if n < b)
+        })
+}
+
+/// Reads the NIC's drop count at each of a port's queues: `(port,
+/// queues)` to `(queue, dropped)`. [`crate::queue_report::kernel_rq_drops`]
+/// on the box.
+pub type PortDropsReader<'a> = dyn FnMut(&str, &[u32]) -> Result<Vec<(u32, u64)>, String> + 'a;
+
 /// Restore every recorded workaround: `packetframe detach`'s half, run
-/// with no daemon. Returns how many tables were put back; `Err` names
-/// the ones whose write failed, which stay recorded for the next detach.
-pub fn restore_recorded(state_dir: &Path, io: &dyn RssIo, boot_id: &str) -> Result<usize, String> {
+/// with no daemon, and the only restore that does not wait for a repair.
+/// Each port's repair is checked first, and one not seen repaired is
+/// warned about by queue: its flows are lost again. Returns how many
+/// tables were put back; `Err` names the ones whose write failed, which
+/// stay recorded for the next detach.
+pub fn restore_recorded(
+    state_dir: &Path,
+    io: &dyn RssIo,
+    boot_id: &str,
+    read_drops: &mut PortDropsReader<'_>,
+) -> Result<usize, String> {
     let file = load(state_dir)?;
     if file.ports.is_empty() {
         return Ok(0);
@@ -278,9 +313,18 @@ pub fn restore_recorded(state_dir: &Path, io: &dyn RssIo, boot_id: &str) -> Resu
     let mut failed = Vec::new();
     let mut kept = Vec::new();
     for rec in file.ports {
+        let check = read_drops(&rec.iface, &rec.queues);
         match restore_one(io, &rec) {
             Restore::Restored => {
-                warn_reexposed(&rec, "packetframe detach");
+                match &check {
+                    Ok(counts) if repaired(&rec, counts) => tracing::info!(
+                        iface = %rec.iface,
+                        queues = %queue_list(&rec.queues),
+                        "RSS table put back; the queues were repaired (the port was re-opened)"
+                    ),
+                    Ok(_) => warn_reexposed(&rec, "not seen repaired"),
+                    Err(e) => warn_reexposed(&rec, &format!("repair not checkable: {e}")),
+                }
                 emit(
                     &rec.iface,
                     Action::Restored,
@@ -327,17 +371,16 @@ pub fn restore_recorded(state_dir: &Path, io: &dyn RssIo, boot_id: &str) -> Resu
     }
 }
 
-/// A restore that was not a repair puts the dead queues back in the
-/// spread. Said, with the command that takes them out again.
+/// A detach that was not a repair puts the dead queues back in the
+/// spread. Said, by queue, with what to do.
 fn warn_reexposed(rec: &AvoidRecord, why: &str) {
     tracing::warn!(
         iface = %rec.iface,
-        queues = %queue_list(&rec.queues),
+        still_dead = %queue_list(&rec.queues),
         reason = why,
-        "RSS table put back with receive queues PacketFrame had found dead and not seen \
-         repaired; if the port has not been re-opened since, the flows hashed to them are lost \
-         again. Re-open the port, or take them out by hand (docs/runbooks/vpp-offload.md, \
-         \"Dead receive queues\")"
+        "RSS table put back by detach with receive queues PacketFrame found dead and has not \
+         seen repaired: the flows hashed to them are lost again. Re-open the port, or take them \
+         out by hand (docs/runbooks/vpp-offload.md, \"Dead receive queues\")"
     );
 }
 
@@ -622,19 +665,16 @@ impl RssAvoid {
             }
         };
         let was = |q: u32| rec.drop_pkts.iter().find(|(p, _)| *p == q).map(|(_, n)| *n);
-        let mut recreated = 0;
-        let mut leaking = Vec::new();
-        for q in &rec.queues {
-            let Some(n) = counts.iter().find(|(p, _)| p == q).map(|(_, n)| *n) else {
-                continue;
-            };
-            match was(*q) {
-                Some(b) if n < b => recreated += 1,
-                Some(b) if n > b => leaking.push(*q),
-                _ => {}
-            }
-        }
-        if recreated == rec.queues.len() {
+        let leaking: Vec<u32> = rec
+            .queues
+            .iter()
+            .copied()
+            .filter(|q| {
+                let n = counts.iter().find(|(p, _)| p == q).map(|(_, n)| *n);
+                matches!((was(*q), n), (Some(b), Some(n)) if n > b)
+            })
+            .collect();
+        if repaired(&rec, &counts) {
             return match restore_one(self.io.as_ref(), &rec) {
                 Restore::Restored => {
                     self.records.remove(k);
@@ -680,33 +720,6 @@ impl RssAvoid {
         }
     }
 
-    /// Put back every workaround on a port not in `keep`: the port is no
-    /// longer steered (the module's teardown included).
-    pub fn release(&mut self, keep: &[String]) -> Vec<(AvoidRecord, Restore)> {
-        let mut out = Vec::new();
-        let mut kept = Vec::new();
-        for rec in std::mem::take(&mut self.records) {
-            if keep.contains(&rec.iface) {
-                kept.push(rec);
-                continue;
-            }
-            let r = restore_one(self.io.as_ref(), &rec);
-            if matches!(r, Restore::Failed(_)) {
-                kept.push(rec.clone());
-            }
-            out.push((rec, r));
-        }
-        self.records = kept;
-        self.leaking.retain(|(i, _)| keep.contains(i));
-        self.unchecked.retain(|(i, _)| keep.contains(i));
-        if !out.is_empty() {
-            if let Err(e) = self.persist() {
-                tracing::warn!(error = %e, "could not write the RSS dead-queue record");
-            }
-        }
-        out
-    }
-
     /// Every workaround in force.
     pub fn avoided(&self) -> Vec<Avoided> {
         self.records
@@ -728,44 +741,6 @@ impl RssAvoid {
                     .map(|(_, e)| e.clone()),
             })
             .collect()
-    }
-}
-
-/// Log and record what [`RssAvoid::release`] did.
-pub fn log_release(released: &[(AvoidRecord, Restore)]) {
-    for (rec, r) in released {
-        match r {
-            Restore::Restored => {
-                warn_reexposed(rec, "the port is no longer steered");
-                emit(
-                    &rec.iface,
-                    Action::Restored,
-                    &rec.queues,
-                    "the port is no longer steered",
-                );
-            }
-            Restore::Moved => {
-                tracing::info!(
-                    iface = %rec.iface,
-                    "the RSS table is no longer the one PacketFrame wrote; left as it is"
-                );
-                emit(
-                    &rec.iface,
-                    Action::Left,
-                    &rec.queues,
-                    "the table is no longer the one PacketFrame wrote",
-                );
-            }
-            Restore::Failed(e) => {
-                tracing::warn!(
-                    iface = %rec.iface,
-                    error = %e,
-                    by_hand = %restore_command(rec),
-                    "could not put the RSS table back; kept on record for the next attempt"
-                );
-                emit(&rec.iface, Action::RestoreFailed, &rec.queues, e);
-            }
-        }
     }
 }
 
@@ -1025,14 +1000,16 @@ mod tests {
         let e = a.apply("eth4", &[11], &mut drops(&counts)).unwrap_err();
         assert!(e.contains("already names none"), "{e}");
         assert!(a.avoided().is_empty());
-        // The same on teardown.
+        // The same on detach.
         fake.0.borrow_mut().table = default_indir(64, 18);
         a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
+        drop(a);
         fake.0.borrow_mut().table = default_indir(64, 4);
         let writes = fake.0.borrow().writes.len();
-        let out = a.release(&[]);
-        assert_eq!(out[0].1, Restore::Moved);
+        let mut read = |_: &str, qs: &[u32]| drops(&counts)(qs);
+        assert_eq!(restore_recorded(&d, &fake, "boot-a", &mut read), Ok(0));
         assert_eq!(fake.0.borrow().writes.len(), writes);
+        assert!(!d.join(RECORD_FILE).exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1074,23 +1051,6 @@ mod tests {
     }
 
     #[test]
-    fn a_port_no_longer_steered_gets_its_table_back_and_a_steered_one_keeps_it() {
-        let d = dir("release");
-        let fake = Fake::new(18, 64);
-        let mut a = avoid(&d, &fake);
-        let counts = RefCell::new(vec![(11, 500)]);
-        a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
-        assert!(a.release(&["eth4".to_string()]).is_empty());
-        assert_eq!(a.avoided().len(), 1);
-        let out = a.release(&[]);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, Restore::Restored);
-        assert_eq!(fake.0.borrow().table, default_indir(64, 18));
-        assert!(!d.join(RECORD_FILE).exists());
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
     fn a_failed_restore_stays_on_record() {
         let d = dir("restore-fail");
         let fake = Fake::new(18, 64);
@@ -1098,10 +1058,19 @@ mod tests {
         let counts = RefCell::new(vec![(11, 500)]);
         a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
         fake.0.borrow_mut().refuse_set = Some(libc::EBUSY);
-        let out = a.release(&[]);
-        assert!(matches!(out[0].1, Restore::Failed(_)));
+        // Repaired, and the write back refused: kept, tried next window.
+        *counts.borrow_mut() = vec![(11, 0)];
+        assert!(matches!(
+            a.check("eth4", &mut drops(&counts)),
+            Check::RestoreFailed(q, _) if q == vec![11]
+        ));
         assert_eq!(a.avoided().len(), 1);
         assert_eq!(load(&d).unwrap().ports.len(), 1);
+        fake.0.borrow_mut().refuse_set = None;
+        assert_eq!(
+            a.check("eth4", &mut drops(&counts)),
+            Check::Restored(vec![11])
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1113,7 +1082,8 @@ mod tests {
         let counts = RefCell::new(vec![(11, 500)]);
         a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
         drop(a);
-        // A `--keep-vpp` restart: same boot, the record is held.
+        // A restart, `--keep-vpp` or fresh, or a teardown and start:
+        // same boot, the record is held and nothing is written.
         let b = RssAvoid::new(d.clone(), "boot-a".into(), Box::new(fake.clone()));
         assert_eq!(b.avoided()[0].queues, vec![11]);
         assert_eq!(b.avoided()[0].since, 1000);
@@ -1149,19 +1119,59 @@ mod tests {
         let counts = RefCell::new(vec![(11, 500)]);
         a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
         drop(a);
-        assert_eq!(restore_recorded(&d, &fake, "boot-a"), Ok(1));
+        // Detach asks the NIC whether the port was repaired (only to say
+        // so), and restores either way.
+        let asked = RefCell::new(Vec::new());
+        let mut read = |iface: &str, qs: &[u32]| {
+            asked.borrow_mut().push((iface.to_string(), qs.to_vec()));
+            drops(&counts)(qs)
+        };
+        assert_eq!(restore_recorded(&d, &fake, "boot-a", &mut read), Ok(1));
+        assert_eq!(*asked.borrow(), vec![("eth4".to_string(), vec![11])]);
         assert_eq!(fake.0.borrow().table, default_indir(64, 18));
         assert!(!d.join(RECORD_FILE).exists());
-        assert_eq!(restore_recorded(&d, &fake, "boot-a"), Ok(0));
+        assert_eq!(restore_recorded(&d, &fake, "boot-a", &mut read), Ok(0));
         // A failed write stays, and the error says how to do it by hand.
         let mut a = avoid(&d, &fake);
         a.apply("eth4", &[11], &mut drops(&counts)).unwrap();
         drop(a);
         fake.0.borrow_mut().refuse_set = Some(libc::EBUSY);
-        let e = restore_recorded(&d, &fake, "boot-a").unwrap_err();
+        let e = restore_recorded(&d, &fake, "boot-a", &mut read).unwrap_err();
         assert!(e.contains("ethtool -X eth4 default"), "{e}");
         assert_eq!(load(&d).unwrap().ports.len(), 1);
+        // Another boot's record: dropped, nothing written, NIC not asked.
+        fake.0.borrow_mut().refuse_set = None;
+        let writes = fake.0.borrow().writes.len();
+        asked.borrow_mut().clear();
+        assert_eq!(restore_recorded(&d, &fake, "boot-b", &mut read), Ok(0));
+        assert_eq!(fake.0.borrow().writes.len(), writes);
+        assert!(asked.borrow().is_empty());
+        assert!(!d.join(RECORD_FILE).exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Repaired means every avoided queue's count fell below its record;
+    /// one fallen, a missing baseline or an unread queue is not.
+    #[test]
+    fn repaired_needs_every_queue_reset() {
+        let rec = AvoidRecord {
+            iface: "eth4".into(),
+            queues: vec![11, 13],
+            prior: vec![],
+            prior_default: true,
+            written: vec![],
+            drop_pkts: vec![(11, 500), (13, 700)],
+            since: 0,
+        };
+        assert!(repaired(&rec, &[(11, 0), (13, 3)]));
+        assert!(!repaired(&rec, &[(11, 0), (13, 700)]));
+        assert!(!repaired(&rec, &[(11, 0)]));
+        assert!(!repaired(&rec, &[(11, 600), (13, 900)]));
+        let no_base = AvoidRecord {
+            drop_pkts: vec![(11, 500)],
+            ..rec
+        };
+        assert!(!repaired(&no_base, &[(11, 0), (13, 0)]));
     }
 
     #[test]

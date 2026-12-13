@@ -637,6 +637,15 @@ impl KernelWatch {
                         m.sample_failed();
                     }
                     self.unreadable.push((iface.clone(), e));
+                    // The RSS workaround is checked all the same: its
+                    // repair reads the NIC's contexts, not these counters.
+                    let dead = self
+                        .dead
+                        .iter()
+                        .find(|(i, _)| i == iface)
+                        .map(|(_, w)| w.dead().to_vec())
+                        .unwrap_or_default();
+                    self.avoid_dead(now, iface, &dead, kp);
                     continue;
                 }
             };
@@ -1024,11 +1033,6 @@ pub trait KernelPath {
     fn check_avoided(&mut self, iface: &str) -> crate::rss_avoid::Check {
         let _ = iface;
         crate::rss_avoid::Check::None
-    }
-    /// Put the table back on every port not in `steered`: the steer or
-    /// unsteer that took it out of steering, the teardown included.
-    fn release_avoided(&mut self, steered: &[String]) {
-        let _ = steered;
     }
     /// Every workaround in force.
     fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
@@ -1636,10 +1640,6 @@ impl KernelPath for LiveKernelPath {
             )
         };
         self.rss.check(iface, &mut read)
-    }
-
-    fn release_avoided(&mut self, steered: &[String]) {
-        crate::rss_avoid::log_release(&self.rss.release(steered));
     }
 
     fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {

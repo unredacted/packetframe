@@ -6185,8 +6185,8 @@ RSS spreads flows over; nothing restarts and nothing drops.
   id, the table before PacketFrame first wrote it, the table it wrote,
   and each queue's NIC drop count after the write. It is written before
   the table is; a write that fails leaves it as it was. It outlives the
-  daemon: a `--keep-vpp` restart keeps the workaround and keeps showing
-  it.
+  daemon: the next daemon, after a `--keep-vpp` or a fresh start, takes
+  the workaround over and keeps showing it.
 - **Shown until repaired.** The row reads `KERNEL QUEUES WORKED AROUND:
   <port> rx queues <n>, <m> dead, worked around (out of RSS); port needs
   re-open`, Degraded, and overall Degraded. It does not go Healthy when
@@ -6197,12 +6197,15 @@ RSS spreads flows over; nothing restarts and nothing drops.
 - **What counts as repaired.** Frames cannot say: none reach a queue
   out of RSS. Its receive-queue context can. Out of RSS, the queue's
   `drop_pkts` stops where it was after the write. A port re-open
-  re-creates every receive-queue context, and the count starts again
-  from 0. Every 10 s the module reads the avoided queues' counts; when
+  (`ip link set <port> down; ip link set <port> up`, about 0.2 s on a
+  5.15 otx2 PF) rewrites every receive-queue, aura and pool context of
+  the port from scratch, so the count starts again from 0. (That the
+  count reads 0 afterwards follows from the rewrite; it has not yet been
+  read on hardware.) Every 10 s the module reads the avoided queues' counts; when
   every one of them has fallen below its recorded value, the port has
   been re-opened, and the table goes back. The otx2 driver keeps a
-  user-set RSS table across a re-open, so the table does not go back
-  by itself. A reboot (a new boot id) also counts: the record is then
+  user-set RSS table across a re-open (seen on a 5.15 otx2 PF), so the
+  table does not go back by itself. A reboot (a new boot id) also counts: the record is then
   dropped without a write. If a re-open did not in fact repair a queue,
   it takes frames again once the table is back, is found dead again a
   minute later, and is taken out again.
@@ -6216,12 +6219,17 @@ RSS spreads flows over; nothing restarts and nothing drops.
   re-probe), the record is dropped and nothing is written. An old table
   that was the driver's default goes back as `ethtool -X <port> default`
   does, which also clears the kernel's "set by the user" mark.
-- **When else it is put back.** When the port is no longer steered (the
-  module's teardown included), and on `packetframe detach`, because no
-  daemon would be left to watch for the re-open. If the queues were not
-  repaired by then, their flows are lost again: the log says so, with
-  the queues. Take them out by hand (below) if the port stays in
-  service.
+- **Kept through restarts.** An unsteer, the module's teardown, a
+  `--keep-vpp` restart and a fresh start all leave the table as it is:
+  none of them repairs the queues. A port that holds a workaround is
+  still checked for its repair while it is not steered, and the row
+  keeps saying `worked around, port needs re-open` across restarts.
+  The only other restore is an explicit **`packetframe detach`**. It
+  reads each port's queue contexts first, and when the repair has not
+  happened (or cannot be read) it warns with `still_dead=<queues>`:
+  their flows are lost again from then on. Re-open the port, or take
+  them out by hand (below) if it stays in service without PacketFrame.
+  `detach --keep-vpp` leaves the table, like any restart.
 - **Events.** `kernel_queue_avoid` with `action` `applied`, `failed`,
   `leaking`, `restored`, `restore_failed`, or `left` (the table was no
   longer PacketFrame's, nothing written).

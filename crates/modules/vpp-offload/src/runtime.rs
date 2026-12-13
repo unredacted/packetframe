@@ -3599,7 +3599,11 @@ impl Runtime {
                 c.steer_stray = 0;
                 c.steer_audit_error = None;
                 c.last_steer_audit = None;
-                c.kernel_watch.clear();
+                // Not while a port holds an RSS workaround: that port is
+                // still watched for its repair, at the sample pace.
+                if c.kernel_path.avoided().is_empty() {
+                    c.kernel_watch.clear();
+                }
             }
             let due = c
                 .last_steer_audit
@@ -3680,6 +3684,10 @@ impl Runtime {
             // supervision deadline.
             let mut ports: Vec<String> =
                 c.steering.installed().into_iter().map(|(i, _)| i).collect();
+            // And every port holding an RSS workaround for dead queues,
+            // steered or not: the record keeps the row, and only a look
+            // at the port can see the re-open that repairs it.
+            ports.extend(c.kernel_path.avoided().into_iter().map(|a| a.iface));
             ports.sort();
             ports.dedup();
             if !ports.is_empty() {
@@ -4507,19 +4515,9 @@ impl Core {
             .map(|p| p.iface.clone())
             .collect();
         self.kernel_path.reconcile_queue0(&want, &hold);
-        // An RSS table changed for a port's dead queues goes back when the
-        // port stops being steered (the teardown's unsteer included): no
-        // daemon would be watching it for the re-open that repairs them.
-        let mut steered: Vec<String> = self
-            .steering
-            .installed()
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect();
-        steered.extend(hold);
-        steered.sort();
-        steered.dedup();
-        self.kernel_path.release_avoided(&steered);
+        // An RSS table changed for a port's dead queues is NOT put back
+        // here: an unsteer, the teardown's included, repairs nothing
+        // (`crate::rss_avoid`, "Kept through restarts").
     }
 
     /// Point steering at a new target, and invalidate the cached audit.
@@ -9772,6 +9770,64 @@ mod tests {
             Some(&(Vec::new(), Vec::new())),
             "no keep left, so every placement is given back"
         );
+    }
+
+    /// An RSS workaround for dead queues is kept through an unsteer and a
+    /// restart: a port with no rules in the ledger that holds one (an
+    /// earlier daemon's record) is still watched for the re-open that
+    /// repairs it, and reported as worked around. Nothing here can put
+    /// the table back; only a repair or `packetframe detach` does.
+    #[test]
+    fn an_unsteered_port_holding_an_rss_workaround_is_still_watched() {
+        #[derive(Clone, Default)]
+        struct Held(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl crate::kernel_path::KernelPath for Held {
+            fn reconcile_queue0(&mut self, _: &[String], _: &[String]) {}
+            fn queue0_irqs(&self) -> Vec<(String, crate::kernel_path::Queue0Irq)> {
+                Vec::new()
+            }
+            fn queue0_delivery(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn counters(&mut self, _: &str) -> Result<crate::kernel_path::QueueCounters, String> {
+                Err("no counters in this fixture".into())
+            }
+            fn check_avoided(&mut self, iface: &str) -> crate::rss_avoid::Check {
+                self.0.borrow_mut().push(iface.to_string());
+                crate::rss_avoid::Check::Holding
+            }
+            fn avoided(&self) -> Vec<crate::rss_avoid::Avoided> {
+                vec![crate::rss_avoid::Avoided {
+                    iface: "eth4".into(),
+                    queues: vec![11, 13],
+                    since: 0,
+                    leaking: Vec::new(),
+                    unchecked: None,
+                }]
+            }
+        }
+        let checked = Held::default();
+        let rt = Runtime::new(
+            engine(),
+            Box::new(EmptySource),
+            Box::new(crate::ntuple::NtupleSteering::new(Vec::new(), Vec::new())),
+            Box::new(NullStore),
+            Box::new(NoResources),
+            "/usr/bin/vpp",
+            "/tmp/startup.conf",
+        );
+        rt.kernel_path(Box::new(checked.clone()));
+        let reports = rt.status().kernel_path;
+        assert_eq!(*checked.0.borrow(), vec!["eth4".to_string()]);
+        let r = reports
+            .iter()
+            .find(|r| r.iface == "eth4")
+            .expect("reported");
+        assert!(r.worked_around());
+        assert_eq!(r.dead_or_avoided(), vec![11, 13]);
+        // Paced like every kernel-path read: not again within the window.
+        rt.status();
+        assert_eq!(checked.0.borrow().len(), 1);
     }
 
     /// A store that fails at spawn time must kill the child. A VPP
