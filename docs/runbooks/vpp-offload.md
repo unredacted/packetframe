@@ -337,6 +337,7 @@ current value without a mapping table:
 | `packetframe_vpp_neighbours_unplaced` | `> 0` — a bridge neighbour the kernel FDB has not placed behind any member port; routes through it are unresolvable |
 | `packetframe_vpp_neighbour_moves` | a step — spanning tree moved neighbours between trunks and VPP followed; worth correlating with switch events |
 | `packetframe_vpp_kernel_path_dropping{port}` | `1` — a steered port's PF is dropping exempt traffic in the kernel's receive (`packetframe_vpp_kernel_rx_drops_per_second` at 100/s or more). See [the kernel path for exempt traffic](#the-kernel-path-for-exempt-traffic) |
+| `packetframe_vpp_kernel_rx_queues_dead{port}` | `> 0` — that many of the port's kernel receive queues take no frames while the NIC drops every frame hashed to them. See [dead receive queues](#dead-receive-queues-kernel-queues-dead) |
 | `packetframe_vpp_keep_rss{port}` | `0` is not an alarm by itself — that port's driver declined RSS keeps, so its exempt traffic lands on PF queue 0 (`packetframe_vpp_queue0_irq_cpu` says where that queue's IRQ was placed). Watch `packetframe_vpp_kernel_rx_fps{queue="0"}` against `{queue="all"}` on it |
 | `packetframe_vpp_undead` | `1` — a killed VPP survived and blocks the restart |
 | `packetframe_vpp_api_silent_seconds` | approaching the wedge budget (1.5 s steered). It can pass the budget without a teardown just after the supervision loop itself stalled, because that time is not counted ([why](#a-teardown-with-causewedged)) |
@@ -6063,7 +6064,12 @@ detach`. A record from another boot is dropped unrestored (the reboot
 reset the IRQs), and so is one whose IRQ no longer holds the CPU the
 daemon wrote: something else moved it since, and its value is kept.
 `--keep-vpp` restarts leave the placement and the record in place, and
-the next daemon restores the original prior on its teardown. With no
+the next daemon restores the original prior on its teardown. The record
+is read only if this process could have written it (owned by the
+daemon's user, closed to group and others, in a directory chain no other
+account can write, at most 1 MiB) and each entry names an interface and
+a CPU list; otherwise placement is off for that daemon and `detach` says
+why, because the record chooses which IRQ's affinity root writes. With no
 CPU to move to, the port is reported `queue-0 IRQ NOT moved (no CPU
 outside VPP's cores …)` and nothing is written. A placement counts only
 once `effective_affinity_list` says the IRQ fires there: a kernel that
@@ -6139,6 +6145,183 @@ cat /proc/irq/<irq>/effective_affinity_list    # must now read <cpu>
 One port per CPU. It takes effect immediately and lasts until the port
 is re-opened or the box reboots. On the incident box it took loss from
 30% to 0 within seconds.
+
+### Dead receive queues: `KERNEL QUEUES DEAD`
+
+A PF receive queue can lose its buffer pool while the port, and every
+other queue on it, keeps working. The NIC then drops every frame RSS
+hashes to that queue. The flows that hash there are lost and every
+other flow is fine, so from outside it looks like a few hosts with a
+broken path, or a protocol exchange that fails only for some
+addresses. The port's `rx_drops` climbs, but only at the rate those
+flows arrive, often far under the 100/s that degrades the row.
+
+On the reference deployment (2026-12-07) a NIC mailbox stall during a
+fresh VPP's start left two of a LAN trunk's 18 kernel queues holding
+buffer pools in VPP's format, with no buffers in them. About one host
+in nine on that LAN lost its IPv6 gateway, because its neighbour
+solicitations for the gateway always hashed to a dead queue. The port
+dropped about 30 frames a second, and nothing said so for six days. The
+kernel log shows the stall: `AF not responding to VF0 messages` from
+the PF, and around the same restart `NPA_AQ_ENQ` errors from the VF.
+
+**How it is found.** The 10 s kernel-path sample reads every receive
+queue's frames. A queue is a candidate in a window when it took no
+frames while the port took at least 10 a second and dropped some. Each
+candidate's NIC receive-queue context is then read from the RVU admin
+function's debugfs (`nix/rq_ctx`, the PF's NIX LF from `rsrc_alloc`),
+and the window counts only if that queue's own `drop_pkts` rose, so an
+idle queue on a busy port is never called dead. A healthy box has no
+candidates and reads nothing from debugfs. After a minute of evidence
+in every window (one window without it starts the minute over, so a
+brief buffer shortage on a queue that then sits idle is never called
+dead):
+
+- the `kernel-path` row turns Unhealthy and reads `KERNEL QUEUES DEAD:
+  <port> rx queues <n>, <m> take no frames and the NIC drops every
+  frame hashed to them …`, with the workaround command for that port.
+  Overall health is Degraded: it is the kernel's queues, not a steered
+  VPP that cannot forward, and unsteering would not help;
+- `packetframe_vpp_kernel_rx_queues_dead{port}` counts them;
+- the event log records `kernel_queue_dead` with `dead: true` and the
+  queues, and `dead: false` when none is dead any more (not while
+  PacketFrame holds them out of RSS: `kernel_queue_avoid` `restored`
+  says when they are repaired);
+- PacketFrame takes them out of the port's RSS table (below), and the
+  row moves to Degraded, `KERNEL QUEUES WORKED AROUND`.
+
+If the debugfs cannot be read, nothing is called dead, and the row says
+which queues looked suspect and why they could not be checked.
+
+**What fixes it.** A fresh VPP does not: it never touches the kernel's
+queues. Re-opening the port rebuilds them (`ip link set <port> down;
+ip link set <port> up`, or a reboot), and interrupts everything on the
+port while it runs, so plan a window.
+
+**Until then, PacketFrame takes the dead queues out of RSS**
+(`dead-queue-avoid on`, the default). This changes only which queues
+RSS spreads flows over; nothing restarts and nothing drops.
+
+- **The edit.** Only the RSS table entries that name a dead queue
+  change: each goes, in turn, to the next live queue the table already
+  uses. Every other entry keeps its queue, so flows on live queues are
+  not moved, and an operator's own table keeps its shape. It is written
+  with `ETHTOOL_SRXFHINDIR`, which carries no reserved bytes, so the
+  `xfrm none` problem below cannot arise, and is read back.
+- **Recorded first.** `<state-dir>/vpp-rss-avoid.json` holds the boot
+  id, the table before PacketFrame first wrote it, the table it wrote,
+  and each queue's NIC drop count after the write. It is written before
+  the table is; a write that fails leaves it as it was. It outlives the
+  daemon: the next daemon, after a `--keep-vpp` or a fresh start, takes
+  the workaround over and keeps showing it. Because root writes the
+  `prior` table back to the port, the file is read only if this process
+  could have written it: owned by the daemon's user, not writable by
+  group or others, in a directory (and ancestors) no other account can
+  write, at most 4 MiB, and consistent with itself (an interface name,
+  ascending queues, tables of one length). Anything else is refused
+  whole: the module changes no table until it is fixed, and `detach`
+  says why. A table is put back only if it fits the port as it is now.
+- **Shown until repaired.** The row reads `KERNEL QUEUES WORKED AROUND:
+  <port> rx queues <n>, <m> dead, worked around (out of RSS); port needs
+  re-open`, Degraded, and overall Degraded. It does not go Healthy when
+  the evidence stops (a queue out of RSS takes no frames, so no
+  evidence comes): the record holds it. `packetframe_vpp_kernel_rx_queues_dead`
+  keeps counting the queues, and `packetframe_vpp_kernel_rx_queues_avoided{port}`
+  counts the ones out of RSS.
+- **What counts as repaired.** Frames cannot say: none reach a queue
+  out of RSS. Its receive-queue context can. Out of RSS, the queue's
+  `drop_pkts` stops where it was after the write. A port re-open
+  (`ip link set <port> down; ip link set <port> up`, about 0.2 s on a
+  5.15 otx2 PF) rewrites every receive-queue, aura and pool context of
+  the port from scratch, so the count starts again from 0. (That the
+  count reads 0 afterwards follows from the rewrite; it has not yet been
+  read on hardware.) Every 10 s the module reads the avoided queues' counts; when
+  every one of them has fallen below its recorded value, the port has
+  been re-opened, and the table goes back. The otx2 driver keeps a
+  user-set RSS table across a re-open (seen on a 5.15 otx2 PF), so the
+  table does not go back by itself. A reboot (a new boot id) also counts: the record is then
+  dropped without a write. If a re-open did not in fact repair a queue,
+  it takes frames again once the table is back, is found dead again a
+  minute later, and is taken out again.
+- **A count that rises** after the write means frames still reach the
+  queue: the driver took the table and the NIC did not. The row goes
+  Unhealthy (`… taken out of RSS still get frames …`); re-open the
+  port.
+- **Put back only over its own table.** A restore writes the old table
+  only while the port holds exactly the table PacketFrame wrote. If
+  anything else changed it since (an `ethtool -X` by hand, a driver
+  re-probe), the record is dropped and nothing is written. An old table
+  that was the driver's default goes back as `ethtool -X <port> default`
+  does, which also clears the kernel's "set by the user" mark.
+- **Kept through restarts.** An unsteer, the module's teardown, a
+  `--keep-vpp` restart and a fresh start all leave the table as it is:
+  none of them repairs the queues. A port that holds a workaround is
+  still checked for its repair while it is not steered, and the row
+  keeps saying `worked around, port needs re-open` across restarts.
+  The only other restore is an explicit **`packetframe detach`**. It
+  reads each port's queue contexts first, and when the repair has not
+  happened (or cannot be read) it warns with `still_dead=<queues>`:
+  their flows are lost again from then on. Re-open the port, or take
+  them out by hand (below) if it stays in service without PacketFrame.
+  `detach --keep-vpp` leaves the table, like any restart.
+- **Events.** `kernel_queue_avoid` with `action` `applied`, `failed`,
+  `leaking`, `restored`, `restore_failed`, or `left` (the table was no
+  longer PacketFrame's, nothing written).
+
+If the write fails, the row stays Unhealthy, says why, and prints the
+command; the module tries again after 10 minutes, or at once when
+another queue is found dead. If the record cannot be read, the module
+changes nothing until it can (the file is left for inspection).
+
+**Turning it off.** `dead-queue-avoid off` in the vpp-offload section,
+and a restart (it is read at attach). Detection and the row are
+unchanged; the row says the workaround is off. A workaround already in
+force is still checked, and put back as above: it is PacketFrame's
+change.
+
+**By hand**, with `dead-queue-avoid off`, or when the write failed: the
+row prints the command for the port. One weight per queue and `0` for
+each dead one:
+
+```bash
+ethtool -X <port> weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
+ethtool -x <port>      # the dead queues hold no table entries now
+```
+
+If it fails with `Invalid argument`, the `ethtool` is newer than the
+kernel (6.8 or later on an older kernel, which rejects the field newer
+`ethtool` sends). Add `xfrm none`:
+
+```bash
+ethtool -X <port> xfrm none weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
+```
+
+Put the default spread back with `ethtool -X <port> default` (`xfrm
+none default` likewise). A reboot puts it back; a port re-open does not
+(the driver keeps a table set by hand). Once the dead queues take no
+flows, their evidence stops, and a table changed by hand stops being
+reported within 10 minutes. The queues are still broken underneath
+until the port is re-opened. A hand edit over PacketFrame's table makes
+it drop its record without writing anything.
+
+**Checking by hand.**
+
+```bash
+# Per-queue frames over 10 s: a dead queue stays at +0 while others move.
+ethtool -S <port> | grep -E "rxq[0-9]+: frames|rx_drops" > /tmp/a; sleep 10
+ethtool -S <port> | grep -E "rxq[0-9]+: frames|rx_drops" | paste /tmp/a - | awk '{print $1, $NF-$2}'
+
+# The NIC's own drop count for one queue. The port's PCI bus minus one
+# is its PF number; rsrc_alloc gives that PF's NIX LF.
+ethtool -i <port> | grep bus-info
+grep -E "^PF<n> " /sys/kernel/debug/octeontx2/rsrc_alloc
+echo "<lf> <queue>" > /sys/kernel/debug/octeontx2/nix/rq_ctx
+grep -E "drop_pkts|lpb_aura" /sys/kernel/debug/octeontx2/nix/rq_ctx
+```
+
+A dead queue's `drop_pkts` climbs between reads. Its buffer pool
+(`echo "<lf> <aura>" > …/npa/aura_ctx`, the aura `lpb_aura` names) has
+a `count` of 0 and settings unlike its neighbours'.
 
 ### Downgrading below 0.6.0
 
@@ -6636,6 +6819,70 @@ dmesg | grep -E "AF not responding|NPA_AQ_ENQ|smmu.*event"
 A restart that keeps failing this way means the mailbox is still
 starved: check the mailbox IRQs above, and what else is saturating
 cpu0 and VPP's main core during the load.
+
+### A port stops passing traffic while steered: `PORT QUEUES STUCK`
+
+Verify reads the queues only when a VPP is new. A send queue can also
+stop on a VPP that has forwarded for days: the link stays up, every
+route stays right, and everything routed out of the port is dropped at
+enqueue. VPP's error counters show it as `<port>-tx no free tx slots`
+climbing by thousands a second.
+
+So while steered, the daemon reads `show device debug` again every
+10 s, with the same rules as verify (a receive aura at limit 0, or a
+send queue full on two readings 250 ms apart). One faulty scan is not
+acted on, because a saturated port can read full at both looks. A queue
+faulty at every scan for **20 s** is stuck:
+
+- the `ports` row turns Unhealthy and reads `PORT QUEUES STUCK:
+  <port> (<device>) tx queue 0 is full and not draining …`, and overall
+  health is Unhealthy;
+- the daemon replaces VPP the way `packetframe vpp restart` does. The
+  event log records a `vpp_restart` with a request id starting
+  `queues-`, and the restart's milestones follow as for an operator
+  restart. Traffic is on the eBPF tier while the fresh VPP loads, and
+  that VPP's verify reads its queues before anything is steered back.
+
+Before that restart it writes down what the stuck queue looked like,
+because a fresh VPP clears the state that explains it. The report is
+`queues-<unix seconds>.txt` in the diagnostics directory
+(`<state-dir>/vpp-diag/`, owner-only, the newest five kept), and the
+journal names its path (`stuck port queues written down before VPP is
+replaced`). It holds:
+
+- VPP's view, taken while the stuck VPP still runs: `show device
+  debug`, `show errors`, `show hardware-interfaces detail`, `show
+  threads`;
+- the NIC's view, from the kernel's RVU debugfs
+  (`/sys/kernel/debug/octeontx2`): the resource map `rsrc_alloc`, and for
+  the stuck queue's VF every NIX send-queue context (`nix/sq_ctx`) and
+  the NPA aura contexts VPP's pools use (`npa/aura_ctx`);
+- the kernel log's last 300 lines.
+
+What it tells apart: VPP's `n_enq` is a count the driver keeps itself,
+packets added on enqueue and buffers taken back once the hardware frees
+them. A send-queue context whose head has caught up with its tail means
+the hardware sent everything and the count drifted to full; one still
+holding descriptors, or in an error state, means the hardware queue
+halted. Any part that cannot be read says why in the file, and nothing
+in the report holds the restart up.
+
+It restarts **at most once every 15 min**. A queue that sticks again
+inside that gap is reported on the `ports` row and the journal (`PORT
+QUEUES STUCK again within the restart gap`) and left alone: a restart
+did not keep it moving, so another one would only add the reload's
+interruption to the drops. Look at the port by hand then:
+
+```bash
+vppctl -s /run/packetframe/vpp/api.sock.cli show device debug | grep -E "^device|primary interface|aura:|n_enq"
+vppctl -s /run/packetframe/vpp/api.sock.cli show errors | grep -i "no free tx"
+ethtool -S <port> | grep -iE "pause|cgx_txstat"
+dmesg | grep -E "AF not responding|NPA_AQ_ENQ|NIX_AF"
+```
+
+Taking the port out of steering moves its traffic to the kernel path
+until the cause is found. `packetframe vpp restart` by hand is allowed
+at any time, gap or not.
 
 ## Constraints worth knowing before you debug
 
