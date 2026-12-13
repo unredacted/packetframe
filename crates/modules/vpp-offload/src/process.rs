@@ -51,6 +51,11 @@ pub const DIAG_DIR_NAME: &str = "vpp-diag";
 /// history, enough to hold the crash and the start before it.
 pub const DIAG_LOGS_KEPT: usize = 5;
 
+/// Stuck-queue reports kept ([`crate::queue_report`]), named
+/// `queues-<unix seconds>.txt`: one is written before each restart the
+/// queue watch orders, which is at most one every 15 minutes.
+pub const DIAG_QUEUE_REPORTS_KEPT: usize = 5;
+
 /// Core files kept. With the hugetlb bits cleared from VPP's
 /// `coredump_filter` ([`CORE_FILTER`]) a core is hundreds of megabytes,
 /// not gigabytes, and still holds every thread's stack.
@@ -67,10 +72,12 @@ pub const CORE_FILTER: &str = "0x13";
 
 /// The entries of a diagnostics directory a pruning removes: output files
 /// beyond the newest [`DIAG_LOGS_KEPT`], and cores beyond the newest
-/// [`DIAG_CORES_KEPT`]. Output files are `vpp-<unix seconds>.log`,
-/// ordered by name; cores are anything named `core*`, ordered by
-/// modification time, whatever the kernel's `core_pattern` appended.
-/// Anything else is left alone: VPP's own runtime files live here too.
+/// [`DIAG_CORES_KEPT`], and stuck-queue reports beyond the newest
+/// [`DIAG_QUEUE_REPORTS_KEPT`]. Output files are `vpp-<unix seconds>.log`
+/// and reports `queues-<unix seconds>.txt`, each ordered by name; cores
+/// are anything named `core*`, ordered by modification time, whatever the
+/// kernel's `core_pattern` appended. Anything else is left alone: VPP's
+/// own runtime files live here too.
 pub fn stale_diagnostics(entries: &[(String, std::time::SystemTime)]) -> Vec<String> {
     let mut logs: Vec<&String> = entries
         .iter()
@@ -78,6 +85,12 @@ pub fn stale_diagnostics(entries: &[(String, std::time::SystemTime)]) -> Vec<Str
         .filter(|n| n.starts_with("vpp-") && n.ends_with(".log"))
         .collect();
     logs.sort_unstable_by(|a, b| b.cmp(a));
+    let mut reports: Vec<&String> = entries
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| n.starts_with("queues-") && n.ends_with(".txt"))
+        .collect();
+    reports.sort_unstable_by(|a, b| b.cmp(a));
     let mut cores: Vec<&(String, std::time::SystemTime)> = entries
         .iter()
         .filter(|(n, _)| n.starts_with("core"))
@@ -85,6 +98,7 @@ pub fn stale_diagnostics(entries: &[(String, std::time::SystemTime)]) -> Vec<Str
     cores.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     logs.into_iter()
         .skip(DIAG_LOGS_KEPT)
+        .chain(reports.into_iter().skip(DIAG_QUEUE_REPORTS_KEPT))
         .chain(cores.into_iter().skip(DIAG_CORES_KEPT).map(|(n, _)| n))
         .cloned()
         .collect()
@@ -313,6 +327,31 @@ impl DiagDir {
         }
         // SAFETY: freshly opened above and owned by nothing else.
         Ok((unsafe { std::fs::File::from_raw_fd(fd) }, name))
+    }
+
+    /// Write `text` to a new file `name` in the directory, owner-only,
+    /// never through a link and never over an existing file. For the
+    /// stuck-queue report ([`crate::queue_report`]).
+    pub fn write_new(&self, name: &str, text: &str) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = Self::c_name(name)?;
+        // SAFETY: openat on a directory descriptor we own, with a
+        // NUL-terminated single-component name; the result is a fresh fd.
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: freshly opened above and owned by nothing else.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        f.write_all(text.as_bytes())
     }
 
     /// Remove `name` if it is empty: the file of a spawn that failed,
@@ -1235,16 +1274,18 @@ mod tests {
         entries.push(("core".into(), t(200)));
         entries.push(("notes.txt".into(), t(0)));
         entries.push(("stats.sock".into(), t(0)));
+        entries.extend((0..6).map(|i| (format!("queues-179000000{i}.txt"), t(i))));
         let mut gone = stale_diagnostics(&entries);
         gone.sort();
         assert_eq!(
             gone,
             vec![
                 "core.4242".to_string(),
+                "queues-1790000000.txt".into(),
                 "vpp-1790000000.log".into(),
                 "vpp-1790000001.log".into(),
             ],
-            "five newest logs kept, the spawn's own among them; two newest cores"
+            "five newest logs and five newest queue reports kept; two newest cores"
         );
         assert!(stale_diagnostics(&entries[..2]).is_empty());
     }

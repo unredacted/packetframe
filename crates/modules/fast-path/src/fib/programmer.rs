@@ -19,10 +19,9 @@
 //!     bird didn't re-announce → stale).
 //!
 //! `Resync` and `InitiationComplete` walk the whole mirror, and
-//! `PeerDown` the departed peer's prefixes (the whole mirror for the
-//! single BGP peer), a [`WALK_CHUNK`] at a time. Commands wait for the
-//! walk to finish. A shutdown finishes a GC or a `PeerDown` still under
-//! way in one go.
+//! `PeerDown` the departed peer's prefixes, a [`WALK_CHUNK`] at a time,
+//! with commands held until the walk is done. A shutdown finishes a GC
+//! or a `PeerDown` still under way in one go.
 //!
 //! ECMP groups are deduplicated by a sorted-NH-id signature so one
 //! set of upstream transits announcing 200K prefixes allocates one
@@ -1636,10 +1635,13 @@ struct PendingWalk {
     /// Every prefix the walk visits, fixed when it began: for a `Resync`
     /// or a GC the mirror's, and for a GC also each owed prefix
     /// ([`FibProgrammer::recompute_owed`]) the mirror no longer holds; for
-    /// a `PeerDown` the departed peer's (or the whole mirror for the
-    /// unindexed BGP peer). Commands wait for the walk and nothing
-    /// served between its chunks adds or removes a record, so the list
-    /// stays current: a walk removes records only at its own cursor.
+    /// a `PeerDown` the departed peer's, out of `routes_by_peer`. Commands
+    /// wait for the walk and nothing served between its chunks adds or
+    /// removes a record, so the list stays current: a walk removes
+    /// records only at its own cursor.
+    ///
+    /// An explicit PeerDown for the unindexed BGP peer can also visit
+    /// unrelated prefixes. Only matching advertisements are drained.
     prefixes: Vec<IpPrefix>,
     next: usize,
     started: Instant,
@@ -2529,6 +2531,7 @@ impl FibProgrammer {
                 seen_this_session: false,
             },
         );
+        self.index_new_advertisement(a.peer, &prefix);
         self.unseen_session += 1;
         Ok(true)
     }
@@ -4085,20 +4088,7 @@ impl FibProgrammer {
     /// second-tier call, no allocation per prefix.
     fn start_walk(&mut self, kind: WalkKind, reply: oneshot::Sender<Result<(), ProgrammerError>>) {
         let mut prefixes = match &kind {
-            WalkKind::PeerDown { peer_id, .. } if Some(*peer_id) != self.bgp_peer => {
-                let Some(keys) = self.routes_by_peer.remove(peer_id) else {
-                    let _ = reply.send(Ok(()));
-                    return;
-                };
-                keys.into_iter().map(peer_key_prefix).collect()
-            }
-            // BGP sends Resync. If a generic caller sends PeerDown for
-            // that peer, visit the mirror in the usual chunks and drain
-            // only matching paths. Keep the unchunked copy keys-only.
-            WalkKind::Mark { .. } | WalkKind::Gc { .. } | WalkKind::PeerDown { .. } => {
-                debug_assert!(self
-                    .bgp_peer
-                    .is_none_or(|p| !self.routes_by_peer.contains_key(&p)));
+            WalkKind::Mark { .. } | WalkKind::Gc { .. } => {
                 let mut all = Vec::with_capacity(self.routes_v4.len() + self.routes_v6.len());
                 all.extend(
                     self.routes_v4
@@ -4112,6 +4102,18 @@ impl FibProgrammer {
                 );
                 all
             }
+            WalkKind::PeerDown { peer_id, .. } if Some(*peer_id) == self.bgp_peer => {
+                self.bgp_peer_down_prefixes()
+            }
+            // The peer's whole index entry goes here rather than prefix by
+            // prefix: `drain_peer_advertisements` leaves it to the caller.
+            WalkKind::PeerDown { peer_id, .. } => match self.routes_by_peer.remove(peer_id) {
+                Some(keys) => keys.into_iter().map(peer_key_prefix).collect(),
+                None => {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+            },
         };
         if matches!(kind, WalkKind::Gc { .. }) {
             // Carry forward whatever a previous GC left unreconciled — see
@@ -4233,6 +4235,32 @@ impl FibProgrammer {
             }
         }
         (removed, unseen)
+    }
+
+    /// BGP disconnects with Resync. For an explicit PeerDown from a
+    /// generic caller, snapshot keys only in families with session paths.
+    /// Leave the ownership check to the chunked drain.
+    fn bgp_peer_down_prefixes(&self) -> Vec<IpPrefix> {
+        debug_assert!(self
+            .bgp_peer
+            .is_none_or(|p| !self.routes_by_peer.contains_key(&p)));
+        let [v4, v6] = &self.route_budgets;
+        let mut prefixes = Vec::new();
+        if v4.session_adverts != 0 {
+            prefixes.extend(
+                self.routes_v4
+                    .keys()
+                    .map(|&(addr, prefix_len)| IpPrefix::V4 { addr, prefix_len }),
+            );
+        }
+        if v6.session_adverts != 0 {
+            prefixes.extend(
+                self.routes_v6
+                    .keys()
+                    .map(|&(addr, prefix_len)| IpPrefix::V6 { addr, prefix_len }),
+            );
+        }
+        prefixes
     }
 
     /// Drop every advertisement `peer_id` contributed to `prefix` and
@@ -4392,14 +4420,6 @@ impl FibProgrammer {
             }
             return Err(ProgrammerError::Admission(reason));
         }
-        // Both seed and live updates insert immediately after admission.
-        // A replacement already owns its prefix, including on replay.
-        if new_advert && Some(peer) != self.bgp_peer {
-            self.routes_by_peer
-                .entry(peer)
-                .or_default()
-                .insert(prefix_peer_key(&prefix));
-        }
         nexthops.shrink_to_fit();
         Ok(nexthops)
     }
@@ -4424,6 +4444,9 @@ impl FibProgrammer {
         };
         let rec = self.upsert_empty_record(prefix);
         let prior = rec.advertisements.insert(key, adv);
+        if prior.is_none() {
+            self.index_new_advertisement(peer_id, &prefix);
+        }
         self.note_unseen_cleared(peer_id, prior.is_some_and(|p| !p.seen_this_session));
     }
 
@@ -4478,6 +4501,17 @@ impl FibProgrammer {
             self.publish_unconfirmed();
         }
         drained
+    }
+
+    /// Seed and live inserts share this index. A replacement already
+    /// owns its prefix, including on replay.
+    fn index_new_advertisement(&mut self, peer: PeerId, prefix: &IpPrefix) {
+        if Some(peer) != self.bgp_peer {
+            self.routes_by_peer
+                .entry(peer)
+                .or_default()
+                .insert(prefix_peer_key(prefix));
+        }
     }
 
     /// Drop `prefix` from `routes_by_peer[peer_id]` when the peer has
