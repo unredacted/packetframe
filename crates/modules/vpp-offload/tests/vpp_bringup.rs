@@ -190,6 +190,7 @@ impl Host {
             require_table_complete: false,
             steer_at_start: false,
             steer_inbound_first: false,
+            dead_queue_avoid: true,
             unresolvable_ix_withhold: true,
             steer_direction: Default::default(),
             loopback_address6: None,
