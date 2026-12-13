@@ -968,7 +968,17 @@ pub fn integrity_authority_from_cfg(
         .unwrap_or(packetframe_common::config::IntegrityAuthoritySpec::Birdc { path: None })
 }
 
+/// Callers with only the fast-path section cannot rule out a sampler
+/// reader. Keep the full ring unless the loader knows the module set.
 pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveState> {
+    load_with_flow_export(cfg, ctx, true)
+}
+
+pub fn load_with_flow_export(
+    cfg: &ModuleConfig<'_>,
+    ctx: &LoaderCtx<'_>,
+    flow_export_configured: bool,
+) -> ModuleResult<ActiveState> {
     if !FAST_PATH_BPF_AVAILABLE {
         return Err(ModuleError::other(
             MODULE_NAME,
@@ -1000,14 +1010,22 @@ pub fn load(cfg: &ModuleConfig<'_>, ctx: &LoaderCtx<'_>) -> ModuleResult<ActiveS
     pin::ensure_dirs(ctx.bpffs_root)
         .map_err(|e| ModuleError::other(MODULE_NAME, format!("create bpffs pin dirs: {e}")))?;
 
-    // aya doesn't expose an `Ebpf::load_with_options` that'd let us
-    // skip BTF lookup; on the reference EFG (§2.2) BTF is absent but
-    // aya handles that path internally. Use an aligned copy, the
-    // embedded `include_bytes!` slice is 1-byte-aligned which the
-    // object crate's ELF parser rejects.
-    let bytes = aligned_bpf_copy();
-    let mut ebpf = Ebpf::load(&bytes)
-        .map_err(|e| ModuleError::other(MODULE_NAME, format!("aya::Ebpf::load failed: {e}")))?;
+    // Keep every map and pin, shrinking only what cannot be enabled
+    // before a restart. Compare and packetframe-fib can both turn on
+    // fib-cache at reload, even if it starts off.
+    let mut loader = aya::EbpfLoader::new();
+    if forwarding_mode_from_cfg(cfg) == packetframe_common::config::ForwardingMode::KernelFib {
+        loader.set_max_entries("FIB_CACHE_V4", 1);
+        loader.set_max_entries("FIB_CACHE_V6", 1);
+    }
+    if !flow_export_configured {
+        // Aya rounds a positive ring size up to a power-of-two number
+        // of host pages, so one byte requests exactly one page.
+        loader.set_max_entries("SAMPLES", 1);
+    }
+    let mut ebpf = loader.load(&aligned_bpf_copy()).map_err(|e| {
+        ModuleError::other(MODULE_NAME, format!("aya::EbpfLoader::load failed: {e}"))
+    })?;
 
     populate_cfg(&mut ebpf, cfg)?;
     populate_allowlists(&mut ebpf, cfg)?;
@@ -1566,15 +1584,7 @@ fn populate_cfg(ebpf: &mut Ebpf, mcfg: &ModuleConfig<'_>) -> ModuleResult<()> {
 
     // Option F forwarding-mode → CFG flag bits 3-4. See
     // fib_flags_from_forwarding_mode for the mapping.
-    let forwarding = mcfg
-        .section
-        .directives
-        .iter()
-        .find_map(|d| match d {
-            ModuleDirective::ForwardingMode(m) => Some(*m),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let forwarding = forwarding_mode_from_cfg(mcfg);
     let fib_flags = fib_flags_from_forwarding_mode(forwarding);
 
     // Global mss-clamp value from `mss-clamp <mtu>` (no prefix, no
