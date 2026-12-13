@@ -173,6 +173,11 @@ pub mod kind {
     /// (`port`, `drops_per_second`, `queue0_share`, `dropping`).
     /// Rate-limited at the source.
     pub const KERNEL_PATH_DROPPING: &str = "kernel_path_dropping";
+    /// A steered port's kernel receive queues were found dead: they take
+    /// no frames while the NIC drops every frame RSS hashes to them
+    /// (`port`, `queues`, `dead: true`), or none is any more (`dead:
+    /// false`).
+    pub const KERNEL_QUEUE_DEAD: &str = "kernel_queue_dead";
     /// An adopted resync's deferred diff ran: `door` says what released
     /// it (`quiet`, the route source loaded and quiet; `seeded`, the
     /// seeded-mirror door), with `path`, `steered`, `routes` (the mirror

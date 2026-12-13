@@ -279,6 +279,84 @@ pub fn host_sections(faults: &[QueueFault]) -> Vec<Section> {
     out
 }
 
+/// The RVU label (`PF1`) of a PF from its PCI address: PFn is on bus
+/// n+1 (see [`rvu_label`]). `None` for the admin function (bus 1) or an
+/// address that does not parse.
+pub fn pf_label(bdf: &str) -> Option<String> {
+    let bus = u32::from_str_radix(bdf.split(':').nth(1)?, 16).ok()?;
+    let pf = bus.checked_sub(1).filter(|n| *n > 0)?;
+    Some(format!("PF{pf}"))
+}
+
+/// A receive-queue context's `drop_pkts`: frames the NIC dropped at the
+/// queue, from the admin function's `rq_ctx` text (`W9: drop_pkts
+/// 14731528`).
+pub fn rq_drop_pkts(ctx: &str) -> Option<u64> {
+    ctx.lines().find_map(|l| {
+        let mut w = l.split_whitespace().skip_while(|w| *w != "drop_pkts");
+        w.next()?;
+        w.next()?.parse().ok()
+    })
+}
+
+/// Reads one receive-queue context: `(rq_ctx file, nix lf, queue)` to
+/// its text. [`debugfs_rq_ctx`] on the box, a fixture in tests.
+pub type RqCtxReader<'a> = dyn FnMut(&Path, u32, u32) -> Result<String, String> + 'a;
+
+/// The NIC's drop count for each of `queues` of a kernel port's
+/// receive, from the RVU admin function's debugfs: the port's PCI
+/// address from `<sysfs_net>/<iface>/device`, its PF label from that,
+/// its NIX LF from `rsrc_alloc`, and `drop_pkts` from each queue's
+/// `rq_ctx`. A VF (VPP's) or a port the admin function does not list is
+/// an error, never a guess at another function's LF.
+pub fn kernel_rq_drops(
+    sysfs_net: &Path,
+    debugfs: &Path,
+    iface: &str,
+    queues: &[u32],
+    read_ctx: &mut RqCtxReader<'_>,
+) -> Result<Vec<(u32, u64)>, String> {
+    let dev = sysfs_net.join(iface).join("device");
+    if dev.join("physfn").exists() {
+        return Err(format!("{iface} is a VF, not a PF"));
+    }
+    let target = std::fs::read_link(&dev).map_err(|e| format!("{}: {e}", dev.display()))?;
+    let bdf = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: no PCI address", dev.display()))?;
+    let label = pf_label(bdf).ok_or_else(|| format!("{bdf} is not an RVU PF"))?;
+    let rsrc_path = debugfs.join("rsrc_alloc");
+    let rsrc =
+        std::fs::read_to_string(&rsrc_path).map_err(|e| format!("{}: {e}", rsrc_path.display()))?;
+    let (dir, lf) = rsrc_lfs(&rsrc, &label)
+        .into_iter()
+        .find_map(|(block, cell)| {
+            let dir = block_dir(&block).filter(|d| d.starts_with("nix"))?;
+            Some((dir, *lf_numbers(&cell).first()?))
+        })
+        .ok_or_else(|| format!("{label} ({iface}) holds no NIX LF in rsrc_alloc"))?;
+    let file = debugfs.join(dir).join("rq_ctx");
+    queues
+        .iter()
+        .map(|q| {
+            let ctx = read_ctx(&file, lf, *q)?;
+            rq_drop_pkts(&ctx)
+                .map(|n| (*q, n))
+                .ok_or_else(|| format!("{iface} rx queue {q}: no drop_pkts in its rq_ctx"))
+        })
+        .collect()
+}
+
+/// Select one receive queue of `lf` in the admin function's `rq_ctx`
+/// file and read its context (`echo "<lf> <queue>" > …; cat …`).
+/// Selecting changes only what the file shows.
+pub fn debugfs_rq_ctx(file: &Path, lf: u32, queue: u32) -> Result<String, String> {
+    std::fs::write(file, format!("{lf} {queue}\n"))
+        .map_err(|e| format!("selecting LF {lf} queue {queue} in {}: {e}", file.display()))?;
+    std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))
+}
+
 /// Select every context of `lf` in a debugfs context file and read it:
 /// the admin function's own interface, `echo "<lf> all" > …; cat …`.
 /// Selecting changes only what the file shows.
@@ -390,6 +468,85 @@ PF3:VF2                 11-12,14
         std::os::unix::fs::symlink("../0002:03:00.1", pf.join("virtfn0")).unwrap();
         assert_eq!(rvu_label(&root, "0002:03:00.1").as_deref(), Some("PF2:VF0"));
         assert_eq!(rvu_label(&root, "0002:03:00.0"), None, "a PF has no physfn");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_pf_is_labelled_from_its_bus() {
+        assert_eq!(pf_label("0002:02:00.0").as_deref(), Some("PF1"));
+        assert_eq!(pf_label("0002:07:00.0").as_deref(), Some("PF6"));
+        assert_eq!(
+            pf_label("0002:01:00.0"),
+            None,
+            "bus 1 is the admin function"
+        );
+        assert_eq!(pf_label("nonsense"), None);
+    }
+
+    /// The fields of a receive-queue context as the reference
+    /// deployment's kernel prints them, for a queue that has lost its
+    /// buffers.
+    const RQ_CTX: &str = "\
+=====rq_ctx for nixlf:0 and qidx:11 is=====
+W0: wqe_aura \t\t\t0
+W0: ena \t\t\t1
+W1: lpb_aura \t\t\t11
+W4: lpb_aura_drop \t\t2
+W8: drop_octs \t\t\t1797047719
+W9: drop_pkts \t\t\t14731528
+W10: re_pkts \t\t\t0
+";
+
+    #[test]
+    fn a_receive_queue_context_yields_its_drop_count() {
+        assert_eq!(rq_drop_pkts(RQ_CTX), Some(14_731_528));
+        assert_eq!(rq_drop_pkts("W10: re_pkts 0\n"), None);
+        assert_eq!(rq_drop_pkts(""), None);
+    }
+
+    #[test]
+    fn a_kernel_port_is_followed_to_its_nix_lf_and_queue_contexts() {
+        let root = std::env::temp_dir().join(format!("pf-rq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (net, pci, dbg) = (root.join("net"), root.join("pci"), root.join("dbg"));
+        for d in [
+            &net.join("eth4"),
+            &net.join("eth9"),
+            &pci.join("0002:02:00.0"),
+            &pci.join("0002:02:00.1"),
+            &dbg,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(pci.join("0002:02:00.0"), net.join("eth4/device")).unwrap();
+        std::os::unix::fs::symlink(pci.join("0002:02:00.1"), net.join("eth9/device")).unwrap();
+        std::os::unix::fs::symlink("../0002:02:00.0", pci.join("0002:02:00.1/physfn")).unwrap();
+        std::fs::write(
+            dbg.join("rsrc_alloc"),
+            RSRC.replace("PF1         1           1", "PF1         0           7"),
+        )
+        .unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut read = |file: &Path, lf: u32, q: u32| {
+            asked.borrow_mut().push((file.to_path_buf(), lf, q));
+            Ok(RQ_CTX.replace("14731528", &(1000 + q).to_string()))
+        };
+        assert_eq!(
+            kernel_rq_drops(&net, &dbg, "eth4", &[11, 13], &mut read),
+            Ok(vec![(11, 1011), (13, 1013)])
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec![
+                (dbg.join("nix/rq_ctx"), 7, 11),
+                (dbg.join("nix/rq_ctx"), 7, 13)
+            ],
+            "PF1's NIX0 LF, not its NPA one"
+        );
+        let err = kernel_rq_drops(&net, &dbg, "eth9", &[0], &mut read).unwrap_err();
+        assert!(err.contains("is a VF"), "{err}");
+        let err = kernel_rq_drops(&net, &dbg, "eth0", &[0], &mut read).unwrap_err();
+        assert!(err.contains("eth0/device"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

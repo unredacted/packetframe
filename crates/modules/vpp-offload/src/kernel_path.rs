@@ -32,6 +32,17 @@
 //!    from `ethtool -S`, exported as metrics, and a Degraded `kernel-path`
 //!    row with the port named when that path is dropping.
 //!
+//! And one more thing it watches: **dead receive queues**
+//! ([`DeadQueueWatch`]). A PF receive queue can lose its buffer pool and
+//! drop every frame the NIC hashes to it, while every other queue on the
+//! port works. On the reference deployment (2026-12-07) a NIC mailbox
+//! stall during a fresh VPP's start left two of a LAN trunk's 18 kernel
+//! queues with pools in VPP's format and no buffers. Each flow RSS hashed
+//! there was lost, so about one host in nine lost its IPv6 gateway, and
+//! the port's drops (about 30 a second) stayed under
+//! [`DROPS_DEGRADED_PER_SEC`]. Nothing said so for six days. A fresh VPP
+//! does not touch the kernel's queues; re-opening the port does.
+//!
 //! ## Unlike the attach-time IRQ moves
 //!
 //! [`crate::cores::move_irqs_off`] is deliberately never undone: the
@@ -92,8 +103,24 @@ pub const RSS_SUSPECT_MIN_FPS: f64 = 1_000.0;
 /// the condition persists; the transition back is always recorded.
 pub const DROP_EVENT_EVERY: Duration = Duration::from_secs(600);
 
+/// A receive queue is a dead-queue candidate in a window only while the
+/// port takes at least this many frames a second and drops some: enough
+/// traffic that RSS spreads flows over every queue, and drops for the
+/// dead queue's frames to show up in.
+pub const DEAD_SCREEN_MIN_FPS: f64 = 10.0;
+
+/// How long a queue must keep taking nothing while the NIC's own count
+/// of frames it dropped climbs, before [`DeadQueueWatch`] calls it dead.
+pub const DEAD_QUEUE_PERSIST: Duration = Duration::from_secs(60);
+
+/// A dead queue with no fresh evidence for this long stops being
+/// reported: an operator took it out of RSS (the runbook's workaround),
+/// or the flows that hashed to it ended. Taking frames again clears it
+/// at once.
+pub const DEAD_EVIDENCE_TTL: Duration = Duration::from_secs(600);
+
 /// The counters one port's driver exports for its kernel receive path.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueueCounters {
     /// `rxq0: frames` — what receive queue 0 has taken.
     pub queue0_frames: u64,
@@ -104,6 +131,8 @@ pub struct QueueCounters {
     pub rx_drops: u64,
     /// How many `rxq<N>` queues the driver reported.
     pub queues: u32,
+    /// Each `rxq<N>: frames`, as `(N, frames)` in queue order.
+    pub per_queue: Vec<(u32, u64)>,
 }
 
 /// [`QueueCounters`] from an `ethtool -S` listing.
@@ -136,11 +165,13 @@ pub fn parse_counters(stats: &[(String, u64)]) -> Result<QueueCounters, String> 
         };
         c.rx_frames = c.rx_frames.saturating_add(*value);
         c.queues += 1;
+        c.per_queue.push((n, *value));
         if n == 0 {
             c.queue0_frames = *value;
             q0 = true;
         }
     }
+    c.per_queue.sort_unstable();
     match (q0, drops) {
         (true, true) => Ok(c),
         (false, _) => Err("the driver exports no `rxq0: frames` statistic".into()),
@@ -171,6 +202,11 @@ pub struct Meter {
     last: Option<(Instant, QueueCounters)>,
     /// The latest window's rates; `None` until two samples exist.
     pub rates: Option<Rates>,
+    /// The frames each receive queue took over the latest window, as
+    /// `(queue, frames)`; empty whenever [`Self::rates`] is `None`. A
+    /// queue missing from either sample, or whose count went backwards,
+    /// is left out.
+    pub queue_deltas: Vec<(u32, u64)>,
 }
 
 impl Meter {
@@ -178,7 +214,8 @@ impl Meter {
     /// port re-created) restarts the baseline rather than producing a
     /// huge or negative rate.
     pub fn observe(&mut self, at: Instant, now: QueueCounters) -> Option<Rates> {
-        let prev = self.last.replace((at, now));
+        let prev = self.last.replace((at, now.clone()));
+        self.queue_deltas.clear();
         self.rates = prev.and_then(|(then, was)| {
             let secs = at.checked_duration_since(then)?.as_secs_f64();
             if secs <= 0.0
@@ -188,6 +225,14 @@ impl Meter {
             {
                 return None;
             }
+            self.queue_deltas = now
+                .per_queue
+                .iter()
+                .filter_map(|(q, frames)| {
+                    let (_, before) = was.per_queue.iter().find(|(p, _)| p == q)?;
+                    frames.checked_sub(*before).map(|d| (*q, d))
+                })
+                .collect();
             Some(Rates {
                 queue0_fps: (now.queue0_frames - was.queue0_frames) as f64 / secs,
                 rx_fps: (now.rx_frames - was.rx_frames) as f64 / secs,
@@ -207,11 +252,12 @@ impl Meter {
     /// over a longer window, not a wrong one.
     pub fn sample_failed(&mut self) {
         self.rates = None;
+        self.queue_deltas.clear();
     }
 
     /// The last sample's raw counters.
     pub fn counters(&self) -> Option<QueueCounters> {
-        self.last.map(|(_, c)| c)
+        self.last.as_ref().map(|(_, c)| c.clone())
     }
 }
 
@@ -244,9 +290,20 @@ pub struct PortReport {
     pub rates: Option<Rates>,
     /// Why the counters could not be read, if they could not.
     pub unreadable: Option<String>,
+    /// Receive queues [`DeadQueueWatch`] has found dead.
+    pub dead_queues: Vec<u32>,
+    /// Queues that took nothing while the port dropped, and why the NIC
+    /// could not be asked whether they are the ones dropping.
+    pub dead_unconfirmed: Option<String>,
 }
 
 impl PortReport {
+    /// Some of this port's receive queues drop everything they are
+    /// handed: see [`DeadQueueWatch`].
+    pub fn dead(&self) -> bool {
+        !self.dead_queues.is_empty()
+    }
+
     /// The kernel path on this port is dropping at the degraded rate.
     pub fn dropping(&self) -> bool {
         self.rates
@@ -306,6 +363,148 @@ impl DropWatch {
     }
 }
 
+/// Reads the NIC's drop count for each queue asked about: one port's
+/// [`KernelPath::rq_drops`].
+pub type RqDropsReader<'a> = dyn FnMut(&[u32]) -> Result<Vec<(u32, u64)>, String> + 'a;
+
+/// Follows one port's receive queues from window to window and says when
+/// one is dead: it takes no frames while the NIC's own count of frames
+/// it dropped at that queue climbs (module docs).
+///
+/// `ethtool -S` cannot say it alone. The driver keeps no per-queue drop
+/// count, and a queue can sit idle on a busy, dropping port for an
+/// innocent reason: a handful of large flows that RSS put elsewhere. So
+/// the screen only nominates. A queue is a candidate in a window when it
+/// took no frames while the port took at least [`DEAD_SCREEN_MIN_FPS`]
+/// and dropped some. Each candidate's receive-queue context is then read
+/// from the NIC ([`KernelPath::rq_drops`]), and a window counts as
+/// evidence only if that queue's own drop count rose. On a healthy box
+/// nothing is nominated and nothing is read. A queue is dead after
+/// [`DEAD_QUEUE_PERSIST`] of evidence. It is alive again the moment it
+/// takes a frame, and no longer reported after [`DEAD_EVIDENCE_TTL`]
+/// without fresh evidence.
+#[derive(Debug, Default, Clone)]
+pub struct DeadQueueWatch {
+    /// Each candidate's NIC drop count at its last read.
+    drop_pkts: Vec<(u32, u64)>,
+    /// `(queue, first evidence, latest evidence)`.
+    runs: Vec<(u32, Instant, Instant)>,
+    dead: Vec<u32>,
+    unconfirmed: Option<String>,
+}
+
+impl DeadQueueWatch {
+    /// Take one window: each queue's frames over it (`deltas`, from
+    /// [`Meter::queue_deltas`]), whether the port was busy and dropping
+    /// (`screen`), and the NIC reader for the candidates' drop counts.
+    /// Returns the dead queues when they changed.
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        deltas: &[(u32, u64)],
+        screen: bool,
+        read: &mut RqDropsReader<'_>,
+    ) -> Option<Vec<u32>> {
+        let took = |q: &u32| deltas.iter().any(|(p, d)| p == q && *d > 0);
+        let silent: Vec<u32> = deltas
+            .iter()
+            .filter(|(_, d)| *d == 0)
+            .map(|(q, _)| *q)
+            .collect();
+        self.runs.retain(|(q, _, last)| {
+            !took(q) && now.saturating_duration_since(*last) < DEAD_EVIDENCE_TTL
+        });
+        self.drop_pkts.retain(|(q, _)| silent.contains(q));
+        if screen && !silent.is_empty() {
+            match read(&silent) {
+                Ok(counts) => {
+                    self.unconfirmed = None;
+                    for (q, n) in counts {
+                        if !silent.contains(&q) {
+                            continue;
+                        }
+                        let before = match self.drop_pkts.iter_mut().find(|(p, _)| *p == q) {
+                            Some(slot) => Some(std::mem::replace(&mut slot.1, n)),
+                            None => {
+                                self.drop_pkts.push((q, n));
+                                None
+                            }
+                        };
+                        if before.is_some_and(|b| n > b) {
+                            match self.runs.iter_mut().find(|(p, ..)| *p == q) {
+                                Some(run) => run.2 = now,
+                                None => self.runs.push((q, now, now)),
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.unconfirmed = Some(format!(
+                        "rx queue{} {} took no frames while the port dropped, and the NIC \
+                         could not be asked whether they are dropping them ({e})",
+                        plural(silent.len()),
+                        queue_list(&silent)
+                    ));
+                }
+            }
+        } else {
+            // Nothing suspect this window: an earlier "could not
+            // confirm" is not current any more.
+            self.unconfirmed = None;
+        }
+        let mut dead: Vec<u32> = self
+            .runs
+            .iter()
+            .filter(|(_, first, _)| now.saturating_duration_since(*first) >= DEAD_QUEUE_PERSIST)
+            .map(|(q, ..)| *q)
+            .collect();
+        dead.sort_unstable();
+        (dead != self.dead).then(|| {
+            self.dead = dead.clone();
+            dead
+        })
+    }
+
+    /// The queues found dead, as of the last window.
+    pub fn dead(&self) -> &[u32] {
+        &self.dead
+    }
+
+    /// Why the last candidates could not be checked, if they could not.
+    pub fn unconfirmed(&self) -> Option<&str> {
+        self.unconfirmed.as_deref()
+    }
+}
+
+/// `"s"` for more than one.
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// `11, 13`.
+pub fn queue_list(queues: &[u32]) -> String {
+    queues
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The command that takes `dead` out of `iface`'s RSS spread, leaving
+/// every other of its `queues` an equal share: `ethtool -X eth4 weight
+/// 1 1 0 1`. Nothing is restarted by it. A reboot or a port re-open
+/// puts the default spread back.
+pub fn rss_avoid_command(iface: &str, queues: u32, dead: &[u32]) -> String {
+    let weights: Vec<&str> = (0..queues)
+        .map(|q| if dead.contains(&q) { "0" } else { "1" })
+        .collect();
+    format!("ethtool -X {iface} weight {}", weights.join(" "))
+}
+
 /// What the runtime has observed of the kernel path, per steered port:
 /// counter history, read failures, the drop condition's event pacing,
 /// and the keep forms the last steering audit read back.
@@ -315,6 +514,7 @@ pub struct KernelWatch {
     unreadable: Vec<(String, String)>,
     delivered: Vec<(String, String)>,
     drops: Vec<(String, DropWatch)>,
+    dead: Vec<(String, DeadQueueWatch)>,
     /// From the last steering audit
     /// ([`crate::runtime::SteeringAudit::keeps_observed`]).
     pub keeps_observed: Vec<(String, KeepForm)>,
@@ -346,6 +546,7 @@ impl KernelWatch {
         self.last_sample = Some(now);
         self.meters.retain(|(i, _)| ports.contains(i));
         self.drops.retain(|(i, _)| ports.contains(i));
+        self.dead.retain(|(i, _)| ports.contains(i));
         self.unreadable.clear();
         self.delivered.clear();
         for iface in ports {
@@ -372,7 +573,9 @@ impl KernelWatch {
                     self.meters.len() - 1
                 }
             };
+            let queues = counters.queues;
             let rates = self.meters[k].1.observe(now, counters);
+            self.dead_queues(now, iface, queues, rates, k, kp);
             let dropping = rates.is_some_and(|r| r.drops_ps >= DROPS_DEGRADED_PER_SEC);
             let d = match self.drops.iter().position(|(i, _)| i == iface) {
                 Some(d) => d,
@@ -421,6 +624,62 @@ impl KernelWatch {
         }
     }
 
+    /// Run one port's [`DeadQueueWatch`] over the window just measured
+    /// (meter `k`), and say so when its dead queues change.
+    fn dead_queues(
+        &mut self,
+        now: Instant,
+        iface: &str,
+        queues: u32,
+        rates: Option<Rates>,
+        k: usize,
+        kp: &mut dyn KernelPath,
+    ) {
+        let screen = rates.is_some_and(|r| r.drops_ps > 0.0 && r.rx_fps >= DEAD_SCREEN_MIN_FPS);
+        let deltas = self.meters[k].1.queue_deltas.clone();
+        let w = match self.dead.iter().position(|(i, _)| i == iface) {
+            Some(w) => w,
+            None => {
+                self.dead
+                    .push((iface.to_string(), DeadQueueWatch::default()));
+                self.dead.len() - 1
+            }
+        };
+        let mut read = |qs: &[u32]| kp.rq_drops(iface, qs);
+        let Some(dead) = self.dead[w].1.observe(now, &deltas, screen, &mut read) else {
+            return;
+        };
+        let ev = if dead.is_empty() {
+            tracing::info!(
+                iface = %iface,
+                "no kernel receive queue on this port is dead any more: they take frames \
+                 again, or have been taken out of RSS"
+            );
+            packetframe_common::events::Event::info(
+                crate::MODULE_NAME,
+                packetframe_common::events::kind::KERNEL_QUEUE_DEAD,
+            )
+        } else {
+            tracing::warn!(
+                iface = %iface,
+                queues = %queue_list(&dead),
+                workaround = %rss_avoid_command(iface, queues, &dead),
+                "KERNEL QUEUES DEAD: these receive queues take no frames and the NIC drops \
+                 every frame RSS hashes to them, so the flows that hash there are lost. A \
+                 fresh VPP does not fix it; re-opening the port does. Until then, take \
+                 them out of RSS with the workaround command"
+            );
+            packetframe_common::events::Event::warn(
+                crate::MODULE_NAME,
+                packetframe_common::events::kind::KERNEL_QUEUE_DEAD,
+            )
+        };
+        ev.field("port", iface)
+            .field("dead", !dead.is_empty())
+            .field("queues", queue_list(&dead))
+            .emit();
+    }
+
     /// One [`PortReport`] per port with keeps or a sample.
     pub fn report(
         &self,
@@ -456,6 +715,7 @@ impl KernelWatch {
                 // the counters cannot be read: the cumulative gauges are
                 // absent rather than frozen, as the rates are.
                 let meter = meter.filter(|_| unreadable.is_none());
+                let dead = self.dead.iter().find(|(i, _)| *i == iface).map(|(_, w)| w);
                 PortReport {
                     verdict: keeps
                         .iter()
@@ -475,6 +735,8 @@ impl KernelWatch {
                     counters: meter.and_then(Meter::counters),
                     rates: meter.and_then(|m| m.rates),
                     unreadable,
+                    dead_queues: dead.map(|w| w.dead().to_vec()).unwrap_or_default(),
+                    dead_unconfirmed: dead.and_then(|w| w.unconfirmed().map(str::to_string)),
                     iface,
                 }
             })
@@ -500,6 +762,15 @@ pub trait KernelPath {
     fn queue0_delivery(&self, iface: &str) -> Option<String>;
     /// `iface`'s kernel receive counters.
     fn counters(&mut self, iface: &str) -> Result<QueueCounters, String>;
+    /// The NIC's own count of frames it dropped at each of `queues` of
+    /// `iface`'s receive, as `(queue, dropped)`: on an RVU NIC the
+    /// `drop_pkts` of each receive-queue context, which only the admin
+    /// function's debugfs shows ([`crate::queue_report::kernel_rq_drops`]).
+    /// Asked only for [`DeadQueueWatch`]'s candidates.
+    fn rq_drops(&mut self, iface: &str, queues: &[u32]) -> Result<Vec<(u32, u64)>, String> {
+        let _ = (iface, queues);
+        Err("this kernel path cannot read the NIC's receive-queue contexts".into())
+    }
 }
 
 /// No kernel path installed: tests and non-Linux. Silent, like
@@ -770,6 +1041,8 @@ pub struct LiveKernelPath {
     boot_id: String,
     /// `ethtool -S`, a seam for tests.
     stats: StatsReader,
+    /// The RVU admin function's debugfs directory.
+    rvu_debugfs: PathBuf,
     /// The placement write, a seam for tests.
     write: AffinityWriter,
     unplaced: Vec<(String, String)>,
@@ -820,6 +1093,7 @@ impl LiveKernelPath {
             avoid,
             boot_id,
             stats,
+            rvu_debugfs: PathBuf::from(crate::queue_report::RVU_DEBUGFS),
             write: Box::new(write_affinity),
             unplaced: Vec::new(),
             placed: Vec::new(),
@@ -1054,6 +1328,16 @@ impl KernelPath for LiveKernelPath {
         let stats = (self.stats)(iface).map_err(|e| format!("ethtool -S {iface}: {e}"))?;
         parse_counters(&stats).map_err(|e| format!("{iface}: {e}"))
     }
+
+    fn rq_drops(&mut self, iface: &str, queues: &[u32]) -> Result<Vec<(u32, u64)>, String> {
+        crate::queue_report::kernel_rq_drops(
+            &self.sysfs_net,
+            &self.rvu_debugfs,
+            iface,
+            queues,
+            &mut crate::queue_report::debugfs_rq_ctx,
+        )
+    }
 }
 
 impl LiveKernelPath {
@@ -1229,6 +1513,7 @@ mod tests {
                 rx_frames: 150,
                 rx_drops: 7,
                 queues: 3,
+                per_queue: vec![(0, 100), (1, 20), (17, 30)],
             }
         );
         assert!(parse_counters(&stats(&[("rx_drops", 1)]))
@@ -1250,6 +1535,7 @@ mod tests {
             rx_frames: rx,
             rx_drops: d,
             queues: 18,
+            per_queue: Vec::new(),
         };
         assert_eq!(m.observe(t0, c(0, 0, 0)), None, "one sample is no rate");
         let r = m
@@ -1280,6 +1566,8 @@ mod tests {
             counters: None,
             rates: None,
             unreadable: None,
+            dead_queues: Vec::new(),
+            dead_unconfirmed: None,
         };
         assert!(!p.dropping(), "no rates, no verdict");
         p.rates = Some(Rates {
@@ -1324,6 +1612,7 @@ mod tests {
             rx_frames: rx,
             rx_drops: d,
             queues: 18,
+            per_queue: Vec::new(),
         };
         let mut kp = ScriptedCounters(
             [
@@ -1359,6 +1648,263 @@ mod tests {
         let rates = r.rates.expect("rated against the last good baseline");
         assert_eq!(rates.drops_ps, 0.0, "nothing dropped across the gap");
         assert!(!r.dropping());
+    }
+
+    /// Counters for an 18-queue port where `dead` queues have taken
+    /// nothing since `stuck_at` and every other queue takes `per` frames
+    /// per sample; `drops` is the port's cumulative `rx_drops`.
+    fn port(sample: u64, dead: &[u32], stuck_at: u64, per: u64, drops: u64) -> QueueCounters {
+        let per_queue: Vec<(u32, u64)> = (0..18)
+            .map(|q| {
+                let n = if dead.contains(&q) { stuck_at } else { sample };
+                (q, n * per)
+            })
+            .collect();
+        QueueCounters {
+            queue0_frames: per_queue[0].1,
+            rx_frames: per_queue.iter().map(|(_, f)| f).sum(),
+            rx_drops: drops,
+            queues: 18,
+            per_queue,
+        }
+    }
+
+    #[test]
+    fn the_meter_gives_each_queue_its_window() {
+        let t0 = Instant::now();
+        let mut m = Meter::default();
+        m.observe(t0, port(1, &[11], 1, 100, 0));
+        m.observe(t0 + SAMPLE_EVERY, port(2, &[11], 1, 100, 300));
+        assert_eq!(m.queue_deltas.len(), 18);
+        assert!(m.queue_deltas.contains(&(11, 0)));
+        assert!(m.queue_deltas.contains(&(12, 100)));
+        m.sample_failed();
+        assert!(m.queue_deltas.is_empty(), "a failed sample is no window");
+    }
+
+    /// `rq_drops` answers from a per-queue script of NIC drop counts:
+    /// each call returns `base + calls * step` for the queues in `step`.
+    struct Nic {
+        calls: u64,
+        climbing: Vec<u32>,
+        fail: Option<String>,
+        asked: Vec<Vec<u32>>,
+    }
+
+    impl Nic {
+        fn climbing(q: &[u32]) -> Self {
+            Self {
+                calls: 0,
+                climbing: q.to_vec(),
+                fail: None,
+                asked: Vec::new(),
+            }
+        }
+
+        fn read(&mut self, qs: &[u32]) -> Result<Vec<(u32, u64)>, String> {
+            self.asked.push(qs.to_vec());
+            if let Some(e) = &self.fail {
+                return Err(e.clone());
+            }
+            self.calls += 1;
+            Ok(qs
+                .iter()
+                .map(|q| {
+                    (
+                        *q,
+                        if self.climbing.contains(q) {
+                            1_000 + self.calls * 160
+                        } else {
+                            7
+                        },
+                    )
+                })
+                .collect())
+        }
+    }
+
+    /// One window as [`KernelWatch`] would hand it over: every queue's
+    /// frames, with `silent` at zero.
+    fn window(silent: &[u32]) -> Vec<(u32, u64)> {
+        (0..18)
+            .map(|q| (q, if silent.contains(&q) { 0 } else { 140 }))
+            .collect()
+    }
+
+    /// The reference deployment's pattern: two queues take nothing on a
+    /// busy, dropping port while the NIC's count of their drops climbs.
+    /// Dead after the persist time, said once, and alive again the
+    /// moment a frame arrives.
+    #[test]
+    fn queues_that_take_nothing_while_the_nic_drops_their_frames_are_dead() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut nic = Nic::climbing(&[11, 13]);
+        let mut changes = Vec::new();
+        let mut t = t0;
+        while t <= t0 + DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2 {
+            if let Some(d) = w.observe(t, &window(&[11, 13]), true, &mut |q| nic.read(q)) {
+                changes.push((t.duration_since(t0), d));
+            }
+            t += SAMPLE_EVERY;
+        }
+        assert_eq!(
+            nic.asked[0],
+            vec![11, 13],
+            "only the silent queues are read"
+        );
+        assert_eq!(
+            changes,
+            vec![(SAMPLE_EVERY + DEAD_QUEUE_PERSIST, vec![11, 13])],
+            "the first read is a baseline; then a minute of evidence; said once"
+        );
+        assert_eq!(w.dead(), [11, 13]);
+        let mut recovered = window(&[11]);
+        recovered[13].1 = 3;
+        assert_eq!(
+            w.observe(t, &recovered, true, &mut |q| nic.read(q)),
+            Some(vec![11]),
+            "queue 13 took frames: alive"
+        );
+    }
+
+    /// A queue idle for an innocent reason, a few big flows that RSS put
+    /// elsewhere on a port that drops for other reasons, is read but
+    /// never called dead: its own NIC drop count does not move.
+    #[test]
+    fn a_queue_that_is_merely_idle_is_never_dead() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut nic = Nic::climbing(&[]);
+        for i in 0..30 {
+            let t = t0 + SAMPLE_EVERY * i;
+            assert_eq!(
+                w.observe(t, &window(&[4, 5, 6]), true, &mut |q| nic.read(q)),
+                None
+            );
+        }
+        assert!(w.dead().is_empty());
+        assert_eq!(w.unconfirmed(), None);
+    }
+
+    /// A port that is quiet, or busy and not dropping, is not screened:
+    /// nothing is read from the NIC.
+    #[test]
+    fn a_port_that_does_not_drop_is_never_read() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut nic = Nic::climbing(&[11]);
+        for i in 0..10 {
+            w.observe(t0 + SAMPLE_EVERY * i, &window(&[11]), false, &mut |q| {
+                nic.read(q)
+            });
+        }
+        assert!(nic.asked.is_empty());
+        assert!(w.dead().is_empty());
+    }
+
+    /// Without the NIC's view nothing is called dead; the row is told
+    /// which queues looked suspect and why they could not be checked.
+    #[test]
+    fn an_unreadable_nic_confirms_nothing_and_says_so() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut nic = Nic::climbing(&[11, 13]);
+        nic.fail = Some("no RVU debugfs".into());
+        for i in 0..20 {
+            w.observe(t0 + SAMPLE_EVERY * i, &window(&[11, 13]), true, &mut |q| {
+                nic.read(q)
+            });
+        }
+        assert!(w.dead().is_empty());
+        let why = w.unconfirmed().expect("said");
+        assert!(why.contains("rx queues 11, 13 took no frames"), "{why}");
+        assert!(why.contains("no RVU debugfs"), "{why}");
+    }
+
+    /// Once the operator takes the dead queues out of RSS they stay
+    /// silent, the port stops dropping, and no new evidence arrives:
+    /// the report lapses after the evidence TTL instead of staying
+    /// Unhealthy until the next reboot.
+    #[test]
+    fn dead_queues_taken_out_of_rss_stop_being_reported() {
+        let t0 = Instant::now();
+        let mut w = DeadQueueWatch::default();
+        let mut nic = Nic::climbing(&[11]);
+        let mut t = t0;
+        while w.dead().is_empty() {
+            w.observe(t, &window(&[11]), true, &mut |q| nic.read(q));
+            t += SAMPLE_EVERY;
+        }
+        let dead_at = t - SAMPLE_EVERY;
+        // Worked around: no more drops, so no more screening.
+        let mut cleared = None;
+        while t < dead_at + DEAD_EVIDENCE_TTL + SAMPLE_EVERY * 2 {
+            if let Some(d) = w.observe(t, &window(&[11]), false, &mut |q| nic.read(q)) {
+                cleared = Some((t.duration_since(dead_at), d));
+            }
+            t += SAMPLE_EVERY;
+        }
+        let (after, d) = cleared.expect("lapsed");
+        assert!(d.is_empty());
+        assert!(
+            after >= DEAD_EVIDENCE_TTL && after <= DEAD_EVIDENCE_TTL + SAMPLE_EVERY,
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn the_workaround_command_zeroes_only_the_dead_queues() {
+        assert_eq!(
+            rss_avoid_command("eth4", 6, &[1, 3]),
+            "ethtool -X eth4 weight 1 0 1 0 1 1"
+        );
+    }
+
+    /// End to end through [`KernelWatch`]: `ethtool -S` samples with two
+    /// queues frozen and the port's drops climbing, the NIC confirming,
+    /// and the port's report naming them.
+    #[test]
+    fn the_kernel_watch_reports_a_ports_dead_queues() {
+        struct Box1 {
+            sample: u64,
+            nic: Nic,
+        }
+        impl KernelPath for Box1 {
+            fn reconcile_queue0(&mut self, _: &[String], _: &[String]) {}
+            fn queue0_irqs(&self) -> Vec<(String, Queue0Irq)> {
+                Vec::new()
+            }
+            fn queue0_delivery(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn counters(&mut self, _: &str) -> Result<QueueCounters, String> {
+                self.sample += 1;
+                Ok(port(self.sample, &[11, 13], 5, 140, self.sample * 320))
+            }
+            fn rq_drops(&mut self, _: &str, qs: &[u32]) -> Result<Vec<(u32, u64)>, String> {
+                self.nic.read(qs)
+            }
+        }
+        let mut kp = Box1 {
+            sample: 5,
+            nic: Nic::climbing(&[11, 13]),
+        };
+        let ports = vec!["eth4".to_string()];
+        let t0 = Instant::now();
+        let mut w = KernelWatch::default();
+        let mut t = t0;
+        while t <= t0 + DEAD_QUEUE_PERSIST + SAMPLE_EVERY * 2 {
+            w.tick(t, &ports, &mut kp, &[]);
+            t += SAMPLE_EVERY;
+        }
+        let r = w.report(&[], &[]).pop().expect("one port");
+        assert!(r.dead());
+        assert_eq!(r.dead_queues, vec![11, 13]);
+        assert!(
+            !r.dropping(),
+            "320 drops a second is under the degraded rate"
+        );
     }
 
     /// A throwaway host: `sysfs_net/<iface>/device/msi_irqs/<irq>`,

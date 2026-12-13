@@ -1259,6 +1259,13 @@ impl StatusSnapshot {
             // the 2026-10-07 signature. The `kernel-path` row says
             // Degraded for it, so overall must too.
             && !self.kernel_path.iter().any(crate::kernel_path::PortReport::dropping)
+            // Kernel receive queues that drop every frame hashed to them.
+            // The row says Unhealthy, as it is a blackhole for those
+            // flows; overall stays at Degraded, because it is the
+            // kernel's queues and not a steered VPP that cannot forward
+            // (the module docs' principle), and unsteering would not
+            // help.
+            && !self.kernel_path.iter().any(crate::kernel_path::PortReport::dead)
     }
 
     /// `"; N kernel-delivered"` for the `fib-synced` row when any
@@ -1299,6 +1306,11 @@ impl StatusSnapshot {
     /// a CPU of its own is the designed answer to a driver without RSS,
     /// and forwards correctly until it is outrun — at which point the
     /// drop arm fires.
+    ///
+    /// UNHEALTHY, port and queues named, when a port has dead receive
+    /// queues ([`crate::kernel_path::DeadQueueWatch`]): every flow RSS
+    /// hashes onto them is lost however lightly the port is loaded, and
+    /// no restart of PacketFrame or VPP brings them back.
     fn kernel_path_health(&self) -> Option<SubsystemHealth> {
         if self.kernel_path.is_empty() {
             return None;
@@ -1372,12 +1384,51 @@ impl StatusSnapshot {
                         .to_string(),
                 );
             }
+            if let Some(why) = &p.dead_unconfirmed {
+                notes.push(why.clone());
+            }
             let mut clause = format!("{} {traffic}", p.iface);
             for n in notes {
                 clause.push_str("; ");
                 clause.push_str(&n);
             }
             clauses.push(clause);
+        }
+        let dead: Vec<String> = self
+            .kernel_path
+            .iter()
+            .filter(|p| p.dead())
+            .map(|p| {
+                let many = p.dead_queues.len() > 1;
+                let fix = p.counters.as_ref().map_or_else(String::new, |c| {
+                    format!(
+                        "; until then take {} out of RSS: `{}`",
+                        if many { "them" } else { "it" },
+                        crate::kernel_path::rss_avoid_command(&p.iface, c.queues, &p.dead_queues)
+                    )
+                });
+                format!(
+                    "{} rx queue{} {} take{} no frames and the NIC drops every frame hashed to \
+                     {}; a fresh VPP does not fix this, re-opening the port does{fix}",
+                    p.iface,
+                    if many { "s" } else { "" },
+                    crate::kernel_path::queue_list(&p.dead_queues),
+                    if many { "" } else { "s" },
+                    if many { "them" } else { "it" },
+                )
+            })
+            .collect();
+        if !dead.is_empty() {
+            return Some(SubsystemHealth {
+                name: SUBSYS_KERNEL_PATH.into(),
+                state: HealthState::Unhealthy,
+                message: Some(format!(
+                    "KERNEL QUEUES DEAD: {}. Exempt traffic RSS puts on those queues is lost. {}",
+                    dead.join(". "),
+                    clauses.join(". ")
+                )),
+                last_success_age_seconds: None,
+            });
         }
         if dropping.is_empty() {
             return Some(SubsystemHealth {
@@ -3569,9 +3620,9 @@ fn render_kernel_path(out: &mut String, ports: &[crate::kernel_path::PortReport]
             );
         }
     }
-    let sampled: Vec<(&str, crate::kernel_path::QueueCounters)> = ports
+    let sampled: Vec<(&str, &crate::kernel_path::QueueCounters)> = ports
         .iter()
-        .filter_map(|p| p.counters.map(|c| (p.iface.as_str(), c)))
+        .filter_map(|p| p.counters.as_ref().map(|c| (p.iface.as_str(), c)))
         .collect();
     if !sampled.is_empty() {
         gauge(
@@ -3600,6 +3651,23 @@ fn render_kernel_path(out: &mut String, ports: &[crate::kernel_path::PortReport]
                 "packetframe_vpp_kernel_rx_drops{{module=\"{module}\",port=\"{}\"}} {}",
                 label(port),
                 c.rx_drops
+            );
+        }
+        gauge(
+            out,
+            "packetframe_vpp_kernel_rx_queues_dead",
+            "kernel receive queues that take no frames while the NIC drops every frame RSS \
+             hashes to them",
+        );
+        for (port, _) in &sampled {
+            let dead = ports
+                .iter()
+                .find(|p| p.iface == *port)
+                .map_or(0, |p| p.dead_queues.len());
+            let _ = writeln!(
+                out,
+                "packetframe_vpp_kernel_rx_queues_dead{{module=\"{module}\",port=\"{}\"}} {dead}",
+                label(port)
             );
         }
     }
@@ -8208,6 +8276,7 @@ mod tests {
                 rx_frames: 2_000,
                 rx_drops: 50,
                 queues: 18,
+                per_queue: Vec::new(),
             }),
             rates: Some(Rates {
                 queue0_fps: 5_800.0,
@@ -8215,7 +8284,84 @@ mod tests {
                 drops_ps,
             }),
             unreadable: None,
+            dead_queues: Vec::new(),
+            dead_unconfirmed: None,
         }
+    }
+
+    /// Dead kernel receive queues turn the row Unhealthy and overall
+    /// health Degraded, name the port and queues, and hand over the command
+    /// that takes them out of RSS, at a drop rate that would not even
+    /// degrade the row.
+    #[test]
+    fn dead_kernel_queues_are_unhealthy_and_name_the_workaround() {
+        use crate::ntuple::KeepForm;
+        let mut s = snap_of(
+            &steered_supervisor(),
+            &ledger_with(10, 0, 0),
+            ApiHealth::Answering {
+                silent_for: Duration::from_secs(1),
+            },
+            verified(5),
+            ports_up(),
+        );
+        s.kernel_path = vec![kernel_port("eth4", KeepForm::Rss, 32.0)];
+        s.kernel_path[0].dead_queues = vec![11, 13];
+        let report = s.report();
+        let row = report
+            .subsystems
+            .iter()
+            .find(|x| x.name == SUBSYS_KERNEL_PATH)
+            .expect("present");
+        assert_eq!(row.state, HealthState::Unhealthy);
+        let msg = row.message.as_deref().unwrap();
+        assert!(
+            msg.starts_with("KERNEL QUEUES DEAD: eth4 rx queues 11, 13 take no frames"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("`ethtool -X eth4 weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1`"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("eth4 6,000 fps"),
+            "the port's usual clause follows: {msg}"
+        );
+        assert_eq!(
+            report.overall,
+            HealthState::Degraded,
+            "not a steered VPP that cannot forward, so not the module's worst state"
+        );
+
+        s.kernel_path[0].dead_queues = vec![11];
+        let report = s.report();
+        let msg = report
+            .subsystems
+            .iter()
+            .find(|x| x.name == SUBSYS_KERNEL_PATH)
+            .and_then(|x| x.message.clone())
+            .unwrap();
+        assert!(msg.contains("eth4 rx queue 11 takes no frames"), "{msg}");
+        assert!(msg.contains("take it out of RSS"), "{msg}");
+
+        s.kernel_path[0].dead_queues.clear();
+        s.kernel_path[0].dead_unconfirmed = Some("rx queue 11 took no frames …".into());
+        let report = s.report();
+        let row = report
+            .subsystems
+            .iter()
+            .find(|x| x.name == SUBSYS_KERNEL_PATH)
+            .unwrap();
+        assert_eq!(
+            row.state,
+            HealthState::Healthy,
+            "unconfirmed is said, not judged"
+        );
+        assert!(row
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("rx queue 11 took no frames"));
     }
 
     /// The incident's signature — a steered port's PF dropping exempt
@@ -8337,6 +8483,8 @@ mod tests {
             counters: None,
             rates: None,
             unreadable: Some("the driver exports no `rxq0: frames` statistic".into()),
+            dead_queues: Vec::new(),
+            dead_unconfirmed: None,
         }];
         let r = s
             .report()

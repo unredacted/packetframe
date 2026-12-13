@@ -337,6 +337,7 @@ current value without a mapping table:
 | `packetframe_vpp_neighbours_unplaced` | `> 0` — a bridge neighbour the kernel FDB has not placed behind any member port; routes through it are unresolvable |
 | `packetframe_vpp_neighbour_moves` | a step — spanning tree moved neighbours between trunks and VPP followed; worth correlating with switch events |
 | `packetframe_vpp_kernel_path_dropping{port}` | `1` — a steered port's PF is dropping exempt traffic in the kernel's receive (`packetframe_vpp_kernel_rx_drops_per_second` at 100/s or more). See [the kernel path for exempt traffic](#the-kernel-path-for-exempt-traffic) |
+| `packetframe_vpp_kernel_rx_queues_dead{port}` | `> 0` — that many of the port's kernel receive queues take no frames while the NIC drops every frame hashed to them. See [dead receive queues](#dead-receive-queues-kernel-queues-dead) |
 | `packetframe_vpp_keep_rss{port}` | `0` is not an alarm by itself — that port's driver declined RSS keeps, so its exempt traffic lands on PF queue 0 (`packetframe_vpp_queue0_irq_cpu` says where that queue's IRQ was placed). Watch `packetframe_vpp_kernel_rx_fps{queue="0"}` against `{queue="all"}` on it |
 | `packetframe_vpp_undead` | `1` — a killed VPP survived and blocks the restart |
 | `packetframe_vpp_api_silent_seconds` | approaching the wedge budget (1.5 s steered). It can pass the budget without a teardown just after the supervision loop itself stalled, because that time is not counted ([why](#a-teardown-with-causewedged)) |
@@ -6117,6 +6118,94 @@ cat /proc/irq/<irq>/effective_affinity_list    # must now read <cpu>
 One port per CPU. It takes effect immediately and lasts until the port
 is re-opened or the box reboots. On the incident box it took loss from
 30% to 0 within seconds.
+
+### Dead receive queues: `KERNEL QUEUES DEAD`
+
+A PF receive queue can lose its buffer pool while the port, and every
+other queue on it, keeps working. The NIC then drops every frame RSS
+hashes to that queue. The flows that hash there are lost and every
+other flow is fine, so from outside it looks like a few hosts with a
+broken path, or a protocol exchange that fails only for some
+addresses. The port's `rx_drops` climbs, but only at the rate those
+flows arrive, often far under the 100/s that degrades the row.
+
+On the reference deployment (2026-12-07) a NIC mailbox stall during a
+fresh VPP's start left two of a LAN trunk's 18 kernel queues holding
+buffer pools in VPP's format, with no buffers in them. About one host
+in nine on that LAN lost its IPv6 gateway, because its neighbour
+solicitations for the gateway always hashed to a dead queue. The port
+dropped about 30 frames a second, and nothing said so for six days. The
+kernel log shows the stall: `AF not responding to VF0 messages` from
+the PF, and around the same restart `NPA_AQ_ENQ` errors from the VF.
+
+**How it is found.** The 10 s kernel-path sample reads every receive
+queue's frames. A queue is a candidate in a window when it took no
+frames while the port took at least 10 a second and dropped some. Each
+candidate's NIC receive-queue context is then read from the RVU admin
+function's debugfs (`nix/rq_ctx`, the PF's NIX LF from `rsrc_alloc`),
+and the window counts only if that queue's own `drop_pkts` rose, so an
+idle queue on a busy port is never called dead. A healthy box has no
+candidates and reads nothing from debugfs. After a minute of evidence:
+
+- the `kernel-path` row turns Unhealthy and reads `KERNEL QUEUES DEAD:
+  <port> rx queues <n>, <m> take no frames and the NIC drops every
+  frame hashed to them …`, with the workaround command for that port.
+  Overall health is Degraded: it is the kernel's queues, not a steered
+  VPP that cannot forward, and unsteering would not help;
+- `packetframe_vpp_kernel_rx_queues_dead{port}` counts them;
+- the event log records `kernel_queue_dead` with `dead: true` and the
+  queues, and `dead: false` when none is dead any more.
+
+If the debugfs cannot be read, nothing is called dead, and the row says
+which queues looked suspect and why they could not be checked.
+
+**What fixes it.** A fresh VPP does not: it never touches the kernel's
+queues. Re-opening the port rebuilds them (`ip link set <port> down;
+ip link set <port> up`, or a reboot), and interrupts everything on the
+port while it runs, so plan a window.
+
+**Until then, take the dead queues out of RSS.** This changes only
+which queues RSS spreads flows over; nothing restarts and nothing
+drops. The row prints the command for the port. By hand, one weight per
+queue and `0` for each dead one:
+
+```bash
+ethtool -X <port> weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
+ethtool -x <port>      # the dead queues hold no table entries now
+```
+
+If it fails with `Invalid argument`, the `ethtool` is newer than the
+kernel (6.8 or later on an older kernel, which rejects the field newer
+`ethtool` sends). Add `xfrm none`:
+
+```bash
+ethtool -X <port> xfrm none weight 1 1 1 1 1 1 1 1 1 1 1 0 1 0 1 1 1 1
+```
+
+Put the default spread back with `ethtool -X <port> default` (`xfrm
+none default` likewise). A reboot or a port re-open also puts it back.
+Once the dead queues take no flows, their evidence stops, and the row
+stops reporting them within 10 minutes. The queues are still broken
+underneath until the port is re-opened.
+
+**Checking by hand.**
+
+```bash
+# Per-queue frames over 10 s: a dead queue stays at +0 while others move.
+ethtool -S <port> | grep -E "rxq[0-9]+: frames|rx_drops" > /tmp/a; sleep 10
+ethtool -S <port> | grep -E "rxq[0-9]+: frames|rx_drops" | paste /tmp/a - | awk '{print $1, $NF-$2}'
+
+# The NIC's own drop count for one queue. The port's PCI bus minus one
+# is its PF number; rsrc_alloc gives that PF's NIX LF.
+ethtool -i <port> | grep bus-info
+grep -E "^PF<n> " /sys/kernel/debug/octeontx2/rsrc_alloc
+echo "<lf> <queue>" > /sys/kernel/debug/octeontx2/nix/rq_ctx
+grep -E "drop_pkts|lpb_aura" /sys/kernel/debug/octeontx2/nix/rq_ctx
+```
+
+A dead queue's `drop_pkts` climbs between reads. Its buffer pool
+(`echo "<lf> <aura>" > …/npa/aura_ctx`, the aura `lpb_aura` names) has
+a `count` of 0 and settings unlike its neighbours'.
 
 ### Downgrading below 0.6.0
 
