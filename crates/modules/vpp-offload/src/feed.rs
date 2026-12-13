@@ -46,9 +46,10 @@
 //! [`RouteFeed::stats`] exports the count so growth is visible rather
 //! than assumed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use packetframe_common::fib::{IpPrefix, ResolvedRouteSink};
 
@@ -78,6 +79,10 @@ type RawNeighChange = (IpAddr, Option<([u8; 6], u32)>);
 /// is what makes chunking free here rather than a correctness trade.
 const WALK_CHUNK: usize = 8192;
 
+/// A requeue also inserts into a B-tree, so give it a smaller slice.
+/// Bound keys *examined*, even if only the very last route matches.
+const REQUEUE_CHUNK: usize = 1024;
+
 /// Observable size of the feed, for health and metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FeedStats {
@@ -85,6 +90,7 @@ pub struct FeedStats {
     /// Deltas the engine has not drained yet. Steady state is ~0; a
     /// sustained non-zero means the engine is not keeping up with the
     /// route source, which is a different fault from VPP being slow.
+    /// A conservative upper bound during a synchronous requeue.
     pub pending: u64,
     pub neighbours: u64,
     /// Neighbour changes the engine has not drained yet.
@@ -113,7 +119,11 @@ struct Inner {
     /// are equal `Vec`s and no canonicalisation is needed here.
     set_ids: HashMap<Vec<IpAddr>, SetId>,
     /// Prefix → new state, or `None` for withdrawn. See the module docs.
-    pending: BTreeMap<PrefixKey, Option<SetId>>,
+    /// Separate trees in key order (IPv4 then IPv6) so even an uncapped
+    /// family backlog query never needs to walk the tree under the lock.
+    pending: [BTreeMap<PrefixKey, Option<SetId>>; 2],
+    /// Synchronous topology walks still discovering route work.
+    requeues: usize,
     /// Nexthop → (MAC, kernel egress ifindex). Names are resolved on the
     /// read path, not here: `if_indextoname` is a socket-and-ioctl on
     /// glibc, and this runs on the other tier's task.
@@ -135,6 +145,27 @@ struct Inner {
 }
 
 impl Inner {
+    fn pending_for(&mut self, key: PrefixKey) -> &mut BTreeMap<PrefixKey, Option<SetId>> {
+        &mut self.pending[usize::from(key >= PrefixKey::FIRST_V6)]
+    }
+
+    fn route_backlog(&self, family: Option<bool>) -> u64 {
+        // The supervisor only sees the final counts: it calls requeue
+        // synchronously. A concurrent observer must not mistake a partly
+        // scanned table for convergence. Until the last slice commits,
+        // allow for every mirrored route, in either family.
+        let queued = match family {
+            Some(v6) => self.pending[usize::from(v6)].len(),
+            None => self.pending[0].len() + self.pending[1].len(),
+        };
+        let unknown = if self.requeues > 0 {
+            self.routes.len()
+        } else {
+            0
+        };
+        (queued + unknown) as u64
+    }
+
     fn intern(&mut self, nexthops: &[IpAddr]) -> SetId {
         if let Some(id) = self.set_ids.get(nexthops) {
             return *id;
@@ -151,6 +182,10 @@ impl Inner {
 #[derive(Default)]
 pub struct RouteFeed {
     inner: Mutex<Inner>,
+    /// A contended writer holds this while waiting for `inner`. Once it
+    /// holds the turn, the next slice must let it through.
+    /// When both are needed, always take this lock first.
+    turn: Mutex<()>,
 }
 
 impl RouteFeed {
@@ -162,7 +197,7 @@ impl RouteFeed {
         let g = self.lock();
         FeedStats {
             routes: g.routes.len() as u64,
-            pending: g.pending.len() as u64,
+            pending: g.route_backlog(None),
             neighbours: g.neighbours.len() as u64,
             pending_neighbours: g.neigh_pending.len() as u64,
             nexthop_sets: g.sets.len() as u64,
@@ -180,29 +215,129 @@ impl RouteFeed {
     /// cannot return until a restart. One-way: there is no reconnect,
     /// because a feed that missed deltas cannot be trusted as a mirror.
     pub fn disconnect(&self) {
-        let mut g = self.lock();
-        *g = Inner {
-            disconnected: true,
-            ..Inner::default()
-        };
+        // Detach under the lock, free the trees after releasing it.
+        let old = std::mem::replace(
+            &mut *self.lock(),
+            Inner {
+                disconnected: true,
+                ..Inner::default()
+            },
+        );
+        drop(old);
     }
 
-    /// `PoisonError` cannot mean what it usually means here.
-    ///
-    /// Every critical section is a map insert or a bounded copy, with no
-    /// `?`, no user callback, and nothing that can panic while the lock is
-    /// held — so a poisoned lock would mean a panic somewhere that cannot
-    /// panic. Recovering the guard keeps a bug in this file from taking
-    /// out the other tier's control plane, which is the one thing this
-    /// seam must never do.
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    /// A mutex need not be fair. Without this handoff a scan can win
+    /// the race to reacquire it for slice after slice. An uncontended
+    /// writer still takes just one lock.
+    fn writer_lock(&self) -> MutexGuard<'_, Inner> {
+        match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => self.slice_lock(),
+        }
+    }
+
+    // Hold the turn only until we acquire the data lock. A writer can
+    // then claim the next turn while this slice is still running.
+    fn slice_lock(&self) -> MutexGuard<'_, Inner> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        self.lock()
+    }
+
+    /// Critical sections have no user callbacks or fallible I/O.
+    /// Recover a poisoned lock so a bug in this feed cannot take down
+    /// the other tier's control plane.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A requeue finishes before returning to the supervisor. Only the
+/// writer lock is yielded, never the engine's turn. Bound the walk by
+/// its initial last key so a growing table cannot extend it indefinitely.
+struct Requeue<'a> {
+    feed: &'a RouteFeed,
+    last: PrefixKey,
+    set_count: usize,
+    chunk: Vec<(PrefixKey, SetId)>,
+}
+
+impl<'a> Requeue<'a> {
+    fn begin(feed: &'a RouteFeed) -> Option<Self> {
+        let mut g = feed.lock();
+        let last = *g.routes.last_key_value()?.0;
+        g.requeues += 1;
+        Some(Self {
+            feed,
+            last,
+            set_count: g.sets.len(),
+            chunk: Vec::new(),
+        })
+    }
+
+    fn range(
+        &mut self,
+        mut lower: Bound<PrefixKey>,
+        last: PrefixKey,
+        keep: impl Fn(PrefixKey, SetId) -> bool,
+    ) {
+        // Reuse the scratch space across subnet ranges.
+        let chunk = &mut self.chunk;
+        chunk.clear();
+        chunk.reserve(REQUEUE_CHUNK);
+        loop {
+            let seq = {
+                let g = self.feed.slice_lock();
+                chunk.extend(
+                    g.routes
+                        .range((lower, Included(last)))
+                        .take(REQUEUE_CHUNK)
+                        .map(|(&key, &id)| (key, id)),
+                );
+                g.seq
+            };
+            let Some(&(cursor, _)) = chunk.last() else {
+                return;
+            };
+            let done = chunk.len() < REQUEUE_CHUNK || cursor == last;
+            lower = Excluded(cursor);
+
+            // Run even the engine's pending-map lookup outside the lock.
+            chunk.retain(|&(key, id)| keep(key, id));
+            if !chunk.is_empty() {
+                let mut g = self.feed.slice_lock();
+                if g.disconnected {
+                    return;
+                }
+                for (key, id) in chunk.drain(..) {
+                    // New writes on either side of the cursor queue their
+                    // own deltas. If a copied route changed, never revive
+                    // it, even if its newer delta has already been taken.
+                    if g.seq != seq && g.routes.get(&key) != Some(&id) {
+                        continue;
+                    }
+                    g.pending_for(key).entry(key).or_insert(Some(id));
+                }
+            }
+            if done {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Requeue<'_> {
+    fn drop(&mut self) {
+        let mut g = self.feed.lock();
+        if !g.disconnected {
+            g.requeues -= 1;
+        }
     }
 }
 
 impl ResolvedRouteSink for RouteFeed {
     fn route_resolved(&self, prefix: IpPrefix, nexthops: &[IpAddr]) {
-        let mut g = self.lock();
+        let mut g = self.writer_lock();
         if g.disconnected {
             return;
         }
@@ -210,11 +345,11 @@ impl ResolvedRouteSink for RouteFeed {
         let id = g.intern(nexthops);
         let key = PrefixKey::from(prefix);
         g.routes.insert(key, id);
-        g.pending.insert(key, Some(id));
+        g.pending_for(key).insert(key, Some(id));
     }
 
     fn route_withdrawn(&self, prefix: IpPrefix) {
-        let mut g = self.lock();
+        let mut g = self.writer_lock();
         if g.disconnected {
             return;
         }
@@ -227,11 +362,11 @@ impl ResolvedRouteSink for RouteFeed {
         // deltas, so it can hold prefixes the mirror has already lost, and
         // swallowing the withdrawal here would leave one installed in VPP
         // with nothing left to withdraw it.
-        g.pending.insert(key, None);
+        g.pending_for(key).insert(key, None);
     }
 
     fn neighbour_resolved(&self, nh: IpAddr, mac: [u8; 6], ifindex: u32) {
-        let mut g = self.lock();
+        let mut g = self.writer_lock();
         if g.disconnected {
             return;
         }
@@ -254,7 +389,7 @@ impl ResolvedRouteSink for RouteFeed {
     }
 
     fn neighbour_lost(&self, nh: IpAddr) {
-        let mut g = self.lock();
+        let mut g = self.writer_lock();
         if g.disconnected {
             return;
         }
@@ -275,14 +410,16 @@ impl RouteSource for RouteFeed {
         let (neigh_raw, routes) = {
             let mut g = self.lock();
             let neigh: Vec<RawNeighChange> = g.neigh_pending.drain().collect();
-            let keys: Vec<PrefixKey> = g.pending.keys().take(max).copied().collect();
-            let mut routes = Vec::with_capacity(keys.len());
-            for k in keys {
-                let Some(state) = g.pending.remove(&k) else {
-                    continue;
-                };
-                let nhs = state.map(|id| g.sets[id as usize].clone());
-                routes.push((IpPrefix::from(k), nhs));
+            let Inner { pending, sets, .. } = &mut *g;
+            let mut routes = Vec::with_capacity(max.min(pending[0].len() + pending[1].len()));
+            for family in pending {
+                while routes.len() < max {
+                    let Some((k, state)) = family.pop_first() else {
+                        break;
+                    };
+                    let nhs = state.map(|id| sets[id as usize].clone());
+                    routes.push((IpPrefix::from(k), nhs));
+                }
             }
             (neigh, routes)
         };
@@ -302,6 +439,73 @@ impl RouteSource for RouteFeed {
         SourceChanges { routes, neighbours }
     }
 
+    /// Every mirrored route whose nexthop set names any of `nexthops`,
+    /// back into `pending` — fill-if-absent, and `seq` untouched, for the
+    /// reasons [`Self::requeue`] gives: nothing about the source changed.
+    /// One pass over the interned sets, then one over the mirror if
+    /// any set matches. It runs only when a next hop starts reaching
+    /// a VPP interface it did not reach before (first resolution, a
+    /// return after a loss, a bridge neighbour placed somewhere new)
+    /// or the router's own addresses change.
+    fn requeue_via(&self, nexthops: &[IpAddr]) {
+        self.requeue_via_except(nexthops, &|_| false)
+    }
+
+    /// [`Self::requeue_via`], leaving out what `skip` names.
+    fn requeue_via_except(&self, nexthops: &[IpAddr], skip: &dyn Fn(IpPrefix) -> bool) {
+        if nexthops.is_empty() {
+            return;
+        }
+        let Some(mut scan) = Requeue::begin(self) else {
+            return;
+        };
+        let hops: HashSet<_> = nexthops.iter().copied().collect();
+        // Set IDs are dense and append-only. A route with a later ID
+        // arrived during the scan and already has its own delta.
+        let mut matches = Vec::with_capacity(scan.set_count);
+        while matches.len() < scan.set_count {
+            let g = self.slice_lock();
+            if g.disconnected {
+                return;
+            }
+            matches.extend(
+                g.sets[matches.len()..scan.set_count]
+                    .iter()
+                    .take(REQUEUE_CHUNK)
+                    .map(|set| set.iter().any(|nh| hops.contains(nh))),
+            );
+        }
+        if matches.contains(&true) {
+            scan.range(Unbounded, scan.last, |k, id| {
+                matches.get(id as usize) == Some(&true) && !skip(k.into())
+            });
+        }
+    }
+
+    /// Every mirrored route inside any of `nets`, back into `pending` —
+    /// fill-if-absent, `seq` untouched, as [`Self::requeue_via`]. A range
+    /// of the ordered mirror per net, `(family, address, length)` being
+    /// the key order, so the walk is the routes inside it rather than the
+    /// table; it runs only when the router's own addresses change.
+    fn requeue_within(&self, nets: &[IpPrefix]) {
+        if nets.is_empty() {
+            return;
+        }
+        let Some(mut scan) = Requeue::begin(self) else {
+            return;
+        };
+        for net in nets {
+            let (first, last) = span(net);
+            if PrefixKey::from(first) <= scan.last {
+                scan.range(
+                    Included(first.into()),
+                    scan.last.min(last.into()),
+                    |key, _| covers(net, &key.into()),
+                );
+            }
+        }
+    }
+
     /// Put an undelivered batch back into the pending maps.
     ///
     /// **Fill-if-absent** in both, which is what makes this safe against
@@ -319,72 +523,11 @@ impl RouteSource for RouteFeed {
     /// deferral open for as long as VPP kept refusing — an adopted VPP
     /// left forwarding an unreconciled table by the very mechanism that
     /// exists to protect it.
-    /// Every mirrored route whose nexthop set names any of `nexthops`,
-    /// back into `pending` — fill-if-absent, and `seq` untouched, for the
-    /// reasons [`Self::requeue`] gives: nothing about the source changed.
-    /// One pass over the interned sets, then one over the routes that use
-    /// a matching set; bounded by table size, and it runs only when a next
-    /// hop starts reaching a VPP interface it did not reach before (first
-    /// resolution, a return after a loss, a bridge neighbour placed
-    /// somewhere new) or the router's own addresses change.
-    fn requeue_via(&self, nexthops: &[IpAddr]) {
-        self.requeue_via_except(nexthops, &|_| false)
-    }
-
-    /// [`Self::requeue_via`], leaving out what `skip` names.
-    fn requeue_via_except(&self, nexthops: &[IpAddr], skip: &dyn Fn(IpPrefix) -> bool) {
-        let mut g = self.lock();
-        if g.disconnected || nexthops.is_empty() {
-            return;
-        }
-        let ids: std::collections::HashSet<SetId> = g
-            .sets
-            .iter()
-            .enumerate()
-            .filter(|(_, set)| set.iter().any(|nh| nexthops.contains(nh)))
-            .map(|(i, _)| i as SetId)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let owed: Vec<(PrefixKey, SetId)> = g
-            .routes
-            .iter()
-            .filter(|(k, id)| ids.contains(id) && !skip(IpPrefix::from(**k)))
-            .map(|(k, id)| (*k, *id))
-            .collect();
-        for (key, id) in owed {
-            g.pending.entry(key).or_insert(Some(id));
-        }
-    }
-
-    /// Every mirrored route inside any of `nets`, back into `pending` —
-    /// fill-if-absent, `seq` untouched, as [`Self::requeue_via`]. A range
-    /// of the ordered mirror per net, `(family, address, length)` being
-    /// the key order, so the walk is the routes inside it rather than the
-    /// table; it runs only when the router's own addresses change.
-    fn requeue_within(&self, nets: &[IpPrefix]) {
+    fn requeue(&self, changes: SourceChanges) {
         let mut g = self.lock();
         if g.disconnected {
             return;
         }
-        let mut owed: Vec<(PrefixKey, SetId)> = Vec::new();
-        for net in nets {
-            let (first, last) = span(net);
-            owed.extend(
-                g.routes
-                    .range(PrefixKey::from(first)..=PrefixKey::from(last))
-                    .filter(|(k, _)| covers(net, &IpPrefix::from(**k)))
-                    .map(|(k, id)| (*k, *id)),
-            );
-        }
-        for (key, id) in owed {
-            g.pending.entry(key).or_insert(Some(id));
-        }
-    }
-
-    fn requeue(&self, changes: SourceChanges) {
-        let mut g = self.lock();
         for (nh, state) in changes.neighbours {
             if g.neigh_pending.contains_key(&nh) {
                 continue;
@@ -404,11 +547,11 @@ impl RouteSource for RouteFeed {
         }
         for (prefix, nhs) in changes.routes {
             let key = PrefixKey::from(prefix);
-            if g.pending.contains_key(&key) {
+            if g.pending_for(key).contains_key(&key) {
                 continue;
             }
             let id = nhs.map(|v| g.intern(&v));
-            g.pending.insert(key, id);
+            g.pending_for(key).insert(key, id);
         }
     }
 
@@ -416,12 +559,13 @@ impl RouteSource for RouteFeed {
     /// `route_resolved` that lands after this re-queues its prefix, so
     /// nothing written after the resync walk began is lost.
     fn discard_route_deltas(&self) {
-        self.lock().pending.clear();
+        let old = std::mem::take(&mut self.lock().pending);
+        drop(old);
     }
 
     fn backlog(&self) -> u64 {
         let g = self.lock();
-        (g.pending.len() + g.neigh_pending.len()) as u64
+        g.route_backlog(None) + g.neigh_pending.len() as u64
     }
 
     /// Both counts under the ONE lock every writer takes, so a neighbour
@@ -429,15 +573,15 @@ impl RouteSource for RouteFeed {
     fn backlog_split(&self) -> crate::engine::SourceBacklog {
         let g = self.lock();
         crate::engine::SourceBacklog {
-            routes: g.pending.len() as u64,
+            routes: g.route_backlog(None),
             neighbours: g.neigh_pending.len() as u64,
         }
     }
 
     fn route_backlog_family(&self, v6: bool, cap: u64) -> u64 {
-        let g = self.lock();
-        crate::sink::family_len_capped(&g.pending, v6, usize::try_from(cap).unwrap_or(usize::MAX))
-            as u64
+        self.lock()
+            .route_backlog(Some(v6))
+            .min(cap.saturating_add(1))
     }
 
     fn route_count(&self) -> u64 {
@@ -468,7 +612,7 @@ impl RouteSource for RouteFeed {
         let mut left = max;
         while left > 0 {
             let chunk: Vec<(PrefixKey, Vec<IpAddr>)> = {
-                let g = self.lock();
+                let g = self.slice_lock();
                 let lower = match after {
                     Some(k) => std::ops::Bound::Excluded(k),
                     None => std::ops::Bound::Unbounded,
@@ -1055,6 +1199,164 @@ mod tests {
             f.drain_changes(64).routes,
             vec![(v4(192, 0), Some(vec![nh(1)]))]
         );
+    }
+
+    fn host(i: usize) -> IpPrefix {
+        IpPrefix::V4 {
+            addr: (i as u32).to_be_bytes(),
+            prefix_len: 32,
+        }
+    }
+
+    #[test]
+    fn a_waiting_writer_gets_through_before_the_next_slice() {
+        let f = RouteFeed::new();
+        std::thread::scope(|s| {
+            let first = f.slice_lock();
+            s.spawn(|| f.route_withdrawn(host(1)));
+
+            // Once the writer holds the turn it is waiting for exactly
+            // this slice. The deadline only guards against a broken test.
+            let start = std::time::Instant::now();
+            while f.turn.try_lock().is_ok() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            drop(first);
+            let second = f.slice_lock();
+            assert_eq!(second.pending[0].get(&host(1).into()), Some(&None));
+        });
+    }
+
+    #[test]
+    fn requeue_yields_to_writes_behind_at_and_ahead_of_the_cursor() {
+        let f = std::sync::Arc::new(RouteFeed::new());
+        let n = REQUEUE_CHUNK;
+        // Leave a hole behind the cursor for a later insert.
+        for i in 1..=2 * n + 1 {
+            f.route_resolved(host(i), &[nh(1)]);
+        }
+        f.discard_route_deltas();
+        let seq = f.change_seq();
+        let src: &dyn RouteSource = &f;
+        src.requeue_via_except(&[nh(1)], &|p| {
+            if p == host(1) {
+                assert!(f.inner.try_lock().is_ok(), "skip runs outside the mutex");
+                // No matches queued yet, but the scan is visible.
+                assert!(src.backlog() > 0);
+                assert!(src.backlog_split().routes > 0);
+                assert_eq!(src.route_backlog_family(false, 0), 1);
+                assert_eq!(src.backlog_split().neighbours, 0);
+                // Remove the copied cursor itself and consume the newer
+                // withdrawal. No pending entry remains to mask a stale copy.
+                f.route_withdrawn(host(n));
+                assert_eq!(f.drain_changes(1).routes, [(host(n), None)]);
+            }
+            if p == host(n + 1) {
+                assert_eq!(f.lock().pending[0].len(), n - 1, "first slice committed");
+                f.route_resolved(host(0), &[nh(2)]);
+                f.route_withdrawn(host(1));
+                f.route_resolved(host(2), &[nh(3)]);
+                f.route_withdrawn(host(n + 1));
+                f.route_resolved(host(n + 2), &[nh(2)]);
+                f.route_withdrawn(host(2 * n + 1));
+                f.route_resolved(host(2 * n + 1), &[nh(1), nh(4)]);
+            }
+            p == host(n + 3) // already owed by the engine
+        });
+        assert_eq!(f.change_seq(), seq + 8, "only writer mutations count");
+        let expected: Vec<_> = (0..=2 * n + 1)
+            .filter(|&i| i != n && i != n + 3)
+            .map(|i| {
+                let state = if i == 1 || i == n + 1 {
+                    None
+                } else if i == 0 || i == n + 2 {
+                    Some(vec![nh(2)])
+                } else if i == 2 {
+                    Some(vec![nh(3)])
+                } else if i == 2 * n + 1 {
+                    Some(vec![nh(1), nh(4)])
+                } else {
+                    Some(vec![nh(1)])
+                };
+                (host(i), state)
+            })
+            .collect();
+        assert_eq!(src.backlog(), expected.len() as u64);
+        assert_eq!(src.drain_changes(usize::MAX).routes, expected);
+        assert_eq!(src.backlog(), 0);
+    }
+
+    #[test]
+    fn sparse_requeue_crosses_empty_slices_and_intern_table_boundaries() {
+        let f = RouteFeed::new();
+        let last = 3 * REQUEUE_CHUNK;
+        for i in 0..=last {
+            let hop = IpAddr::V4(Ipv4Addr::from(i as u32));
+            f.route_resolved(host(i), &[hop]);
+        }
+        f.discard_route_deltas();
+        let seq = f.change_seq();
+        let hop = IpAddr::V4(Ipv4Addr::from(last as u32));
+        f.requeue_via(&[hop, hop]);
+        assert_eq!(f.drain_changes(2).routes, [(host(last), Some(vec![hop]))]);
+        f.requeue_via(&[nh(1)]);
+        assert_eq!(f.backlog(), 0);
+        assert_eq!(f.change_seq(), seq);
+    }
+
+    #[test]
+    fn disconnect_during_requeue_drops_copied_and_queued_work() {
+        let f = RouteFeed::new();
+        for i in 0..=REQUEUE_CHUNK {
+            f.route_resolved(host(i), &[nh(1)]);
+        }
+        let old = f.drain_changes(1);
+        f.discard_route_deltas();
+        f.requeue_via_except(&[nh(1)], &|p| {
+            if p == host(REQUEUE_CHUNK) {
+                f.disconnect();
+            }
+            false
+        });
+        f.requeue(old);
+        assert_eq!(f.stats(), FeedStats::default());
+        assert_eq!(f.backlog(), 0);
+        assert!(f.drain_changes(1).is_empty());
+    }
+
+    #[test]
+    fn overlapping_subnet_slices_keep_family_counts_and_drain_order() {
+        let f = RouteFeed::new();
+        let v6 = IpPrefix::V6 {
+            addr: "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+            prefix_len: 128,
+        };
+        f.route_resolved(v6, &[nh(1)]);
+        let n = REQUEUE_CHUNK + 1;
+        for i in 0..n {
+            f.route_resolved(host(i), &[nh(1)]);
+        }
+        f.discard_route_deltas();
+        f.route_withdrawn(host(n - 1));
+        let seq = f.change_seq();
+        f.requeue_within(&[v4(0, 0), host(3), v6]);
+        assert_eq!(f.change_seq(), seq);
+        assert_eq!(f.route_backlog_family(false, u64::MAX), n as u64);
+        assert_eq!(f.route_backlog_family(false, 2), 3);
+        assert_eq!(f.route_backlog_family(true, u64::MAX), 1);
+        let first = f.drain_changes(n - 1);
+        assert_eq!(first.routes.len(), n - 1);
+        let tail = f.drain_changes(2);
+        assert_eq!(tail.routes, [(host(n - 1), None), (v6, Some(vec![nh(1)]))]);
+        f.requeue(tail);
+        assert_eq!(f.route_backlog_family(true, 0), 1);
+        f.discard_route_deltas();
+        assert_eq!(f.route_backlog_family(true, u64::MAX), 0);
+        assert_eq!(f.backlog(), 0);
     }
 
     /// The routes inside a subnet the router gained or lost come back to
