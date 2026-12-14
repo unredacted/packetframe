@@ -884,7 +884,13 @@ impl Drainer {
                         stats.paths_capped += 1;
                     }
                     // Intern only what went on the wire, after the cap.
-                    let via = ledger.intern_paths(&path_set_of(&paths));
+                    // A singleton is already canonical. Keep its key on
+                    // the stack even when the batch has no reuse.
+                    let via = if let [path] = paths.as_slice() {
+                        ledger.intern_paths(&[path_key(path)])
+                    } else {
+                        ledger.intern_paths(&path_set_of(&paths))
+                    };
                     if cacheable
                         && prepared.sets.len() < PreparedPaths::MAX_SETS
                         && paths.len() <= PreparedPaths::MAX_HOPS
