@@ -41,6 +41,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - Fast-path uses less memory for the destination caches in `kernel-fib` mode and for the sample ring without `module flow-export`. You can still enable `fib-cache` on reload in `compare` and `packetframe-fib`. [#493](https://github.com/unredacted/packetframe/pull/493)
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 - XDP and tc can skip allowlist trie lookups when an address family has zero or one prefix. No configuration change is needed. `packetframe vpp interfaces --per-thread` shows received packet counts by thread over the sample interval. [#499](https://github.com/unredacted/packetframe/pull/499)
+- `packetframe-fib` validates saved route ledgers faster during warm starts. Existing ledgers and configurations carry over unchanged. [#507](https://github.com/unredacted/packetframe/pull/507)
 - A route-ledger seed waiting for CPU can move to a quieter CPU within its existing control-plane placement. `route_ledger_seeded` reports chunk duration, CPU time and runnable wait where available, and how many times the seed moved. [#500](https://github.com/unredacted/packetframe/pull/500)
 
 **flow-export**
