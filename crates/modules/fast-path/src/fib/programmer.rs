@@ -324,6 +324,10 @@ impl FamilyBudget {
         }
     }
 
+    fn has_advert_space(&self) -> bool {
+        self.adverts < self.limit.saturating_mul(MAX_ECMP_PATHS)
+    }
+
     /// Reserve only growth: a prefix that already holds a slot (`slots`
     /// counts it) and an advertisement that already exists cost nothing.
     /// `new_advert` is the owner of a new path, or `None` for a refresh.
@@ -338,9 +342,7 @@ impl FamilyBudget {
             return Err("prefix budget exhausted");
         }
         if let Some(peer) = new_advert {
-            if self.adverts >= self.limit.saturating_mul(MAX_ECMP_PATHS)
-                || paths >= MAX_ADVERTS_PER_PREFIX
-            {
+            if !self.has_advert_space() || paths >= MAX_ADVERTS_PER_PREFIX {
                 return Err("advertisement budget exhausted");
             }
             self.adverts += 1;
@@ -1524,7 +1526,7 @@ pub struct FibProgrammer {
     /// bump into a use-after-reclaim misroute. Slots leak (bounded by
     /// churn during the wedge) instead — strictly the safer failure.
     cache_publish_wedged: bool,
-    /// Whether [`Self::write_fib_entries`] batches its writes. Cleared for
+    /// Whether seed and live FIB writes can be batched. Cleared for
     /// good the first time the kernel refuses a batch outright (a kernel
     /// without `BPF_MAP_UPDATE_BATCH` for LPM tries), after which it
     /// writes one entry per syscall, as every write did before.
@@ -2061,7 +2063,7 @@ impl FibProgrammer {
         AdoptOutcome::Adopted
     }
 
-    /// Write each seeded FIB entry with its own syscall instead of in
+    /// Write each FIB entry with its own syscall instead of in
     /// batches, as on a kernel without batched LPM updates. For harnesses,
     /// which check both ways write the same FIB.
     pub fn set_batched_fib_writes(&mut self, on: bool) {
@@ -2390,7 +2392,7 @@ impl FibProgrammer {
                 let _ = reply.send(self.unregister(ip));
             }
             Command::ApplyRouteEvent { event, reply } => self.on_route_event(event, reply),
-            Command::ApplyRouteBatch(batch) => batch.apply(|event| self.apply_change(event)),
+            Command::ApplyRouteBatch(batch) => self.apply_route_batch(batch),
             Command::MirrorCounts { reply } => {
                 let _ = reply.send((self.routes_v4.len(), self.routes_v6.len()));
             }
@@ -2557,9 +2559,9 @@ impl FibProgrammer {
         routes: &mut Vec<SeededRoute>,
         writes: &mut Vec<(FibWrite, bool)>,
     ) {
-        let entries: Vec<(IpPrefix, FibValue)> =
-            writes.iter().map(|(w, _)| (w.prefix, w.value)).collect();
-        let mut wrote = self.write_fib_entries(&entries).into_iter();
+        let mut wrote = self
+            .write_fib_entries(writes.iter().map(|(w, _)| w))
+            .into_iter();
         let mut writes = writes.drain(..);
         for r in routes.drain(..) {
             let mut error = r.error;
@@ -4093,10 +4095,151 @@ impl FibProgrammer {
         let _ = reply.send(outcome);
     }
 
-    /// Single and batched updates share the same admission, map writes,
-    /// repair tracking and replica adoption window. The resolver's own
-    /// Add and Del do not close that window.
+    /// A failed write must only drop its own extra reference. A new
+    /// nexthop could release an ID on failure, and a reannouncement
+    /// clearing an undeleted entry can change the next admission.
+    /// Both must finish before we start the next event.
+    fn batchable_add(&self, event: &RouteEvent) -> Option<IpPrefix> {
+        let RouteEvent::Add {
+            prefix,
+            peer_id,
+            path_id,
+            nexthops,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let [ip] = nexthops.as_slice() else {
+            return None;
+        };
+        let family = family_index(prefix);
+        if !self.batched_fib_writes
+            || !self.by_ip.contains_key(ip)
+            || self.undeleted[family].contains_key(prefix)
+        {
+            return None;
+        }
+        // LPM ignores host bits. Only canonical addresses make equality
+        // of mirror keys equivalent to equality of map keys.
+        let canonical = match prefix {
+            IpPrefix::V4 { addr, prefix_len } => {
+                u32::from_be_bytes(*addr).trailing_zeros() + u32::from(*prefix_len) >= 32
+                    && *prefix_len <= 32
+            }
+            IpPrefix::V6 { addr, prefix_len } => {
+                u128::from_be_bytes(*addr).trailing_zeros() + u32::from(*prefix_len) >= 128
+                    && *prefix_len <= 128
+            }
+        };
+        if !canonical {
+            return None;
+        }
+
+        // A competing path can allocate an ECMP group or select a
+        // different nexthop. Leave it and admission boundaries serial.
+        let budget = &self.route_budgets[family];
+        let independent = match self.lookup_mirror(prefix) {
+            Some(r) => {
+                r.advertisements.len() == 1 && r.advertisements.get(&(*peer_id, *path_id)).is_some()
+            }
+            None => self.prefix_slots(prefix) < budget.limit && budget.has_advert_space(),
+        };
+        independent.then_some(*prefix)
+    }
+
+    /// No waiting for more events. Only adjacent independent writes in
+    /// this command share a syscall, never a result or a mirror commit.
+    fn apply_route_batch(&mut self, batch: RouteBatch) {
+        if !self.batched_fib_writes {
+            return batch.apply(|event| self.apply_change(event));
+        }
+        let count = batch.events.len();
+        let mut results = Vec::with_capacity(count);
+        let mut writes: Vec<FibWrite> = Vec::new();
+        for event in batch.events {
+            let Some(prefix) = self.batchable_add(&event) else {
+                self.flush_live_writes(&mut writes, &mut results);
+                results.push(self.apply_change(event));
+                continue;
+            };
+            if writes
+                .first()
+                .is_some_and(|w| family_index(&w.prefix) != family_index(&prefix))
+                || writes.iter().any(|w| w.prefix == prefix)
+            {
+                self.flush_live_writes(&mut writes, &mut results);
+            }
+
+            match self.change_advertisements(event) {
+                Ok(Some(prefix)) => match self.recompute_prepare(prefix) {
+                    Prepared::Write(w) => {
+                        if writes.is_empty() {
+                            writes.reserve_exact(count);
+                        }
+                        writes.push(w);
+                    }
+                    Prepared::Settled(outcome) => {
+                        self.flush_live_writes(&mut writes, &mut results);
+                        results.push(self.recompute_done(prefix, true, outcome));
+                    }
+                },
+                other => {
+                    self.flush_live_writes(&mut writes, &mut results);
+                    results.push(other.map(|_| ()));
+                }
+            }
+        }
+        self.flush_live_writes(&mut writes, &mut results);
+        let _ = batch.reply.send(results);
+    }
+
+    fn flush_live_writes(
+        &mut self,
+        writes: &mut Vec<FibWrite>,
+        results: &mut Vec<Result<(), ProgrammerError>>,
+    ) {
+        match writes.len() {
+            0 => (),
+            1 => {
+                let w = writes.pop().unwrap();
+                let wrote = self.write_fib_entry(&w.prefix, w.value);
+                results.push(self.finish_live_write(w, wrote));
+            }
+            _ => {
+                let outcomes = self.write_fib_entries(writes.iter());
+                for (w, wrote) in writes.drain(..).zip(outcomes) {
+                    results.push(self.finish_live_write(w, wrote));
+                }
+            }
+        }
+    }
+
+    fn finish_live_write(
+        &mut self,
+        w: FibWrite,
+        wrote: Result<(), ProgrammerError>,
+    ) -> Result<(), ProgrammerError> {
+        let prefix = w.prefix;
+        let outcome = self.recompute_finish(w, wrote);
+        // Every admitted Add holds a mirror slot before recompute.
+        self.recompute_done(prefix, true, outcome)
+    }
+
     fn apply_change(&mut self, event: RouteEvent) -> Result<(), ProgrammerError> {
+        if let Some(prefix) = self.change_advertisements(event)? {
+            self.recompute_fib_entry(prefix)?;
+        }
+        Ok(())
+    }
+
+    /// Apply admission and advertisement changes in dispatch order. Return
+    /// the prefix to recompute, if any. The resolver's own Add and Del do
+    /// not close the replica adoption window.
+    fn change_advertisements(
+        &mut self,
+        event: RouteEvent,
+    ) -> Result<Option<IpPrefix>, ProgrammerError> {
         match event {
             RouteEvent::Add {
                 peer_id,
@@ -4107,7 +4250,19 @@ impl FibProgrammer {
                 origin_asn,
             } => {
                 self.session_event_seen |= is_session_peer(peer_id);
-                self.add_route(peer_id, prefix, nexthops, path_id, (local_pref, origin_asn))
+                if nexthops.is_empty() {
+                    return Ok(None);
+                }
+                let nexthops = self.admit_advertisement(prefix, peer_id, path_id, nexthops)?;
+                self.note_session_route(peer_id);
+                self.upsert_advertisement(
+                    peer_id,
+                    prefix,
+                    path_id,
+                    nexthops,
+                    (local_pref, origin_asn),
+                );
+                Ok(Some(prefix))
             }
             RouteEvent::Del {
                 peer_id,
@@ -4116,46 +4271,16 @@ impl FibProgrammer {
             } => {
                 self.session_event_seen |= is_session_peer(peer_id);
                 self.note_session_route(peer_id);
-                self.del_route(peer_id, prefix, path_id)
+                // A withdrawal can retire an omitted key. Only a replay can confirm it.
+                if self.replay == ReplayState::Missed {
+                    self.recovery.request();
+                }
+                Ok(self
+                    .remove_advertisement(peer_id, &prefix, path_id)
+                    .then_some(prefix))
             }
             _ => unreachable!("UPDATEs carry only Add and Del"),
         }
-    }
-
-    /// `attrs`: the announcement's LOCAL_PREF and origin AS.
-    fn add_route(
-        &mut self,
-        peer_id: PeerId,
-        prefix: IpPrefix,
-        nexthops: Vec<IpAddr>,
-        path_id: Option<u32>,
-        attrs: (Option<u32>, Option<u32>),
-    ) -> Result<(), ProgrammerError> {
-        if nexthops.is_empty() {
-            // Defensive. An empty announce should arrive as Del.
-            return Ok(());
-        }
-        let nexthops = self.admit_advertisement(prefix, peer_id, path_id, nexthops)?;
-        self.note_session_route(peer_id);
-        self.upsert_advertisement(peer_id, prefix, path_id, nexthops, attrs);
-        self.recompute_fib_entry(prefix)
-    }
-
-    fn del_route(
-        &mut self,
-        peer_id: PeerId,
-        prefix: IpPrefix,
-        path_id: Option<u32>,
-    ) -> Result<(), ProgrammerError> {
-        // A withdrawal can retire an omitted key. Only a replay can confirm it.
-        if self.replay == ReplayState::Missed {
-            self.recovery.request();
-        }
-        if !self.remove_advertisement(peer_id, &prefix, path_id) {
-            // Idempotent: nothing was advertised under this key.
-            return Ok(());
-        }
-        self.recompute_fib_entry(prefix)
     }
 
     // --- Resync, InitiationComplete and PeerDown walks ---
@@ -4464,8 +4589,9 @@ impl FibProgrammer {
             nexthops.dedup();
         }
         let slots = self.prefix_slots(&prefix);
-        let new_prefix = !self.holds_slot(&prefix);
         let record = self.lookup_mirror(&prefix);
+        let new_prefix =
+            record.is_none() && !self.undeleted[family_index(&prefix)].contains_key(&prefix);
         let paths = record.map_or(0, |r| r.advertisements.len());
         let previous = record.and_then(|r| r.advertisements.get(&(peer, path)));
         // Unchanged replay can reuse the exact allocation even if other
@@ -4718,7 +4844,7 @@ impl FibProgrammer {
     /// A recompute up to its FIB write (steps 1–4): the write it needs, or
     /// its outcome when it needs none (a teardown, an unchanged set, or a
     /// failed allocation). Nothing is committed to the mirror until
-    /// [`Self::recompute_finish`], so a seed can batch the writes of many
+    /// [`Self::recompute_finish`], so callers can batch the writes of many
     /// prefixes between the two.
     fn recompute_prepare(&mut self, prefix: IpPrefix) -> Prepared {
         // 1. The desired sorted, deduplicated NH set and the origin AS:
@@ -4805,21 +4931,26 @@ impl FibProgrammer {
 
         // 4. Allocate the new FibValue. Only the registered prefix of
         // the immutable list needs unwinding on a partial failure.
-        let mut nh_ids: Vec<NexthopId> = Vec::with_capacity(desired_nhs.len());
-        for (i, &ip) in desired_nhs.iter().enumerate() {
-            match self.register(ip) {
-                Ok(id) => nh_ids.push(id),
-                Err(e) => {
-                    for &done in &desired_nhs[..i] {
-                        let _ = self.unregister(done);
+        // The live batch path only needs one existing reference per
+        // write. Do not allocate a temporary ID list for each of them.
+        let new_fib_value = if let [ip] = desired_nhs.as_ref() {
+            match self.register(*ip) {
+                Ok(id) => FibValue::single(id),
+                Err(e) => return Prepared::Settled(Err(e)),
+            }
+        } else {
+            let mut nh_ids: Vec<NexthopId> = Vec::with_capacity(desired_nhs.len());
+            for (i, &ip) in desired_nhs.iter().enumerate() {
+                match self.register(ip) {
+                    Ok(id) => nh_ids.push(id),
+                    Err(e) => {
+                        for &done in &desired_nhs[..i] {
+                            let _ = self.unregister(done);
+                        }
+                        return Prepared::Settled(Err(e));
                     }
-                    return Prepared::Settled(Err(e));
                 }
             }
-        }
-        let new_fib_value = if nh_ids.len() == 1 {
-            FibValue::single(nh_ids[0])
-        } else {
             // Mode 5 (5-tuple), the default from FIB_CONFIG.
             // Per-group override is a future refinement.
             let hash_mode = 5;
@@ -4867,8 +4998,8 @@ impl FibProgrammer {
 
         // 6. Commit the swap in the mirror and reclaim prior
         // resources with the grace queue.
-        // Only one write per prefix can be pending (seed_chunk_inner
-        // flushes before a duplicate). Move the old list out on success.
+        // Both batch paths flush before a duplicate. Move the old list
+        // out only on success.
         let rec = self
             .lookup_mirror_mut(&prefix)
             .expect("record present after upsert");
@@ -5067,37 +5198,38 @@ impl FibProgrammer {
         result
     }
 
-    /// [`Self::write_fib_entry`] for many entries, in order, with one
-    /// `BPF_MAP_UPDATE_BATCH` per family where the kernel has it, and one
-    /// generation bump for all that landed: like the single write's, it
-    /// comes before any caller can reclaim what an entry replaced. One
-    /// outcome per entry, in `entries`' order.
-    fn write_fib_entries(
+    /// Live runs are single-family and in frame order. A seed may mix
+    /// families, so interleave the two sets of outcomes in seed order.
+    /// In either case, invalidate the cache once if any write landed,
+    /// before the caller can reclaim even the first entry's old IDs.
+    fn write_fib_entries<'a>(
         &mut self,
-        entries: &[(IpPrefix, FibValue)],
+        entries: impl ExactSizeIterator<Item = &'a FibWrite> + Clone,
     ) -> Vec<Result<(), ProgrammerError>> {
-        let mut at4 = Vec::new();
         let mut keys4 = Vec::new();
         let mut vals4 = Vec::new();
-        let mut at6 = Vec::new();
         let mut keys6 = Vec::new();
         let mut vals6 = Vec::new();
-        for (i, (prefix, value)) in entries.iter().enumerate() {
-            match prefix {
+        for w in entries.clone() {
+            match w.prefix {
                 IpPrefix::V4 { addr, prefix_len } => {
-                    at4.push(i);
-                    keys4.push(LpmKey::new(u32::from(*prefix_len), *addr));
-                    vals4.push(*value);
+                    if keys4.is_empty() {
+                        keys4.reserve_exact(entries.len());
+                        vals4.reserve_exact(entries.len());
+                    }
+                    keys4.push(LpmKey::new(prefix_len.into(), addr));
+                    vals4.push(w.value);
                 }
                 IpPrefix::V6 { addr, prefix_len } => {
-                    at6.push(i);
-                    keys6.push(LpmKey::new(u32::from(*prefix_len), *addr));
-                    vals6.push(*value);
+                    if keys6.is_empty() {
+                        keys6.reserve_exact(entries.len());
+                        vals6.reserve_exact(entries.len());
+                    }
+                    keys6.push(LpmKey::new(prefix_len.into(), addr));
+                    vals6.push(w.value);
                 }
             }
         }
-        let mut out: Vec<Option<Result<(), ProgrammerError>>> =
-            (0..entries.len()).map(|_| None).collect();
         let wrote4 = insert_all(
             &mut self.fib_v4,
             &mut self.batched_fib_writes,
@@ -5105,9 +5237,6 @@ impl FibProgrammer {
             &vals4,
             "FIB_V4",
         );
-        for (i, r) in at4.into_iter().zip(wrote4) {
-            out[i] = Some(r);
-        }
         let wrote6 = insert_all(
             &mut self.fib_v6,
             &mut self.batched_fib_writes,
@@ -5115,17 +5244,23 @@ impl FibProgrammer {
             &vals6,
             "FIB_V6",
         );
-        for (i, r) in at6.into_iter().zip(wrote6) {
-            out[i] = Some(r);
-        }
-        let out: Vec<Result<(), ProgrammerError>> = out
-            .into_iter()
-            .map(|r| r.expect("an outcome for every entry"))
-            .collect();
-        if out.iter().any(Result::is_ok) {
+        if wrote4.iter().chain(&wrote6).any(Result::is_ok) {
             self.bump_cache_generation();
         }
-        out
+        if wrote6.is_empty() {
+            return wrote4;
+        }
+        if wrote4.is_empty() {
+            return wrote6;
+        }
+        let mut results = [wrote4.into_iter(), wrote6.into_iter()];
+        entries
+            .map(|w| {
+                results[family_index(&w.prefix)]
+                    .next()
+                    .expect("one outcome per write")
+            })
+            .collect()
     }
 
     /// Remove `prefix` from the FIB trie.
@@ -5401,6 +5536,9 @@ fn peer_key_prefix((is_v4, addr, prefix_len): (bool, [u8; 16], u8)) -> IpPrefix 
         IpPrefix::V6 { addr, prefix_len }
     }
 }
+
+#[cfg(test)]
+mod live_writes;
 
 #[cfg(test)]
 mod tests {
