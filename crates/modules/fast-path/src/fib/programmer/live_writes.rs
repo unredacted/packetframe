@@ -380,8 +380,9 @@ async fn admission_and_recovery_stay_in_event_order() {
 #[test]
 #[ignore = "needs CAP_BPF"]
 fn partial_batch_retries_only_the_failed_prefix_at_eor() {
-    // Hold a kernel slot outside the mirror. The first insert fits,
-    // the next fails, and the last replaces an existing key.
+    // Hold a kernel slot outside the mirror. Only the first insert fits.
+    // Some kernels reject even replacements in a full trie, so withdraw
+    // before the reannouncement that must succeed after the failure.
     let (mut p, _) = with_capacity(3);
     let k = prefixes(false, 4);
     let sink = Arc::new(Sink::default());
@@ -392,11 +393,14 @@ fn partial_batch_retries_only_the_failed_prefix_at_eor() {
     p.set_cache_enabled(true);
     let before = p.cache_generation;
     sink.0.lock().unwrap().clear();
-    let results = dispatch(&mut p, vec![add(k[1], B), add(k[2], B), add(k[0], B)]);
+    let results = dispatch(
+        &mut p,
+        vec![add(k[1], B), add(k[2], B), del(k[0]), add(k[0], B)],
+    );
     assert!(
         matches!(
             results.as_slice(),
-            [Ok(()), Err(ProgrammerError::MapWrite(_)), Ok(())]
+            [Ok(()), Err(ProgrammerError::MapWrite(_)), Ok(()), Ok(())]
         ),
         "{results:?}"
     );
@@ -405,11 +409,11 @@ fn partial_batch_retries_only_the_failed_prefix_at_eor() {
     assert!(p.lookup_mirror(&k[2]).unwrap().nexthop_ips.is_empty());
     assert_eq!(
         *sink.0.lock().unwrap(),
-        vec![(k[1], vec![B]), (k[0], vec![B])]
+        vec![(k[1], vec![B]), (k[0], vec![]), (k[0], vec![B])]
     );
     assert_eq!(
         p.cache_cfg.as_ref().unwrap().get(&0, 0).unwrap().generation,
-        before + 1
+        before + 3 // partial batch, withdrawal, reannouncement
     );
     p.delete_fib_entry(&k[3]).unwrap();
     let (reply, mut rx) = oneshot::channel();
@@ -419,7 +423,7 @@ fn partial_batch_retries_only_the_failed_prefix_at_eor() {
     }
     rx.try_recv().unwrap().unwrap();
     assert!(p.recompute_owed.is_empty());
-    assert_eq!(sink.0.lock().unwrap().len(), 3);
+    assert_eq!(sink.0.lock().unwrap().len(), 4);
     assert_eq!(p.by_ip[&B].refcount, 4);
     assert_eq!(reader(&p)(k[2]), FibValue::single(b));
     assert_eq!(sink.0.lock().unwrap().last(), Some(&(k[2], vec![B])));
