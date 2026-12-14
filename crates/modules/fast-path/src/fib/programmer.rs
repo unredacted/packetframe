@@ -2260,9 +2260,14 @@ impl FibProgrammer {
         let mut events_open = true;
         let mut commands_open = true;
 
+        // A singleton goes through select once per prefix. Reuse the
+        // shutdown waiter instead of registering it again on every command.
+        let cancelled = self.shutdown.clone().cancelled_owned();
+        tokio::pin!(cancelled);
+
         loop {
             tokio::select! {
-                _ = self.shutdown.cancelled() => {
+                _ = &mut cancelled => {
                     info!("FibProgrammer shutdown requested");
                     self.settle_walk_for_shutdown();
                     return;
@@ -4785,17 +4790,20 @@ impl FibProgrammer {
     /// Failure owes it, whichever caller asked: no producer can retry by
     /// repeating what it did (see [`Self::recompute_owed`]).
     fn recompute_fib_entry(&mut self, prefix: IpPrefix) -> Result<(), ProgrammerError> {
-        let held = self.holds_slot(&prefix);
+        // No admission can intervene during a scalar recompute. Only a
+        // missed replay needs to know whether we freed a prefix slot.
+        let check_release = self.replay == ReplayState::Missed && self.holds_slot(&prefix);
         let outcome = self.recompute_fib_entry_inner(prefix);
-        self.recompute_done(prefix, held, outcome)
+        self.recompute_done(prefix, check_release, outcome)
     }
 
-    /// What every recompute ends with, however its FIB write went out:
-    /// `held` is whether `prefix` held a slot before it began.
+    /// Record repair debt and check for a released slot when a replay
+    /// could recover a refused route. An admitted batch can defer the
+    /// replay check until commit because every prefix already holds a slot.
     fn recompute_done(
         &mut self,
         prefix: IpPrefix,
-        held: bool,
+        check_release: bool,
         outcome: Result<(), ProgrammerError>,
     ) -> Result<(), ProgrammerError> {
         if outcome.is_ok() {
@@ -4803,7 +4811,7 @@ impl FibProgrammer {
         } else {
             self.recompute_owed.insert(prefix);
         }
-        if held && !self.holds_slot(&prefix) && self.replay == ReplayState::Missed {
+        if check_release && self.replay == ReplayState::Missed && !self.holds_slot(&prefix) {
             // A freed slot may admit what was refused, and only a replay
             // sends that again. This includes a GC retrying an undeleted
             // withdrawal, which removes no advertisement.

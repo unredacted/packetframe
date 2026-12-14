@@ -251,6 +251,72 @@ async fn measure_live_fib() {
     replay(false, count / 2).await;
 }
 
+/// Round-trip time of one accepted event, including construction and
+/// the actor reply. Keep readback and percentile calculation untimed.
+#[tokio::test]
+#[ignore = "measurement with CAP_BPF, run with --ignored --nocapture"]
+async fn measure_single_update() {
+    if std::env::var_os("PACKETFRAME_BENCH_SKIP").is_some() {
+        return;
+    }
+    let count = if std::env::var_os("PACKETFRAME_BENCH_QUICK").is_some() {
+        256
+    } else {
+        32_768
+    };
+    for v6 in [false, true] {
+        let (mut p, h) = programmer();
+        p.set_bgp_peer(PEER);
+        let read = reader(&p);
+        let stop = p.shutdown.clone();
+        let worker = tokio::spawn(p.run());
+        let keys = prefixes(v6, count);
+        let owed = AtomicBool::new(false);
+        let a = IpAddr::from([192, 0, 2, 1]);
+        let b = IpAddr::from([192, 0, 2, 2]);
+        let mut times = Vec::with_capacity(count);
+        for (stage, ip) in [
+            ("insert", Some(a)),
+            ("replace", Some(b)),
+            ("confirm", Some(b)),
+            ("cached", Some(a)),
+            ("withdraw", None),
+        ] {
+            h.set_cache_enabled_nowait(stage == "cached");
+            h.mirror_counts().await.unwrap(); // Fence the toggle before timing.
+            times.clear();
+            for &key in &keys {
+                let start = Instant::now();
+                let event = ip.map_or_else(|| del(key), |nh| add(key, nh));
+                h.apply_update(std::iter::once(event), &owed, PEER).await;
+                times.push(start.elapsed().as_nanos() as u64);
+            }
+            let expected = ip.map_or(0, |_| count);
+            assert_eq!(h.session_route_counts().await.unwrap().total(), expected);
+            if let Some(ip) = ip {
+                let value = FibValue::single(h.register_nexthop(ip).await.unwrap());
+                for &key in &keys {
+                    assert_eq!(read(key), value);
+                }
+                h.unregister_nexthop(ip).await.unwrap();
+            } else {
+                assert!(!h.has_session_routes().await.unwrap());
+            }
+            times.sort_unstable();
+            eprintln!(
+                "single {} {stage} {} {} {} {}",
+                if v6 { 6 } else { 4 },
+                times[count / 2],
+                times[count * 95 / 100],
+                times[count * 99 / 100],
+                times.iter().sum::<u64>() / count as u64
+            );
+        }
+        stop.cancel();
+        worker.await.unwrap();
+    }
+}
+
 fn dispatch(p: &mut FibProgrammer, events: Vec<RouteEvent>) -> Vec<Result<(), ProgrammerError>> {
     let count = events.len();
     let (reply, mut rx) = oneshot::channel();
@@ -456,6 +522,39 @@ fn failed_run_does_not_publish_or_hold_the_last_nexthop_slot() {
     assert_eq!(p.cache_generation, before);
     assert!(p.reclaim_queue.is_empty());
     assert_eq!(p.recompute_owed.len(), 3);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn only_a_freed_slot_requests_replay_during_repair() {
+    let (mut p, _) = with_capacity(3);
+    p.route_budgets[0].limit = 2;
+    let k = prefixes(false, 4);
+    let a = p.register(A).unwrap();
+    p.write_fib_entry(&k[0], FibValue::single(a)).unwrap();
+    p.undeleted[0].insert(k[0], (FibValue::single(a), Arc::from([A])));
+    p.recompute_owed.insert(k[0]);
+    p.apply_change(add(k[1], A)).unwrap();
+    assert!(matches!(
+        p.apply_change(add(k[2], A)),
+        Err(ProgrammerError::Admission(_))
+    ));
+    p.recovery.clear_deadline();
+
+    // No slot to release, a confirmation, then a replacement.
+    p.recompute_fib_entry(k[2]).unwrap();
+    p.apply_change(add(k[1], A)).unwrap();
+    p.apply_change(add(k[1], B)).unwrap();
+    assert!(p.recovery.deadline().is_none());
+
+    // GC has no advertisement to withdraw here. Finishing the failed
+    // delete must still make the programmer request the missed routes.
+    let mut error = None;
+    assert_eq!(p.gc_prefix(k[0], &mut error), (0, 0));
+    assert!(error.is_none());
+    assert!(p.recompute_owed.is_empty());
+    assert_eq!(p.prefix_slots(&k[0]), 1);
+    assert!(p.recovery.deadline().is_some());
 }
 
 #[test]
