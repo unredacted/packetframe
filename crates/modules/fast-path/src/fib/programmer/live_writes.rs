@@ -410,6 +410,54 @@ fn ordered_commits_across_barriers() {
     }
 }
 
+#[test]
+#[ignore = "needs CAP_BPF"]
+fn duplicate_at_the_end_of_a_full_batch_sees_the_first_replacement() {
+    let (mut p, _) = programmer();
+    let a = p.register(A).unwrap();
+    let b = p.register(B).unwrap();
+    let read = reader(&p);
+    for v6 in [false, true] {
+        let keys = prefixes(v6, UPDATE_BATCH);
+        let initial = keys.iter().map(|&k| add(k, A)).collect();
+        assert!(dispatch(&mut p, initial).iter().all(Result::is_ok));
+
+        // A pending B must land before the duplicate reverts to A.
+        // Otherwise A looks unchanged and B remains installed.
+        let mut events: Vec<_> = keys[..UPDATE_BATCH - 1]
+            .iter()
+            .map(|&k| add(k, B))
+            .collect();
+        events.push(add(keys[0], A));
+        let before = p.cache_generation;
+        let earliest = Instant::now() + DEFAULT_ROUTE_GRACE;
+        let start = p.reclaim_queue.len();
+        assert!(dispatch(&mut p, events).iter().all(Result::is_ok));
+        assert_eq!(p.reclaim_queue.len() - start, UPDATE_BATCH);
+        let release_at = p.reclaim_queue[start].release_at;
+        assert!(release_at >= earliest);
+        if p.batched_fib_writes {
+            assert_eq!(p.cache_generation - before, 2);
+            // Only the final, repeated prefix needs a second write run.
+            for pending in p.reclaim_queue.range(start..start + UPDATE_BATCH - 1) {
+                assert_eq!(pending.release_at, release_at);
+            }
+            assert!(p.reclaim_queue.back().unwrap().release_at >= release_at);
+        }
+        for (i, &k) in keys.iter().enumerate() {
+            let expected = if i == 0 || i == UPDATE_BATCH - 1 {
+                a
+            } else {
+                b
+            };
+            let installed = read(k);
+            assert_eq!(installed, FibValue::single(expected));
+            assert_eq!(p.lookup_mirror(&k).unwrap().fib_value, installed);
+        }
+        assert!(p.recompute_owed.is_empty());
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs CAP_BPF"]
 async fn admission_and_recovery_stay_in_event_order() {

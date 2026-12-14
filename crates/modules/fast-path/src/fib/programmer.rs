@@ -2573,7 +2573,7 @@ impl FibProgrammer {
             if r.writes_fib {
                 let (w, held) = writes.next().expect("one write per route that queued one");
                 let wrote = wrote.next().expect("one outcome per write");
-                let outcome = self.recompute_finish(w, wrote);
+                let outcome = self.recompute_finish(w, wrote, Instant::now());
                 if let Err(e) = self.recompute_done(r.prefix, held, outcome) {
                     error.get_or_insert(e);
                 }
@@ -4104,7 +4104,11 @@ impl FibProgrammer {
     /// nexthop could release an ID on failure, and a reannouncement
     /// clearing an undeleted entry can change the next admission.
     /// Both must finish before we start the next event.
-    fn batchable_add(&self, event: &RouteEvent) -> Option<IpPrefix> {
+    fn batchable_add(
+        &self,
+        event: &RouteEvent,
+        previous: Option<&FibWrite>,
+    ) -> Option<(IpPrefix, bool)> {
         let RouteEvent::Add {
             prefix,
             peer_id,
@@ -4119,10 +4123,14 @@ impl FibProgrammer {
             return None;
         };
         let family = family_index(prefix);
-        if !self.batched_fib_writes
-            || !self.by_ip.contains_key(ip)
-            || self.undeleted[family].contains_key(prefix)
-        {
+        if !self.batched_fib_writes || self.undeleted[family].contains_key(prefix) {
+            return None;
+        }
+        // Adjacent prefixes often share a nexthop. A pending write
+        // already holds an extra reference, so the same IP is registered.
+        // Each write still acquires and unwinds its own reference.
+        let same_hop = previous.is_some_and(|w| w.allocated_ips.as_ref() == nexthops);
+        if !same_hop && !self.by_ip.contains_key(ip) {
             return None;
         }
         // LPM ignores host bits. Only canonical addresses make equality
@@ -4144,13 +4152,19 @@ impl FibProgrammer {
         // A competing path can allocate an ECMP group or select a
         // different nexthop. Leave it and admission boundaries serial.
         let budget = &self.route_budgets[family];
-        let independent = match self.lookup_mirror(prefix) {
-            Some(r) => {
-                r.advertisements.len() == 1 && r.advertisements.get(&(*peer_id, *path_id)).is_some()
+        let maybe_pending = match self.lookup_mirror(prefix) {
+            Some(r) if r.advertisements.len() == 1 => {
+                let prior = r.advertisements.get(&(*peer_id, *path_id))?;
+                // Preparation only queues a changed list. The installed list
+                // stays in the mirror until commit, so a shared allocation
+                // rules out a pending write. Distinct allocations alone do
+                // not prove one (e.g. a failed write).
+                !Arc::ptr_eq(&prior.nexthops, &r.nexthop_ips)
             }
-            None => self.prefix_slots(prefix) < budget.limit && budget.has_advert_space(),
+            None if self.prefix_slots(prefix) < budget.limit && budget.has_advert_space() => false,
+            _ => return None,
         };
-        independent.then_some(*prefix)
+        Some((*prefix, maybe_pending))
     }
 
     /// No waiting for more events. Only adjacent independent writes in
@@ -4163,7 +4177,7 @@ impl FibProgrammer {
         let mut results = Vec::with_capacity(count);
         let mut writes: Vec<FibWrite> = Vec::new();
         for event in batch.events {
-            let Some(prefix) = self.batchable_add(&event) else {
+            let Some((prefix, maybe_pending)) = self.batchable_add(&event, writes.last()) else {
                 self.flush_live_writes(&mut writes, &mut results);
                 results.push(self.apply_change(event));
                 continue;
@@ -4171,7 +4185,7 @@ impl FibProgrammer {
             if writes
                 .first()
                 .is_some_and(|w| family_index(&w.prefix) != family_index(&prefix))
-                || writes.iter().any(|w| w.prefix == prefix)
+                || (maybe_pending && writes.iter().any(|w| w.prefix == prefix))
             {
                 self.flush_live_writes(&mut writes, &mut results);
             }
@@ -4209,12 +4223,16 @@ impl FibProgrammer {
             1 => {
                 let w = writes.pop().unwrap();
                 let wrote = self.write_fib_entry(&w.prefix, w.value);
-                results.push(self.finish_live_write(w, wrote));
+                results.push(self.finish_live_write(w, wrote, Instant::now()));
             }
             _ => {
                 let outcomes = self.write_fib_entries(writes.iter());
+                // Every successful replacement is already in the kernel.
+                // Start grace once, after the last write and its generation
+                // bump. Failed writes keep their installed references.
+                let retired_at = Instant::now();
                 for (w, wrote) in writes.drain(..).zip(outcomes) {
-                    results.push(self.finish_live_write(w, wrote));
+                    results.push(self.finish_live_write(w, wrote, retired_at));
                 }
             }
         }
@@ -4224,9 +4242,10 @@ impl FibProgrammer {
         &mut self,
         w: FibWrite,
         wrote: Result<(), ProgrammerError>,
+        retired_at: Instant,
     ) -> Result<(), ProgrammerError> {
         let prefix = w.prefix;
-        let outcome = self.recompute_finish(w, wrote);
+        let outcome = self.recompute_finish(w, wrote, retired_at);
         // Every admitted Add holds a mirror slot before recompute.
         self.recompute_done(prefix, true, outcome)
     }
@@ -4844,7 +4863,7 @@ impl FibProgrammer {
             Prepared::Settled(outcome) => outcome,
             Prepared::Write(w) => {
                 let wrote = self.write_fib_entry(&w.prefix, w.value);
-                self.recompute_finish(w, wrote)
+                self.recompute_finish(w, wrote, Instant::now())
             }
         }
     }
@@ -4916,7 +4935,7 @@ impl FibProgrammer {
             // of closing it, so the deferral is unconditional rather
             // than cache-gated — one lifecycle, strictly safer.
             let (fib_value, nexthop_ips) = installed;
-            self.reclaim_prior(fib_value, nexthop_ips);
+            self.reclaim_prior(fib_value, nexthop_ips, Instant::now());
             // The only place a prefix leaves the mirror — `desired`
             // empty covers an explicit Withdraw, the last advertisement
             // going away, and PeerDown, because all three arrive here by
@@ -4986,6 +5005,7 @@ impl FibProgrammer {
         &mut self,
         w: FibWrite,
         wrote: Result<(), ProgrammerError>,
+        retired_at: Instant,
     ) -> Result<(), ProgrammerError> {
         let FibWrite {
             prefix,
@@ -5013,13 +5033,13 @@ impl FibProgrammer {
             .expect("record present after upsert");
         let prior_fib = std::mem::replace(&mut rec.fib_value, new_fib_value);
         let prior_nh_ips = std::mem::replace(&mut rec.nexthop_ips, allocated_ips);
-        self.reclaim_prior(prior_fib, prior_nh_ips);
+        self.reclaim_prior(prior_fib, prior_nh_ips, retired_at);
         // The write replaced an entry whose delete had failed: the IDs it
         // pinned are unreferenced now, and its slot is this record's.
         if let Some((fib_value, nexthop_ips)) =
             self.undeleted[family_index(&prefix)].remove(&prefix)
         {
-            self.reclaim_prior(fib_value, nexthop_ips);
+            self.reclaim_prior(fib_value, nexthop_ips, retired_at);
         }
         // After the mirror commit, never before. The second tier is told
         // what this one *installed*, so the announcement has to follow
@@ -5075,8 +5095,8 @@ impl FibProgrammer {
     /// Reclaim the prior FibValue and NH set after a FIB-entry
     /// in-place rewrite. Routes through the grace queue so
     /// concurrent XDP reads can finish dereferencing the old IDs.
-    fn reclaim_prior(&mut self, prior_fib: FibValue, prior_nh_ips: Nexthops) {
-        let release_at = Instant::now() + DEFAULT_ROUTE_GRACE;
+    fn reclaim_prior(&mut self, prior_fib: FibValue, prior_nh_ips: Nexthops, retired_at: Instant) {
+        let release_at = retired_at + DEFAULT_ROUTE_GRACE;
         if prior_fib.kind == FIB_KIND_ECMP {
             self.reclaim_queue.push_back(PendingReclaim {
                 release_at,
