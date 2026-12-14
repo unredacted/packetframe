@@ -629,10 +629,6 @@ impl<S: SampleSource, P: Ports, T: Transport, V: VppDir> Worker<S, P, T, V> {
         let Some(flows) = &mut self.flows else {
             return 0;
         };
-        let privacy = Privacy {
-            local: &local,
-            asn: self.asn.as_deref(),
-        };
         let mut pending = flows.cache.pending();
         if !pending.is_empty() {
             let n = pending.len();
@@ -645,8 +641,10 @@ impl<S: SampleSource, P: Ports, T: Transport, V: VppDir> Worker<S, P, T, V> {
             if left == 0 {
                 break;
             }
-            let items = flows.cache.take(domain, left);
+            let mut items = flows.cache.take(domain, left);
             left -= items.len();
+            let privacy =
+                Privacy::for_batch(&local, self.asn.as_deref(), &mut items, flows.outs.len());
             for out in &mut flows.outs {
                 let mut messages = Vec::new();
                 out.encode(
@@ -2013,6 +2011,106 @@ mod tests {
                     "origins={origins} profiles={count} ms={ms:.4} wire={:016x}",
                     hash.finish()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_ipfix_profiles_send_the_same_bytes_as_independent_workers() {
+        use std::net::Ipv6Addr;
+        use CollectorProfile::{AsOnly, Full, NoRemote, Truncate};
+
+        let v4 = |addr, prefix_len| IpPrefix::V4 { addr, prefix_len };
+        let v6 = |addr: &str, prefix_len| IpPrefix::V6 {
+            addr: addr.parse::<Ipv6Addr>().unwrap().octets(),
+            prefix_len,
+        };
+        let local = vec![v4([192, 0, 2, 0], 24), v6("2001:db8:1::", 48)];
+        let table = Arc::new(AsnTable::new());
+        // Unknown hosts override their cover. The remote hosts match
+        // only before truncation, and the other remote addresses miss.
+        table.set(local[0], Some(64500));
+        table.set(local[1], Some(64501));
+        table.set(v4([192, 0, 2, 2], 32), None);
+        table.set(v6("2001:db8:1::2", 128), None);
+        table.set(v4([198, 51, 100, 9], 32), Some(64502));
+        table.set(v6("2001:db8:2::9", 128), Some(64503));
+        let pairs = [
+            ("192.0.2.1", "192.0.2.2"),
+            ("192.0.2.1", "198.51.100.9"),
+            ("198.51.100.9", "192.0.2.1"),
+            ("198.51.100.9", "203.0.113.7"),
+            ("2001:db8:1::1", "2001:db8:1::2"),
+            ("2001:db8:1::1", "2001:db8:2::9"),
+            ("2001:db8:2::9", "2001:db8:1::1"),
+            ("2001:db8:2::9", "2001:db8:3::7"),
+        ];
+        let at = Now {
+            ms: 0,
+            wall_ms: 1000,
+        };
+        let capture = |profiles: &[CollectorProfile], origins: bool| {
+            let mut r = rig(1000);
+            let mut cfg = ipfix_config(profiles);
+            cfg.local = local.clone();
+            r.w.apply(r.t0, cfg).unwrap();
+            r.w.asn = origins.then(|| table.clone());
+            let cache = &mut r.w.flows.as_mut().unwrap().cache;
+            let domains = [Domain::FastPath, Domain::Vpp, Domain::Kernel];
+            for (generation, rate) in [(1, 1000), (2, 500)] {
+                let samples = pairs.map(|(src, dst)| Sampled {
+                    packet: flows::Packet {
+                        src: src.parse().unwrap(),
+                        dst: dst.parse().unwrap(),
+                        protocol: 6,
+                        src_port: 40000,
+                        dst_port: 443,
+                        ip_len: 986,
+                    },
+                    generation,
+                    rate,
+                    input_if: 3,
+                    output_if: 5,
+                    at,
+                });
+                for domain in domains {
+                    cache.ingest(domain, &samples);
+                }
+            }
+            cache.drain();
+            // Split a domain across a bounded tick and a shutdown send.
+            r.w.send_flows(r.t0, at, 5, None);
+            assert!(r.w.flows.as_ref().unwrap().cache.queued() > 0);
+            let deadline = Instant::now() + STOP_FLUSH_WITHIN;
+            assert_eq!(r.w.send_flows(r.t0, at, 100, Some(deadline)), 0);
+            let flows = r.w.flows.as_ref().unwrap();
+            assert_eq!(flows.cache.queued(), 0);
+            for out in &flows.outs {
+                assert_eq!(out.records, (pairs.len() * domains.len() * 2) as u64);
+                assert_eq!(out.announcements, (domains.len() * 2) as u64);
+            }
+            let sent = r.net.sent.take();
+            r.w.collectors
+                .iter()
+                .map(|c| {
+                    assert!(c.datagrams > 0);
+                    sent.iter()
+                        .filter(|(to, _)| *to == c.cfg.addr)
+                        .map(|(_, d)| d.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Two full collectors must also share one sequence space.
+        let profiles = [Full, Truncate, NoRemote, AsOnly, Full];
+        let resolved = capture(&profiles, true);
+        let absent = capture(&profiles, false);
+        for (i, profile) in profiles.into_iter().enumerate() {
+            assert_ne!(resolved[i], absent[i], "{profile:?} must carry origins");
+            for (origins, together) in [(true, &resolved), (false, &absent)] {
+                let alone = capture(&[profile], origins);
+                assert_eq!(together[i], alone[0], "{profile:?}, origins={origins}");
             }
         }
     }
