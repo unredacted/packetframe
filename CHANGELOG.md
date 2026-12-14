@@ -45,6 +45,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **flow-export**
 
+- IPFIX spends less time looking up origin ASes for IPv6 flows, especially when routes use few prefix lengths. No configuration change is needed. [#508](https://github.com/unredacted/packetframe/pull/508)
 - IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
 
 **neigh-snoop**
