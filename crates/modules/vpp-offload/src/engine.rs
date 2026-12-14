@@ -34,6 +34,9 @@
 //! the ledger's four-valued state exists precisely so the
 //! not-yet-acknowledged case has somewhere honest to live.
 
+mod seen;
+
+use seen::SeenPrefixes;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -48,7 +51,9 @@ use crate::fib_sync::{
     PortIndex, ResolvedPath, DEFAULT_WINDOW,
 };
 use crate::fib_sync::{from_prefix, to_address};
-use crate::sink::{Capacity, NexthopMap, PathSetId, PendingMap, RouteLedger, SinkCounts};
+use crate::sink::{
+    Capacity, NexthopMap, PathSetId, PendingMap, PrefixKey, RouteLedger, SinkCounts,
+};
 use crate::status::PortLink;
 use crate::verify::{verify_paths, VerifyOutcome, DEFAULT_SAMPLE};
 use crate::vpp_api::generated::{
@@ -733,7 +738,7 @@ pub struct ResyncWalk {
     plan: ResyncPlan,
     /// The source's prefixes this walk has visited, so the ledger half can
     /// withdraw everything else. Absent only on a pristine immediate load.
-    seen: Option<HashSet<IpPrefix>>,
+    seen: Option<SeenPrefixes>,
     ops: WalkOps,
     /// What the walk rebuilds of the engine's own view, kept here between
     /// slices and swapped in while one runs ([`Rebuilt`]).
@@ -763,7 +768,7 @@ enum WalkStage {
     Source(Option<IpPrefix>),
     /// In the ledger, after this prefix (from its first when `None`),
     /// withdrawing what the source did not hold.
-    Ledger(Option<IpPrefix>),
+    Ledger(Option<PrefixKey>),
 }
 
 /// The engine state a resync walk rebuilds from scratch rather than
@@ -5319,7 +5324,7 @@ impl ConvergenceEngine {
         let walk = ResyncWalk {
             stage: WalkStage::Source(None),
             plan: ResyncPlan::default(),
-            seen: (!pristine).then(|| HashSet::with_capacity(1 << 20)),
+            seen: (!pristine).then(|| SeenPrefixes::new(src.route_count())),
             ops,
             // Rebuilt from this walk, so a prefix the mirror dropped while
             // we were not looking leaves the count too.
@@ -5377,23 +5382,24 @@ impl ConvergenceEngine {
                     };
                 }
                 WalkStage::Ledger(after) => {
-                    let Some(seen) = &walk.seen else {
+                    let Some(seen) = &mut walk.seen else {
                         break true;
                     };
-                    let prefixes = self.ledger.known_prefixes_after(after, left);
-                    left -= prefixes.len();
-                    for prefix in &prefixes {
-                        if !seen.contains(prefix) {
-                            walk.ops.put(&mut self.pending, WalkOp::Withdraw(*prefix));
+                    let mut last = after;
+                    for key in self.ledger.known_keys_after(after, left) {
+                        left -= 1;
+                        last = Some(key);
+                        if !seen.contains(&key) {
+                            let prefix = key.into();
+                            walk.ops.put(&mut self.pending, WalkOp::Withdraw(prefix));
                             walk.plan.withdrawals += 1;
-                            walk.plan.family_mut(prefix).withdrawals += 1;
+                            walk.plan.family_mut(&prefix).withdrawals += 1;
                         }
                     }
-                    // Fewer than asked for: the ledger is exhausted.
-                    match prefixes.last() {
-                        Some(last) if left == 0 => walk.stage = WalkStage::Ledger(Some(*last)),
-                        _ => break true,
+                    if left > 0 {
+                        break true;
                     }
+                    walk.stage = WalkStage::Ledger(last);
                 }
             }
         };
@@ -5461,10 +5467,10 @@ impl ConvergenceEngine {
         // VPP never received them, and a withdrawal for a route that was
         // never installed is a wasted round trip inside the convergence
         // budget.
-        if let Some(seen) = seen {
+        if let Some(mut seen) = seen {
             let ledger = &self.ledger;
             self.pending
-                .retain(|p| seen.contains(p) || ledger.state_of(*p).is_some());
+                .retain_keys(|key| seen.contains(key) || ledger.contains_key(key));
         }
 
         // Anything parked at the high-water mark gets another chance:
@@ -5543,7 +5549,7 @@ impl ConvergenceEngine {
             return;
         };
         if let Some(seen) = seen {
-            seen.insert(prefix);
+            seen.insert(prefix.into());
         }
         // Unchanged: VPP holds this prefix through exactly the paths
         // it resolves to now, so re-sending it would replace a route
@@ -6400,6 +6406,9 @@ fn next_seed(prev: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod resync;
+    mod resync_bench;
+
     use super::*;
     use std::net::Ipv4Addr;
 
