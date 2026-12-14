@@ -37,6 +37,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use packetframe_common::fib::IpPrefix;
@@ -1395,8 +1396,9 @@ const UNKNOWN_PATHS: PathSetId = PathSetId::MAX;
 /// with the ledger when the process it describes dies.
 #[derive(Debug, Default)]
 struct PathSets {
-    sets: Vec<Box<[PathKey]>>,
-    index: std::collections::HashMap<Box<[PathKey]>, PathSetId>,
+    // Both directions share the paths, including any label stacks.
+    sets: Vec<Arc<[PathKey]>>,
+    index: std::collections::HashMap<Arc<[PathKey]>, PathSetId>,
 }
 
 impl PathSets {
@@ -1412,9 +1414,9 @@ impl PathSets {
         if id == UNKNOWN_PATHS {
             return UNKNOWN_PATHS;
         }
-        let boxed: Box<[PathKey]> = paths.into();
-        self.sets.push(boxed.clone());
-        self.index.insert(boxed, id);
+        let set: Arc<[PathKey]> = paths.into();
+        self.sets.push(Arc::clone(&set));
+        self.index.insert(set, id);
         id
     }
 
@@ -3041,6 +3043,27 @@ mod tests {
             canonical_paths(vec![y.clone(), x.clone(), y.clone()]),
             canonical_paths(vec![x, y])
         );
+    }
+
+    #[test]
+    fn both_path_indexes_share_the_complete_canonical_set() {
+        let mut led = RouteLedger::new(Capacity::new(100));
+        let mut x = pk(1, 3);
+        x.labels.push((42, 64, 1, 0));
+        let y = pk(2, 4);
+        let paths = canonical_paths(vec![y.clone(), x.clone(), y.clone()]);
+        let id = led.intern_paths(&paths);
+        let (key, &found) = led.paths.index.get_key_value(&paths[..]).unwrap();
+        assert_eq!(found, id);
+        assert!(Arc::ptr_eq(key, &led.paths.sets[id as usize]));
+
+        x.labels[0].0 += 1;
+        let changed = canonical_paths(vec![x, y]);
+        assert_eq!(led.find_paths(&changed), None);
+        assert_ne!(led.intern_paths(&changed), id);
+        assert_eq!(led.intern_paths(&paths), id);
+        assert_eq!(led.paths_of(id), Some(paths.as_slice()));
+        assert_eq!(led.paths_of(UNKNOWN_PATHS), None);
     }
 
     fn v6p(i: u8) -> IpPrefix {
