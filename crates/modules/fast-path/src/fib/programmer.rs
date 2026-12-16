@@ -73,8 +73,8 @@ use crate::fib::local_nexthops::{
 use crate::fib::netlink_neigh::NeighborResolveHandle;
 use crate::fib::resolve_watch::{self, ifname, Budget, Cause, Episode, Report};
 use crate::fib::route_ledger::{
-    AdvertRef, LedgerAdvert, LedgerCounts, LedgerEncoder, LedgerMeta, RouteLedger, SeedCursor,
-    SeedReport, SharedLedgerStatus, StartReport,
+    AdvertRef, LedgerAdvert, LedgerCounts, LedgerMeta, RouteLedger, SeedCursor, SeedReport,
+    SharedLedgerStatus, SnapshotEncoder, StartReport,
 };
 use crate::fib::types::{
     EcmpGroup, FibCacheCfg, FibValue, NexthopEntry, ECMP_NH_UNUSED, FIB_KIND_ECMP, MAX_ECMP_PATHS,
@@ -2883,9 +2883,8 @@ impl FibProgrammer {
 
     /// The mirror's route-source advertisements as a ledger record.
     ///
-    /// Two passes over the mirror: the first interns peers and nexthops
-    /// and counts, so the header is written once and exactly; the second
-    /// writes the routes straight out of the mirror without copying them.
+    /// Intern peers and nexthops in first-use order while writing the
+    /// routes. Only then do we know the header and oldest confirmation.
     /// The neighbour resolver's `local_arp` advertisements are left out —
     /// it re-injects them at every start from the live kernel.
     fn encode_ledger(
@@ -2899,40 +2898,49 @@ impl FibProgrammer {
             );
         }
         let started = Instant::now();
-        let session = |p: &PeerId, a: &Advertisement| is_session_peer(*p) && !a.nexthops.is_empty();
-        let mut peers: Vec<PeerId> = Vec::new();
-        let mut peer_set: HashSet<PeerId> = HashSet::new();
-        let mut nexthops: Vec<IpAddr> = Vec::new();
-        let mut nh_set: HashSet<IpAddr> = HashSet::new();
+        let [v4, v6] = &self.route_budgets;
+        let mut enc = SnapshotEncoder::new(
+            self.routes_v4.len().min(v4.session_adverts),
+            self.routes_v6.len().min(v6.session_adverts),
+            v4.session_adverts + v6.session_adverts,
+        );
         let mut counts = LedgerCounts::default();
         let mut any_unseen = false;
-        let mut tally = |recs: &mut dyn Iterator<Item = &RouteRecord>,
-                         fam: &mut super::route_ledger::FamilyCounts| {
-            for rec in recs {
-                let mut n = 0u32;
-                for ((peer, _), adv) in rec.advertisements.iter() {
-                    if !session(peer, adv) {
-                        continue;
-                    }
-                    n += 1;
-                    any_unseen |= !adv.seen_this_session;
-                    if peer_set.insert(*peer) {
-                        peers.push(*peer);
-                    }
-                    for nh in adv.nexthops.iter() {
-                        if nh_set.insert(*nh) {
-                            nexthops.push(*nh);
-                        }
-                    }
+        let mut scratch = Vec::new();
+        let v4 = self
+            .routes_v4
+            .iter()
+            .map(|(&(addr, prefix_len), rec)| (IpPrefix::V4 { addr, prefix_len }, rec));
+        let v6 = self
+            .routes_v6
+            .iter()
+            .map(|(&(addr, prefix_len), rec)| (IpPrefix::V6 { addr, prefix_len }, rec));
+        for (prefix, rec) in v4.chain(v6) {
+            // Count eligible mirror entries independently of what the
+            // encoder writes, even on a prefix shared with local ARP.
+            let family = match prefix {
+                IpPrefix::V4 { .. } => &mut counts.v4,
+                IpPrefix::V6 { .. } => &mut counts.v6,
+            };
+            scratch.clear();
+            for ((peer, path_id), adv) in rec.advertisements.iter() {
+                if !is_session_peer(*peer) || adv.nexthops.is_empty() {
+                    continue;
                 }
-                if n > 0 {
-                    fam.prefixes += 1;
-                    fam.advertisements += n;
-                }
+                family.advertisements += 1;
+                any_unseen |= !adv.seen_this_session;
+                scratch.push(AdvertRef {
+                    peer: *peer,
+                    path_id: *path_id,
+                    local_pref: adv.local_pref,
+                    nexthops: &adv.nexthops,
+                });
             }
-        };
-        tally(&mut self.routes_v4.values(), &mut counts.v4);
-        tally(&mut self.routes_v6.values(), &mut counts.v6);
+            if !scratch.is_empty() {
+                family.prefixes += 1;
+                enc.route(prefix, &scratch)?;
+            }
+        }
         if counts.prefixes() == 0 {
             return Err("the route mirror holds no route-source advertisements".into());
         }
@@ -2968,55 +2976,7 @@ impl FibProgrammer {
             attested_for,
             identity,
         };
-        let mut enc = LedgerEncoder::new(&meta, counts, &peers, &nexthops);
-        let mut scratch: Vec<AdvertRef<'_>> = Vec::new();
-        for ((addr, prefix_len), rec) in &self.routes_v4 {
-            scratch.clear();
-            scratch.extend(
-                rec.advertisements
-                    .iter()
-                    .filter(|((p, _), a)| session(p, a))
-                    .map(|((peer, path_id), a)| AdvertRef {
-                        peer: *peer,
-                        path_id: *path_id,
-                        local_pref: a.local_pref,
-                        nexthops: &a.nexthops,
-                    }),
-            );
-            if !scratch.is_empty() {
-                enc.route(
-                    IpPrefix::V4 {
-                        addr: *addr,
-                        prefix_len: *prefix_len,
-                    },
-                    &scratch,
-                )?;
-            }
-        }
-        for ((addr, prefix_len), rec) in &self.routes_v6 {
-            scratch.clear();
-            scratch.extend(
-                rec.advertisements
-                    .iter()
-                    .filter(|((p, _), a)| session(p, a))
-                    .map(|((peer, path_id), a)| AdvertRef {
-                        peer: *peer,
-                        path_id: *path_id,
-                        local_pref: a.local_pref,
-                        nexthops: &a.nexthops,
-                    }),
-            );
-            if !scratch.is_empty() {
-                enc.route(
-                    IpPrefix::V6 {
-                        addr: *addr,
-                        prefix_len: *prefix_len,
-                    },
-                    &scratch,
-                )?;
-            }
-        }
-        let bytes = enc.finish()?;
+        let bytes = enc.finish(&meta, counts)?;
         Ok(EncodedLedger {
             bytes,
             counts,
