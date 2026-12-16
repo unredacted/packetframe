@@ -1285,15 +1285,21 @@ impl PendingMap {
     /// Parked (withheld) ops keep their own
     /// lifecycle, and the resync releases them separately.
     pub fn retain(&mut self, keep: impl Fn(&IpPrefix) -> bool) {
-        self.retries.retain(|k, _| keep(&IpPrefix::from(*k)));
-        self.waiting.retain(|k, _| keep(&IpPrefix::from(*k)));
-        self.ops.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.retain_keys(|key| keep(&IpPrefix::from(*key)));
+    }
+
+    /// Resync already compares PrefixKeys. Keep that representation
+    /// across all queues and let the caller reuse its search position.
+    pub(crate) fn retain_keys(&mut self, mut keep: impl FnMut(&PrefixKey) -> bool) {
+        self.retries.retain(|k, _| keep(k));
+        self.waiting.retain(|k, _| keep(k));
+        self.ops.retain(|k, _| keep(k));
         for waiting in &mut self.released {
             waiting.retain(|k| self.ops.contains_key(k));
         }
         // Refused ops too: one for a prefix the source has since dropped
         // is owed nothing, and left parked would keep counting.
-        self.rejected.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.rejected.retain(|k, _| keep(k));
     }
 
     /// Re-queue an op the transport could not apply — but only if the
@@ -1440,7 +1446,7 @@ pub fn canonical_paths(mut paths: Vec<PathKey>) -> Vec<PathKey> {
 
 /// One ledger entry: the route's state and, while VPP holds a live
 /// version of it, the paths that version was installed through.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slot {
     state: RouteState,
     /// [`UNKNOWN_PATHS`] unless VPP was OBSERVED to hold this prefix
@@ -1449,6 +1455,15 @@ struct Slot {
     /// in-flight replacement (the old version is still what forwards)
     /// and cleared if its reply is lost or nothing live remains.
     via: PathSetId,
+}
+
+impl Slot {
+    fn installed(via: Option<PathSetId>) -> Self {
+        Self {
+            state: RouteState::Installed,
+            via: via.unwrap_or(UNKNOWN_PATHS),
+        }
+    }
 }
 
 /// A subset of the ledger by state ([`RouteLedger::subset_counts`]).
@@ -1503,8 +1518,8 @@ pub struct RouteLedger {
     /// next hops would buy nothing a handful of names does not. Past
     /// the cap the count stays exact and the names are a subset.
     /// Entries leave the moment their prefix leaves `Unresolvable`
-    /// ([`Self::set_slot`], [`Self::clear_state`]), so a name is never
-    /// older than the state it explains.
+    /// ([`Self::update_slot`]), so a name is never older than the state
+    /// it explains.
     unresolvable_nh: [BTreeMap<PrefixKey, Vec<IpAddr>>; 2],
     /// The unresolvable IPv4 routes whose every next hop is on an
     /// exchange LAN ([`IxIndex`]). Uncapped, unlike the detail above:
@@ -1526,7 +1541,7 @@ pub struct RouteLedger {
 /// Keyed by address alone, never by why the route is unresolvable: the
 /// reason belongs to the next hop's current state, which the engine reads
 /// live. Entries come and go with the route's `Unresolvable` state, as the
-/// detail does ([`RouteLedger::settle_detail`]). A route server's table at
+/// detail does ([`RouteLedger::update_slot`]). A route server's table at
 /// a large exchange is tens of thousands of routes, which is what bounds
 /// this.
 #[derive(Debug, Default)]
@@ -1728,15 +1743,6 @@ impl RouteLedger {
             .map(Vec::as_slice)
     }
 
-    /// Drop a prefix's unresolvable detail unless `st` keeps it
-    /// unresolvable. Every state change passes through here.
-    fn settle_detail(&mut self, key: &PrefixKey, st: Option<RouteState>) {
-        if st != Some(RouteState::NotInstalled(NotInstalled::Unresolvable)) {
-            self.unresolvable_nh[usize::from(key.family == 6)].remove(key);
-            self.ix.remove(key);
-        }
-    }
-
     pub fn state_of(&self, prefix: IpPrefix) -> Option<RouteState> {
         self.state.get(&prefix.into()).map(|s| s.state)
     }
@@ -1833,62 +1839,59 @@ impl RouteLedger {
         }
     }
 
-    /// Set a state and decide the recorded paths: `via` when it names
-    /// the paths VPP just acknowledged, the old version's paths when
-    /// `keep_via` says that version is still what forwards, unknown
-    /// otherwise.
-    fn set_slot(&mut self, key: PrefixKey, st: RouteState, via: Option<PathSetId>, keep_via: bool) {
-        // One descent of a table-sized map, not a lookup and an insert:
-        // a fresh load sets every route's slot twice.
-        let pick = |prior: PathSetId| match via {
-            Some(v) => v,
-            None if keep_via => prior,
-            None => UNKNOWN_PATHS,
-        };
-        let (old, via) = match self.state.entry(key) {
+    /// Decide and apply one transition in a single tree descent. Returning
+    /// the old slot leaves it untouched. Returning `None` removes it.
+    fn update_slot(
+        &mut self,
+        key: PrefixKey,
+        change: impl FnOnce(Option<Slot>) -> Option<Slot>,
+    ) -> Option<Slot> {
+        let (old, new) = match self.state.entry(key) {
+            Entry::Vacant(e) => {
+                let new = change(None)?;
+                e.insert(new);
+                (None, Some(new))
+            }
             Entry::Occupied(mut e) => {
                 let old = *e.get();
-                let via = pick(old.via);
-                e.insert(Slot { state: st, via });
-                (Some(old), via)
-            }
-            Entry::Vacant(e) => {
-                let via = pick(UNKNOWN_PATHS);
-                e.insert(Slot { state: st, via });
-                (None, via)
+                let new = change(Some(old));
+                if new == Some(old) {
+                    return new;
+                }
+                if let Some(slot) = new {
+                    e.insert(slot);
+                } else {
+                    e.remove();
+                }
+                (Some(old), new)
             }
         };
+
         if let Some(old) = old {
             Self::tally(&mut self.counts, &mut self.v6, &key, old.state, false);
-            self.via_ref(&key, old.via, false);
+            // Only unresolvable routes can have detail. Reclassifying
+            // one as unresolvable again returned the same slot above.
+            if old.state == RouteState::NotInstalled(NotInstalled::Unresolvable) {
+                self.unresolvable_nh[usize::from(key.family == 6)].remove(&key);
+                self.ix.remove(&key);
+            }
         }
-        Self::tally(&mut self.counts, &mut self.v6, &key, st, true);
-        self.via_ref(&key, via, true);
-        self.settle_detail(&key, Some(st));
-    }
-
-    fn set_state(&mut self, key: PrefixKey, st: RouteState) {
-        // Only a state with a live version still in VPP may keep the
-        // paths that version was installed through: a replacement in
-        // flight, or a rejected one falling back to what forwards.
-        let live = matches!(
-            st,
-            RouteState::Installed | RouteState::Installing { replacing: true }
-        );
-        self.set_slot(key, st, None, live);
-    }
-
-    fn clear_state(&mut self, key: PrefixKey) -> Option<RouteState> {
-        let old = self.state.remove(&key)?;
-        Self::tally(&mut self.counts, &mut self.v6, &key, old.state, false);
-        self.via_ref(&key, old.via, false);
-        self.settle_detail(&key, None);
-        Some(old.state)
+        if let Some(new) = new {
+            Self::tally(&mut self.counts, &mut self.v6, &key, new.state, true);
+        }
+        // A replacement keeps the old forwarding paths until its reply.
+        let before = old.map_or(UNKNOWN_PATHS, |s| s.via);
+        let after = new.map_or(UNKNOWN_PATHS, |s| s.via);
+        if before != after {
+            self.via_ref(&key, before, false);
+            self.via_ref(&key, after, true);
+        }
+        new
     }
 
     /// Keep [`Self::v4_via_refs`] in step with one v4 slot's recorded
     /// paths. A known path set is recorded only while VPP holds a live
-    /// version (see `set_state`), so counting known ids counts live routes.
+    /// version (see [`Slot::via`]), so counting known ids counts live routes.
     fn via_ref(&mut self, key: &PrefixKey, via: PathSetId, add: bool) {
         if key.family != 4 || via == UNKNOWN_PATHS {
             return;
@@ -1974,28 +1977,29 @@ impl RouteLedger {
     /// the two answers diverging if the map changed in between.
     pub fn classify_resolved(&mut self, prefix: IpPrefix, n_resolved: usize) -> RouteState {
         let key = PrefixKey::from(prefix);
-        if n_resolved == 0 {
-            let st = RouteState::NotInstalled(NotInstalled::Unresolvable);
-            self.set_state(key, st);
-            return st;
-        }
-        // A prefix that already holds a slot keeps it on replace — a
-        // route update must not be withheld just because the table sits
-        // at the mark, or steady-state churn would silently erode the
-        // installed set.
-        let prior = self.state.get(&key).map(|s| s.state);
-        let st = match prior {
-            Some(RouteState::Installed) | Some(RouteState::Installing { replacing: true }) => {
-                RouteState::Installing { replacing: true }
-            }
-            Some(RouteState::Installing { replacing: false }) => {
-                RouteState::Installing { replacing: false }
-            }
-            _ if self.has_headroom(key.family == 6) => RouteState::Installing { replacing: false },
-            _ => RouteState::NotInstalled(NotInstalled::Withheld),
-        };
-        self.set_state(key, st);
-        st
+        let room = self.has_headroom(key.family == 6);
+        self.update_slot(key, |old| {
+            // Resolve before capacity. An existing reservation or live
+            // route keeps its slot even at or above the family mark.
+            let state = match old {
+                _ if n_resolved == 0 => RouteState::NotInstalled(NotInstalled::Unresolvable),
+                Some(slot) if slot.state == RouteState::Installed => {
+                    return Some(Slot {
+                        state: RouteState::Installing { replacing: true },
+                        via: slot.via,
+                    });
+                }
+                Some(slot) if matches!(slot.state, RouteState::Installing { .. }) => return old,
+                _ if room => RouteState::Installing { replacing: false },
+                _ => RouteState::NotInstalled(NotInstalled::Withheld),
+            };
+            Some(Slot {
+                state,
+                via: UNKNOWN_PATHS,
+            })
+        })
+        .expect("classification always records a slot")
+        .state
     }
 
     /// Record a prefix VPP is **observed** to already hold, with no
@@ -2052,10 +2056,7 @@ impl RouteLedger {
     /// preserved-ledger path).
     pub fn adopt_recorded(&mut self, prefix: IpPrefix, via: Option<PathSetId>) {
         let key = PrefixKey::from(prefix);
-        if self.state.contains_key(&key) {
-            return;
-        }
-        self.set_slot(key, RouteState::Installed, via, false);
+        self.update_slot(key, |old| old.or(Some(Slot::installed(via))));
     }
 
     pub fn commit_installed(&mut self, prefix: IpPrefix) {
@@ -2067,12 +2068,10 @@ impl RouteLedger {
     /// unknown, which only ever costs a later re-send.
     pub fn commit_installed_via(&mut self, prefix: IpPrefix, via: Option<PathSetId>) {
         let key = PrefixKey::from(prefix);
-        if matches!(
-            self.state.get(&key).map(|s| s.state),
-            Some(RouteState::Installing { .. })
-        ) {
-            self.set_slot(key, RouteState::Installed, via, false);
-        }
+        self.update_slot(key, |old| match old?.state {
+            RouteState::Installing { .. } => Some(Slot::installed(via)),
+            _ => old,
+        });
     }
 
     /// The transport rejected the route.
@@ -2085,15 +2084,14 @@ impl RouteLedger {
     /// retry intent lives in [`PendingMap`], not here.
     pub fn fail_install(&mut self, prefix: IpPrefix) {
         let key = PrefixKey::from(prefix);
-        match self.state.get(&key).map(|s| s.state) {
-            Some(RouteState::Installing { replacing: true }) => {
-                self.set_state(key, RouteState::Installed)
+        self.update_slot(key, |old| {
+            let slot = old?;
+            match slot.state {
+                RouteState::Installing { replacing: true } => Some(Slot::installed(Some(slot.via))),
+                RouteState::Installing { replacing: false } => None,
+                _ => old,
             }
-            Some(RouteState::Installing { replacing: false }) => {
-                self.clear_state(key);
-            }
-            _ => {}
-        }
+        });
     }
 
     /// A write lost its acknowledgement: VPP may have applied it before
@@ -2103,20 +2101,18 @@ impl RouteLedger {
     /// withdrawal, which leaves the slot `Installed` until its reply.
     pub fn unacknowledged(&mut self, prefix: IpPrefix) {
         let key = PrefixKey::from(prefix);
-        match self.state.get(&key).map(|s| s.state) {
-            Some(RouteState::Installed | RouteState::Installing { replacing: true }) => {
-                self.set_slot(key, RouteState::Installed, None, false);
+        self.update_slot(key, |old| match old?.state {
+            RouteState::Installed | RouteState::Installing { replacing: true } => {
+                Some(Slot::installed(None))
             }
-            Some(RouteState::Installing { replacing: false }) => {
-                self.clear_state(key);
-            }
-            _ => {}
-        }
+            RouteState::Installing { replacing: false } => None,
+            _ => old,
+        });
     }
 
     /// Forget a prefix on withdrawal.
     pub fn forget(&mut self, prefix: IpPrefix) {
-        self.clear_state(prefix.into());
+        self.update_slot(prefix.into(), |_| None);
     }
 
     /// Prefixes eligible for retry once headroom returns. Excludes
@@ -2154,15 +2150,27 @@ impl RouteLedger {
     /// half, a slice at a time
     /// ([`crate::engine::ConvergenceEngine::walk_resync_slice`]).
     pub fn known_prefixes_after(&self, after: Option<IpPrefix>, max: usize) -> Vec<IpPrefix> {
-        let lower = match after {
-            Some(p) => std::ops::Bound::Excluded(PrefixKey::from(p)),
-            None => std::ops::Bound::Unbounded,
-        };
-        self.state
-            .range((lower, std::ops::Bound::Unbounded))
-            .take(max)
-            .map(|(k, _)| (*k).into())
+        self.known_keys_after(after.map(PrefixKey::from), max)
+            .map(IpPrefix::from)
             .collect()
+    }
+
+    pub(crate) fn contains_key(&self, key: &PrefixKey) -> bool {
+        self.state.contains_key(key)
+    }
+
+    /// Walk all states in place, including routes still installing and
+    /// those withheld or unresolvable. Only withdrawals need decoding.
+    pub(crate) fn known_keys_after(
+        &self,
+        after: Option<PrefixKey>,
+        max: usize,
+    ) -> impl Iterator<Item = PrefixKey> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.state
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .take(max)
+            .map(|(key, _)| *key)
     }
 
     /// The ledger's routes overlapping any of `within`, by state: what
@@ -3033,6 +3041,92 @@ mod tests {
         let entries: Vec<_> = led.installed_entries().collect();
         assert_eq!(entries, vec![(p, None), (dumped, None), (kept, Some(a))]);
         assert_eq!(led.paths_of(a), Some(&[pk(1, 3)][..]));
+    }
+
+    #[test]
+    fn repeated_classification_and_late_replies_preserve_live_references() {
+        let mut led = RouteLedger::new(Capacity::per_family(2, 1));
+        let a = led.intern_paths(&[pk(1, 3)]);
+        let b = led.intern_paths(&[pk(2, 3)]);
+        let p = v4(10, 0, 0, 0, 24);
+        let q = v4(10, 0, 1, 0, 24);
+        let first = RouteState::Installing { replacing: false };
+        let replace = RouteState::Installing { replacing: true };
+
+        led.adopt_recorded(p, Some(a));
+        led.adopt_recorded(v6p(0), Some(a));
+        assert_eq!(led.classify_resolved(q, 1), first);
+        assert_eq!(led.headroom(false), 0);
+        assert_eq!(led.classify_resolved(q, 1), first);
+        led.adopt_recorded(q, Some(b));
+        assert_eq!(led.state_of(q), Some(first));
+        led.commit_installed_via(q, Some(a));
+        assert_eq!(led.v4_via_refs, [(a, 2)].into());
+
+        for _ in 0..2 {
+            assert_eq!(led.classify_resolved(p, 1), replace);
+            assert_eq!(led.installed_via(p), None);
+            assert_eq!(led.v4_via_refs, [(a, 2)].into());
+        }
+        led.adopt_recorded(p, Some(b));
+        led.fail_install(p);
+        led.commit_installed_via(p, Some(b)); // no longer in flight
+        assert_eq!(led.installed_via(p), Some(a));
+        led.classify_resolved(p, 1);
+        led.commit_installed_via(p, Some(a));
+        assert_eq!(led.v4_via_refs, [(a, 2)].into());
+
+        led.classify_resolved(p, 1);
+        led.unacknowledged(p);
+        assert_eq!(led.state_of(p), Some(RouteState::Installed));
+        assert_eq!(led.installed_via(p), None);
+        assert_eq!(led.v4_via_refs, [(a, 1)].into());
+        assert_eq!(led.classify_resolved(p, 1), replace);
+        led.commit_installed_via(p, Some(b));
+        led.forget(q);
+        led.commit_installed_via(q, Some(a));
+        assert_eq!(led.state_of(q), None);
+        assert_eq!(led.v4_via_refs, [(b, 1)].into());
+        assert_eq!((led.counts(), led.v6_counts()), led.counts_by_scan());
+    }
+
+    #[test]
+    fn unresolvable_detail_survives_repeats_and_leaves_on_withholding() {
+        let mut led = RouteLedger::new(Capacity::per_family(1, 1));
+        led.set_ix_nets(vec![packetframe_common::config::Ipv4Prefix {
+            addr: Ipv4Addr::new(192, 0, 2, 0),
+            prefix_len: 24,
+        }]);
+        let hop = nh(192, 0, 2, 1);
+        let p = v4(10, 0, 0, 0, 24);
+        let q = v6p(0);
+        let reserved = v4(10, 0, 1, 0, 24);
+        led.classify_resolved(reserved, 1);
+        led.classify_resolved(v6p(1), 1);
+        for prefix in [p, q] {
+            led.classify_resolved(prefix, 0);
+            led.note_unresolvable(prefix, &[hop]);
+            led.classify_resolved(prefix, 0);
+            led.adopt_installed(prefix);
+            led.commit_installed(prefix);
+            assert_eq!(led.unresolvable_nexthops(prefix), Some(&[hop][..]));
+        }
+        assert_eq!(led.ix_nexthops().collect::<Vec<_>>(), [(hop, 1)]);
+        for prefix in [p, q] {
+            assert_eq!(
+                led.classify_resolved(prefix, 1),
+                RouteState::NotInstalled(NotInstalled::Withheld)
+            );
+            assert_eq!(led.unresolvable_nexthops(prefix), None);
+        }
+        assert_eq!(led.ix_nexthops().count(), 0);
+        led.unacknowledged(reserved);
+        assert_eq!(
+            led.classify_resolved(p, 1),
+            RouteState::Installing { replacing: false }
+        );
+        assert_eq!(led.withheld_prefixes(), vec![q]);
+        assert_eq!((led.counts(), led.v6_counts()), led.counts_by_scan());
     }
 
     #[test]
