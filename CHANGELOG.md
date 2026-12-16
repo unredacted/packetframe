@@ -46,6 +46,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **flow-export**
 
 - IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
+- When a route source supplies origin AS numbers, IPFIX spends less time exporting flows to multiple privacy profiles. Each profile gets the same origin AS numbers for a flow and keeps its own address privacy rules. [#504](https://github.com/unredacted/packetframe/pull/504)
 
 **neigh-snoop**
 
