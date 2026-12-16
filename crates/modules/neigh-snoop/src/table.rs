@@ -2,7 +2,7 @@
 //! decision and the admission filter. All portable and pure: the
 //! Linux engine feeds them observations and acts on their verdicts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,8 +36,8 @@ pub enum Observe {
 }
 
 /// Per-bridge learned table with a hard cap and least-recently-seen
-/// eviction. Eviction is a linear scan: it is rare (only when the cap
-/// is hit) and the cap is thousands, not millions.
+/// eviction. Scan on eviction so ordinary sightings need no recency
+/// index. A cap reduction selects all its victims in one scan.
 #[derive(Debug, Clone)]
 pub struct LearnedTable {
     cap: usize,
@@ -145,16 +145,39 @@ impl LearnedTable {
         evicted
     }
 
-    /// Change the cap; a shrink evicts least-recently-seen entries and
-    /// returns them so the caller can count them.
+    /// Change the cap and return evicted addresses, oldest first.
+    #[inline]
     pub fn set_cap(&mut self, cap: usize) -> Vec<IpAddr> {
         self.cap = cap.max(1);
-        let mut evicted = Vec::new();
-        while self.entries.len() > self.cap {
-            match self.evict_lru() {
-                Some(ip) => evicted.push(ip),
-                None => break,
+        match self.entries.len().saturating_sub(self.cap) {
+            0 => Vec::new(),
+            1 => self.evict_lru().into_iter().collect(),
+            count => self.evict_oldest(count),
+        }
+    }
+
+    fn evict_oldest(&mut self, count: usize) -> Vec<IpAddr> {
+        // min_by_key in evict_lru takes the first entry on ties. Keep
+        // that iteration order even across the cutoff (restored entries
+        // often share a timestamp). The heap holds only the oldest
+        // `count` candidates, with the newest of them at the top.
+        let mut ranked = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(order, (ip, e))| (e.last_seen_mono, order, ip));
+        let mut oldest = BinaryHeap::from(ranked.by_ref().take(count).collect::<Vec<_>>());
+        for candidate in ranked {
+            let mut newest = oldest.peek_mut().unwrap();
+            if candidate < *newest {
+                *newest = candidate;
             }
+        }
+        let mut oldest = oldest.into_vec();
+        oldest.sort_unstable();
+        let evicted: Vec<_> = oldest.into_iter().map(|(_, _, ip)| *ip).collect();
+        for ip in &evicted {
+            self.entries.remove(ip);
         }
         evicted
     }
@@ -775,8 +798,56 @@ mod tests {
 
         let evicted = t.set_cap(1);
         assert_eq!(t.len(), 1);
-        assert_eq!(evicted.len(), 2);
+        assert_eq!(evicted, [ip(3), ip(1)]);
         assert!(t.get(&ip(4)).is_some(), "the newest survives a shrink");
+    }
+
+    #[test]
+    fn shrink_matches_repeated_lru_including_ties_and_restored_entries() {
+        let wall = SystemTime::now();
+        let base = Instant::now();
+        // All tied, interleaved ties, then distinct monotonic times.
+        for groups in [1, 5, 64] {
+            let mut table = LearnedTable::new(64);
+            for i in 0..64u8 {
+                let age = Duration::from_secs(u64::from(i % groups));
+                // Deliberately disagree with wall time.
+                let mono = base + age;
+                if i % 2 == 0 {
+                    table.insert_restored(
+                        ip(i),
+                        LearnedEntry {
+                            mac: A,
+                            first_seen: wall - Duration::from_secs(100),
+                            last_seen: wall - age,
+                            last_seen_mono: mono,
+                            source: Source::ArpReply,
+                            last_install: None,
+                            restored: true,
+                        },
+                    );
+                } else {
+                    table.observe(ip(i), B, Source::ArpRequest, wall - age, mono);
+                }
+            }
+            table.get_mut(&ip(63)).unwrap().last_install = Some(base);
+
+            // Clone the same map so both implementations see the same
+            // tie order. Exercise every cutoff, including a cap of zero.
+            for cap in 0..=65 {
+                let mut reference = table.clone();
+                let mut expected = Vec::new();
+                while reference.len() > cap.max(1) {
+                    expected.push(reference.evict_lru().unwrap());
+                }
+                let mut actual = table.clone();
+                assert_eq!(actual.set_cap(cap), expected);
+                assert_eq!(actual.cap(), cap.max(1));
+                assert_eq!(actual.entries, reference.entries);
+                assert!(actual.set_cap(cap).is_empty());
+                assert_eq!(actual.evict_lru(), reference.evict_lru());
+            }
+        }
     }
 
     #[test]

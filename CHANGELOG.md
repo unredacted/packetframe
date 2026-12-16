@@ -52,6 +52,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **neigh-snoop**
 
 - Route-server coverage uses less memory and spends less time in the capture engine when many received prefixes share a next hop. Coverage counts and configuration stay the same. [#485](https://github.com/unredacted/packetframe/pull/485)
+- Lowering `table-max` on reload takes less time when many neighbours must be evicted. The least recently seen entries are still evicted first. [#506](https://github.com/unredacted/packetframe/pull/506)
 
 **vpp-offload**
 
