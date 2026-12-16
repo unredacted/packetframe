@@ -9,8 +9,8 @@
 //! AS that did not originate it. AS 0 marks it; no route originates
 //! there (RFC 7607).
 //!
-//! One hash map per prefix length, so a lookup is at most 33 (or 129)
-//! probes and skips every length nothing was published at.
+//! One hash map per prefix length. For IPv6, track populated lengths so
+//! a lookup needn't walk all 129 maps to find the few in use.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -22,6 +22,24 @@ use super::IpPrefix;
 struct Tables {
     v4: Vec<HashMap<u32, u32>>,
     v6: Vec<HashMap<u128, u32>>,
+    // Bit 128 - len is set exactly when v6[len] is nonempty. Counting
+    // from the low bit visits /128 first and /0 last.
+    v6_lengths: [u64; 3],
+}
+
+impl Tables {
+    fn lookup_v6(&self, addr: u128) -> Option<u32> {
+        for (word, mut lengths) in self.v6_lengths.into_iter().enumerate() {
+            while lengths != 0 {
+                let len = 128 - (word * 64 + lengths.trailing_zeros() as usize);
+                if let Some(&asn) = self.v6[len].get(&mask_v6(addr, len)) {
+                    return Some(asn);
+                }
+                lengths &= lengths - 1; // clear the lowest set bit
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +75,7 @@ impl AsnTable {
             inner: RwLock::new(Tables {
                 v4: vec![HashMap::new(); 33],
                 v6: vec![HashMap::new(); 129],
+                v6_lengths: [0; 3],
             }),
         }
     }
@@ -87,10 +106,15 @@ impl AsnTable {
                 let len = usize::from(prefix_len);
                 let Some(m) = t.v6.get_mut(len) else { return };
                 let key = mask_v6(u128::from_be_bytes(addr), len);
+                let was_empty = m.is_empty();
                 match value {
                     Some(a) => m.insert(key, a),
                     None => m.remove(&key),
                 };
+                if m.is_empty() != was_empty {
+                    let bit = 128 - len;
+                    t.v6_lengths[bit / 64] ^= 1 << (bit % 64);
+                }
             }
         }
     }
@@ -107,13 +131,7 @@ impl AsnTable {
                     .filter(|&len| !t.v4[len].is_empty())
                     .find_map(|len| t.v4[len].get(&mask_v4(a, len)).copied())
             }
-            IpAddr::V6(a) => {
-                let a = u128::from(a);
-                (0..=128)
-                    .rev()
-                    .filter(|&len| !t.v6[len].is_empty())
-                    .find_map(|len| t.v6[len].get(&mask_v6(a, len)).copied())
-            }
+            IpAddr::V6(a) => t.lookup_v6(u128::from(a)),
         };
         longest.filter(|&asn| asn != 0)
     }
@@ -132,10 +150,18 @@ impl AsnTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     fn v4(a: [u8; 4], len: u8) -> IpPrefix {
         IpPrefix::V4 {
             addr: a,
+            prefix_len: len,
+        }
+    }
+
+    fn v6(a: Ipv6Addr, len: u8) -> IpPrefix {
+        IpPrefix::V6 {
+            addr: a.octets(),
             prefix_len: len,
         }
     }
@@ -181,19 +207,89 @@ mod tests {
     #[test]
     fn v6_and_host_bits_set_in_the_prefix() {
         let t = AsnTable::new();
-        let mut a = [0u8; 16];
-        a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
-        a[15] = 1; // host bits a source may leave set
-        t.set(
-            IpPrefix::V6 {
-                addr: a,
-                prefix_len: 32,
-            },
-            Some(64510),
-        );
+        t.set(v6("2001:db8::1".parse().unwrap(), 32), Some(64510));
         assert_eq!(t.lookup("2001:db8:ffff::1".parse().unwrap()), Some(64510));
         assert_eq!(t.lookup("2001:db9::1".parse().unwrap()), None);
         t.set(v4([1, 2, 3, 4], 40), Some(1));
         assert_eq!(t.len(), 1, "an impossible length is ignored");
+    }
+
+    #[test]
+    fn v6_replacements_and_withdrawals_preserve_other_routes_at_the_same_length() {
+        let t = AsnTable::new();
+        let a: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let b: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+        let at = |ip: Ipv6Addr| t.lookup(ip.into());
+        t.set(v6(a, 0), Some(64500));
+        t.set(v6(a, 48), Some(64501));
+        t.set(v6(b, 48), Some(64502));
+        t.set(v6(a, 48), None);
+        assert_eq!(at(a), None, "unknown masks the default");
+        assert_eq!(t.len(), 3);
+        t.set(v6(a, 48), Some(64503));
+        t.set(v6(a, 128), None);
+        assert_eq!(at(a), None, "unknown host masks the /48");
+        t.remove(v6(a, 128));
+        assert_eq!(at(a), Some(64503));
+
+        t.remove(v6("2001:db8:1::".parse().unwrap(), 48));
+        t.remove(v6(a, 48));
+        assert_eq!(at(a), Some(64500));
+        assert_eq!(at(b), Some(64502));
+        t.remove(v6(b, 48));
+        t.remove(v6(b, 48));
+        assert_eq!(at(b), Some(64500));
+        t.set(v6(b, 48), Some(64504));
+        t.set(v6(b, 129), Some(64505));
+        t.remove(v6(b, 255));
+        assert_eq!(at(b), Some(64504));
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn every_v6_length_agrees_with_a_linear_longest_match() {
+        let t = AsnTable::new();
+        let a: Ipv6Addr = "2001:db8:abcd:1234::42".parse().unwrap();
+        let mut routes: Vec<_> = (0..=128)
+            .map(|len| {
+                let origin = (len % 5 != 1).then_some(64512 + u32::from(len));
+                (v6(a, len), origin)
+            })
+            .collect();
+        // Publish out of order, then uncover every length in turn.
+        let (short, long) = routes.split_at(64);
+        for &(prefix, origin) in long.iter().chain(short) {
+            t.set(prefix, origin);
+        }
+        t.set(v4([0; 4], 0), Some(64500));
+        t.set(v4([192, 0, 2, 1], 32), None);
+        loop {
+            for ip in [
+                a,
+                "2001:db8:abcd::1".parse().unwrap(),
+                Ipv6Addr::UNSPECIFIED,
+            ] {
+                let expected = routes
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p.contains(ip.into()))
+                    .and_then(|&(_, origin)| origin);
+                assert_eq!(
+                    t.lookup(ip.into()),
+                    expected,
+                    "{ip} with {} routes",
+                    routes.len()
+                );
+            }
+            assert_eq!(t.lookup([192, 0, 2, 1].into()), None);
+            assert_eq!(t.lookup([192, 0, 2, 2].into()), Some(64500));
+            assert_eq!(t.len(), routes.len() + 2);
+            let Some((prefix, _)) = routes.pop() else {
+                break;
+            };
+            t.remove(prefix);
+        }
+        // A stale bit would still give the right answer by probing an empty map.
+        assert_eq!(t.inner.read().unwrap().v6_lengths, [0; 3]);
     }
 }
