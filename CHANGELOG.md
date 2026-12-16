@@ -42,6 +42,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 - XDP and tc can skip allowlist trie lookups when an address family has zero or one prefix. No configuration change is needed. `packetframe vpp interfaces --per-thread` shows received packet counts by thread over the sample interval. [#499](https://github.com/unredacted/packetframe/pull/499)
 - A route-ledger seed waiting for CPU can move to a quieter CPU within its existing control-plane placement. `route_ledger_seeded` reports chunk duration, CPU time and runnable wait where available, and how many times the seed moved. [#500](https://github.com/unredacted/packetframe/pull/500)
+- Fast-path spends less time encoding route ledgers for standby replicas and clean stops. The ledger format and configuration are unchanged. [#513](https://github.com/unredacted/packetframe/pull/513)
 
 **flow-export**
 
