@@ -89,7 +89,27 @@ pub struct Privacy<'a> {
     pub asn: Option<&'a AsnTable>,
 }
 
-impl Privacy<'_> {
+impl<'a> Privacy<'a> {
+    /// Share only the origins, before any profile changes the addresses.
+    /// A route update between profiles must not change this record's AS
+    /// pair. A single profile can look it up while shaping, in one pass.
+    pub(crate) fn for_batch(
+        local: &'a [IpPrefix],
+        asn: Option<&'a AsnTable>,
+        items: &mut [Export],
+        profiles: usize,
+    ) -> Self {
+        let Some(table) = asn.filter(|_| profiles > 1) else {
+            return Self { local, asn };
+        };
+        for item in items {
+            if let Export::Record(r) = item {
+                resolve_origins(r, table);
+            }
+        }
+        Self { local, asn: None }
+    }
+
     fn local(&self, a: IpAddr) -> bool {
         self.local.iter().any(|p| p.contains(a))
     }
@@ -109,11 +129,15 @@ fn unspecified(a: IpAddr) -> IpAddr {
     }
 }
 
+fn resolve_origins(r: &mut FlowRecord, table: &AsnTable) {
+    r.src_as = table.lookup(r.src).unwrap_or(0);
+    r.dst_as = table.lookup(r.dst).unwrap_or(0);
+}
+
 /// A record as `profile` sends it, and the template that carries it.
 fn shape(profile: CollectorProfile, mut r: FlowRecord, p: &Privacy<'_>) -> (u16, FlowRecord) {
     if let Some(t) = p.asn {
-        r.src_as = t.lookup(r.src).unwrap_or(0);
-        r.dst_as = t.lookup(r.dst).unwrap_or(0);
+        resolve_origins(&mut r, t);
     }
     let family = if r.src.is_ipv4() {
         Family::V4
@@ -671,6 +695,45 @@ mod tests {
             &p,
         );
         assert!(r.src.is_unspecified(), "not kept in memory either");
+    }
+
+    #[test]
+    fn origins_are_shared_only_within_one_batch() {
+        let table = AsnTable::new();
+        let src = IpPrefix::V4 {
+            addr: [198, 51, 100, 77],
+            prefix_len: 32,
+        };
+        let dst = IpPrefix::V4 {
+            addr: [192, 0, 2, 0],
+            prefix_len: 24,
+        };
+        table.set(src, Some(64500));
+        table.set(dst, Some(64501));
+        let original = record("198.51.100.77", "192.0.2.9");
+        let mut items = [Export::Record(original.clone())];
+        let single = Privacy::for_batch(&[], Some(&table), &mut items, 1);
+        assert!(single.asn.is_some(), "one profile looks up while shaping");
+        assert_eq!(items[0], Export::Record(original.clone()));
+
+        let shared = Privacy::for_batch(&[], Some(&table), &mut items, 2);
+        let Export::Record(r) = &items[0] else {
+            unreachable!()
+        };
+        let (_, first) = shape(CollectorProfile::Truncate, r.clone(), &shared);
+        assert_eq!((first.src_as, first.dst_as), (64500, 64501));
+        table.set(src, Some(64502));
+        table.remove(dst);
+        let (_, second) = shape(CollectorProfile::Full, r.clone(), &shared);
+        assert_eq!((second.src_as, second.dst_as), (64500, 64501));
+        assert_eq!((second.src, second.dst), (original.src, original.dst));
+
+        let next = Privacy::for_batch(&[], Some(&table), &mut items, 2);
+        let Export::Record(r) = &items[0] else {
+            unreachable!()
+        };
+        let (_, latest) = shape(CollectorProfile::AsOnly, r.clone(), &next);
+        assert_eq!((latest.src_as, latest.dst_as), (64502, 0));
     }
 
     #[test]
