@@ -5732,7 +5732,7 @@ impl ConvergenceEngine {
                 // the full verify runs, so it needs the port-queue check
                 // as much as the full steer does: a dead buffer pool
                 // passes every probe here too (`crate::queue_health`).
-                match self.queue_fault_scan(None) {
+                match self.queue_fault_scan(&[], false) {
                     Ok(scan) => outcome.queue_faults = scan.faults,
                     Err(e) => {
                         self.disconnect();
@@ -5828,7 +5828,7 @@ impl ConvergenceEngine {
                 // The FIB can be right and a port still pass nothing: a
                 // buffer pool that never initialised leaves it up, linked
                 // and routed (`crate::queue_health`).
-                match self.queue_fault_scan(None) {
+                match self.queue_fault_scan(&[], false) {
                     Ok(scan) => outcome.queue_faults = scan.faults,
                     Err(e) => {
                         // As below: "could not ask", not a verdict.
@@ -5874,14 +5874,18 @@ impl ConvergenceEngine {
     /// The queues of VPP's ports that cannot pass traffic
     /// ([`crate::queue_health`]): ONE `show device debug`, and a second
     /// [`crate::queue_health::TX_RECHECK`] later only when a send queue
-    /// reads full, since one full reading can be a burst; ONE `show
-    /// buffers`; and the send-queue errors in `nic_log`, VPP's stderr
-    /// when the caller has it. A VPP that refuses a command judges
-    /// nothing from it. Verify's read, and the steady-state watch's
+    /// reads full, since one full reading can be a burst; with `buffers`,
+    /// ONE `show buffers`; and `sq_errors`, the send-queue errors VPP's
+    /// NIC library has logged in this VPP's life
+    /// ([`crate::queue_health::nic_sq_errors`]). A VPP that refuses a
+    /// command judges nothing from it. Verify's read (without the pool:
+    /// one reading of it during a burst is not a fault, and verify has no
+    /// persistence to tell the two apart), and the steady-state watch's
     /// ([`crate::queue_health::QueueWatch`]).
     pub(crate) fn queue_fault_scan(
         &mut self,
-        nic_log: Option<&str>,
+        sq_errors: &[crate::queue_health::SqError],
+        buffers: bool,
     ) -> Result<crate::queue_health::QueueScan, TransportError> {
         use crate::queue_health;
         let mut scan = queue_health::QueueScan::default();
@@ -5894,9 +5898,8 @@ impl ConvergenceEngine {
                 None
             };
             scan.faults = queue_health::faults(&first, second.as_deref());
-            if let Some(log) = nic_log {
-                let disabled =
-                    queue_health::sq_disabled_faults(&first, &queue_health::nic_sq_errors(log));
+            if !sq_errors.is_empty() {
+                let disabled = queue_health::sq_disabled_faults(&first, sq_errors);
                 // A disabled queue the full-queue check also caught is
                 // one fault: the NIC's reason is the better one.
                 scan.faults.retain(|f| {
@@ -5907,6 +5910,9 @@ impl ConvergenceEngine {
                 scan.faults.extend(disabled);
             }
             scan.negative = queue_health::negative_counts(&first);
+        }
+        if !buffers {
+            return Ok(scan);
         }
         if let Some(text) = self.cli_text(queue_health::BUFFERS_COMMAND)? {
             scan.faults

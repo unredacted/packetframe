@@ -40,12 +40,15 @@
 //!   one without ever freeing its buffer, and the queue never works again
 //!   in this VPP. VPP's NIC library logs the interrupt to stderr
 //!   ([`nic_sq_errors`]), which is where it is read; one line is
-//!   decisive.
+//!   decisive, and is kept for the VPP's life ([`remember_sq_errors`]),
+//!   since later output can push it out of the tail each scan reads.
 //! - **A buffer pool almost empty** ([`buffer_faults`]): under
 //!   [`BUFFERS_FREE_MIN_PERCENT`] of it free. A port's receive queue is
 //!   refilled from the pool, so an empty pool stops receive on every port
 //!   at once. Whatever holds the buffers, VPP forwards nothing until it
-//!   gets them back, and a fresh VPP starts with a full pool.
+//!   gets them back, and a fresh VPP starts with a full pool. Judged by
+//!   the steady watch only: one reading taken during a burst is not a
+//!   fault, and verify has no persistence to tell the two apart.
 //!
 //! ## A send count below zero
 //!
@@ -478,6 +481,21 @@ pub fn nic_sq_errors(log: &str) -> Vec<SqError> {
         }
     }
     out
+}
+
+/// Fold one scan's send-queue errors into those kept for the VPP whose
+/// pid is `pid` (`kept`: that pid and its errors). Another pid is a
+/// fresh VPP with fresh queues: what was kept is dropped first. An error
+/// already kept is not added again.
+pub fn remember_sq_errors(kept: &mut (i32, Vec<SqError>), pid: i32, seen: Vec<SqError>) {
+    if kept.0 != pid {
+        *kept = (pid, Vec::new());
+    }
+    for e in seen {
+        if !kept.1.contains(&e) {
+            kept.1.push(e);
+        }
+    }
 }
 
 /// The number right after `key` (`pf=2,` → 2).
@@ -1086,5 +1104,34 @@ device 'pci/0002:04:00.1':
             negative_counts(&parse(INCIDENT)).is_empty(),
             "full is not negative"
         );
+    }
+
+    #[test]
+    fn send_queue_errors_are_kept_for_the_life_of_the_vpp() {
+        let errs = nic_sq_errors(SQ_DISABLED_LOG);
+        let mut kept = (0, Vec::new());
+        remember_sq_errors(&mut kept, 7, errs.clone());
+        assert_eq!(kept.1.len(), 2);
+        // The lines left the tail VPP's output is read from: still kept,
+        // and not doubled when they are read again.
+        remember_sq_errors(&mut kept, 7, Vec::new());
+        assert_eq!(kept.1, errs);
+        remember_sq_errors(&mut kept, 7, errs.clone());
+        assert_eq!(kept.1.len(), 2);
+        let devs = parse(INCIDENT);
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        w.observe(t0, sq_disabled_faults(&devs, &kept.1));
+        remember_sq_errors(&mut kept, 7, Vec::new());
+        assert!(
+            matches!(
+                w.observe(t0 + WATCH_PERSIST, sq_disabled_faults(&devs, &kept.1)),
+                WatchVerdict::Restart(_)
+            ),
+            "the queue is still disabled once its lines are gone from the tail"
+        );
+        // A fresh VPP starts with nothing kept.
+        remember_sq_errors(&mut kept, 8, Vec::new());
+        assert!(kept.1.is_empty());
     }
 }

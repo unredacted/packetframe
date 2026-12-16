@@ -853,6 +853,11 @@ struct Core {
     /// ([`crate::queue_health::negative_counts`]), keyed on the VPP's pid
     /// so a fresh VPP reports again: `(pid, device, queue)`.
     negative_reported: std::collections::HashSet<(i32, String, u32)>,
+    /// The send-queue errors VPP's NIC library has logged, kept for the
+    /// life of the VPP whose pid they carry: a disabled queue stays
+    /// disabled, but its interrupt lines can leave the tail of VPP's
+    /// output that each scan reads ([`crate::queue_health::remember_sq_errors`]).
+    sq_errors: (i32, Vec<crate::queue_health::SqError>),
     /// The member ports' admin state, and the ports out of the ntuple
     /// work while down ([`crate::port_wait`]).
     port_watch: Option<crate::port_wait::PortWatch>,
@@ -2915,6 +2920,7 @@ impl Runtime {
                 irq_guard: None,
                 queue_watch: crate::queue_health::QueueWatch::default(),
                 negative_reported: std::collections::HashSet::new(),
+                sq_errors: (0, Vec::new()),
                 port_watch: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
@@ -3322,10 +3328,18 @@ impl Runtime {
         }
         // VPP's stderr, for the send-queue errors its NIC library logs:
         // read here, off the engine's lock-free path, and only when a
-        // scan is due.
+        // scan is due. What was seen is kept for this VPP's life, as the
+        // queue it names never recovers in it.
         let nic_log = c.process.as_ref().and_then(|p| p.output_tail());
         let pid = c.process.as_ref().map(|p| p.pid());
-        let faults = match c.engine.queue_fault_scan(nic_log.as_deref()) {
+        if let Some(pid) = pid {
+            let seen = crate::queue_health::nic_sq_errors(nic_log.as_deref().unwrap_or(""));
+            crate::queue_health::remember_sq_errors(&mut c.sq_errors, pid, seen);
+        } else {
+            c.sq_errors = (0, Vec::new());
+        }
+        let sq_errors = c.sq_errors.1.clone();
+        let faults = match c.engine.queue_fault_scan(&sq_errors, true) {
             Ok(scan) => {
                 if let Some(pid) = pid {
                     report_negative_counts(&mut c.negative_reported, pid, &scan.negative);
