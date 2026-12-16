@@ -1284,15 +1284,21 @@ impl PendingMap {
     /// Parked (withheld) ops keep their own
     /// lifecycle, and the resync releases them separately.
     pub fn retain(&mut self, keep: impl Fn(&IpPrefix) -> bool) {
-        self.retries.retain(|k, _| keep(&IpPrefix::from(*k)));
-        self.waiting.retain(|k, _| keep(&IpPrefix::from(*k)));
-        self.ops.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.retain_keys(|key| keep(&IpPrefix::from(*key)));
+    }
+
+    /// Resync already compares PrefixKeys. Keep that representation
+    /// across all queues and let the caller reuse its search position.
+    pub(crate) fn retain_keys(&mut self, mut keep: impl FnMut(&PrefixKey) -> bool) {
+        self.retries.retain(|k, _| keep(k));
+        self.waiting.retain(|k, _| keep(k));
+        self.ops.retain(|k, _| keep(k));
         for waiting in &mut self.released {
             waiting.retain(|k| self.ops.contains_key(k));
         }
         // Refused ops too: one for a prefix the source has since dropped
         // is owed nothing, and left parked would keep counting.
-        self.rejected.retain(|k, _| keep(&IpPrefix::from(*k)));
+        self.rejected.retain(|k, _| keep(k));
     }
 
     /// Re-queue an op the transport could not apply — but only if the
@@ -2142,15 +2148,27 @@ impl RouteLedger {
     /// half, a slice at a time
     /// ([`crate::engine::ConvergenceEngine::walk_resync_slice`]).
     pub fn known_prefixes_after(&self, after: Option<IpPrefix>, max: usize) -> Vec<IpPrefix> {
-        let lower = match after {
-            Some(p) => std::ops::Bound::Excluded(PrefixKey::from(p)),
-            None => std::ops::Bound::Unbounded,
-        };
-        self.state
-            .range((lower, std::ops::Bound::Unbounded))
-            .take(max)
-            .map(|(k, _)| (*k).into())
+        self.known_keys_after(after.map(PrefixKey::from), max)
+            .map(IpPrefix::from)
             .collect()
+    }
+
+    pub(crate) fn contains_key(&self, key: &PrefixKey) -> bool {
+        self.state.contains_key(key)
+    }
+
+    /// Walk all states in place, including routes still installing and
+    /// those withheld or unresolvable. Only withdrawals need decoding.
+    pub(crate) fn known_keys_after(
+        &self,
+        after: Option<PrefixKey>,
+        max: usize,
+    ) -> impl Iterator<Item = PrefixKey> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.state
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .take(max)
+            .map(|(key, _)| *key)
     }
 
     /// The ledger's routes overlapping any of `within`, by state: what
