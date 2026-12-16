@@ -514,22 +514,10 @@ pub struct Drainer {
 
 /// What [`Drainer::begin`] decided to do with one pending op.
 enum Begun {
-    /// A request went out; await its reply. `op` is the *effective*
-    /// operation, which is not always the pending one — an installed
-    /// prefix that becomes unresolvable is sent as a withdrawal.
-    ///
-    /// `derived` marks exactly that case: a withdrawal we invented
-    /// because resolution failed, as opposed to one the route source
-    /// asked for. The two must complete differently (see
-    /// [`Drainer::finish`]) — an authoritative withdrawal means the
-    /// prefix is gone, a derived one means the prefix is still
-    /// advertised but unresolvable, and conflating them loses the hole.
+    /// The installed path ID identifies an upsert. A withdrawal has
+    /// no paths, whether requested by the source or derived locally.
     Sent {
         context: u32,
-        op: PendingOp,
-        derived: bool,
-        /// The path set an upsert carried, for the ledger to record on
-        /// acknowledgement. `None` for withdrawals.
         via: Option<PathSetId>,
     },
     /// Resolved without touching the socket; already counted.
@@ -545,19 +533,11 @@ enum Begun {
 struct InFlight {
     context: u32,
     prefix: IpPrefix,
-    /// The operation actually sent, which decides how the reply is
-    /// applied to the ledger.
-    sent: PendingOp,
-    /// The operation as it sat in the pending map. Requeueing this
-    /// rather than `sent` matters: a retry must re-run classification
-    /// from the original intent, not re-apply a withdrawal we derived
-    /// from state that may have changed.
+    /// Keep the sole copy of the intent for retry or transport unwind.
+    /// A withdrawal sent for an upsert is derived: the route is still
+    /// advertised but its next hops were unresolvable.
     original: PendingOp,
-    /// Whether `sent` is a withdrawal this drainer derived rather than
-    /// one the route source asked for.
-    derived: bool,
-    /// The paths an upsert went out with — what VPP holds for this
-    /// prefix if, and only if, it acknowledges the request.
+    /// The path ID sent for an upsert, or None for either withdrawal.
     via: Option<PathSetId>,
 }
 
@@ -634,17 +614,10 @@ impl Drainer {
                         break;
                     };
                     match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
-                        Ok(Begun::Sent {
-                            context,
-                            op: sent,
-                            derived,
-                            via,
-                        }) => inflight.push_back(InFlight {
+                        Ok(Begun::Sent { context, via }) => inflight.push_back(InFlight {
                             context,
                             prefix,
-                            sent,
                             original: op,
-                            derived,
                             via,
                         }),
                         // Nothing to send (withheld, unresolvable,
@@ -700,7 +673,7 @@ impl Drainer {
             // whole unwind path exists to prevent.
             let e = match transport.recv::<IpRouteAddDelReply>() {
                 Ok((context, reply)) if context == f.context => {
-                    self.finish(&f, reply.retval, pending, ledger, &mut stats);
+                    self.finish(f, reply.retval, pending, ledger, &mut stats);
                     nap.found += 1;
                     continue;
                 }
@@ -782,8 +755,6 @@ impl Drainer {
                     let ctx = transport.queue(withdraw_msg(prefix))?;
                     return Ok(Begun::Sent {
                         context: ctx,
-                        op: PendingOp::Withdraw,
-                        derived: true,
                         via: None,
                     });
                 }
@@ -844,10 +815,6 @@ impl Drainer {
                 };
                 Ok(Begun::Sent {
                     context: transport.queue(msg)?,
-                    op: PendingOp::Upsert {
-                        nexthops: nexthops.clone(),
-                    },
-                    derived: false,
                     via: Some(via),
                 })
             }
@@ -855,8 +822,6 @@ impl Drainer {
             // advertises this prefix at all.
             PendingOp::Withdraw => Ok(Begun::Sent {
                 context: transport.queue(withdraw_msg(prefix))?,
-                op: PendingOp::Withdraw,
-                derived: false,
                 via: None,
             }),
         }
@@ -865,7 +830,7 @@ impl Drainer {
     /// Apply VPP's answer to one op.
     fn finish(
         &self,
-        f: &InFlight,
+        f: InFlight,
         retval: i32,
         pending: &mut PendingMap,
         ledger: &mut RouteLedger,
@@ -875,14 +840,14 @@ impl Drainer {
         // whose nexthops left VPP's ports goes out as a withdrawal,
         // and applying it as an install would record a route VPP just
         // deleted.
-        match (&f.sent, retval) {
-            (PendingOp::Upsert { .. }, 0) => {
-                ledger.commit_installed_via(f.prefix, f.via);
+        match (f.via, &f.original, retval) {
+            (Some(via), _, 0) => {
+                ledger.commit_installed_via(f.prefix, Some(via));
                 stats.installed += 1;
             }
             // Authoritative: the source dropped the prefix, so the
             // ledger should hold no opinion about it any more.
-            (PendingOp::Withdraw, 0) if !f.derived => {
+            (None, PendingOp::Withdraw, 0) => {
                 ledger.forget(f.prefix);
                 stats.withdrawn += 1;
             }
@@ -892,11 +857,9 @@ impl Drainer {
             // verification. `forget` here would erase it and let the
             // supervisor steer traffic into a table it knows is
             // incomplete.
-            (PendingOp::Withdraw, 0) => {
+            (None, PendingOp::Upsert { nexthops }, 0) => {
                 ledger.classify_resolved(f.prefix, 0);
-                if let PendingOp::Upsert { nexthops } = &f.original {
-                    ledger.note_unresolvable(f.prefix, nexthops);
-                }
+                ledger.note_unresolvable(f.prefix, nexthops);
                 stats.withdrawn += 1;
                 stats.unresolvable += 1;
             }
@@ -909,7 +872,7 @@ impl Drainer {
             // prefix (see `PendingMap::reject`).
             _ if matches!(f.prefix, IpPrefix::V6 { .. }) => {
                 ledger.fail_install(f.prefix);
-                pending.reject(f.prefix, f.original.clone());
+                pending.reject(f.prefix, f.original);
                 stats.rejected += 1;
             }
             // A per-route rejection is NOT a connection fault: the
@@ -919,7 +882,7 @@ impl Drainer {
             // instead of leaving a hole nobody notices.
             _ => {
                 ledger.fail_install(f.prefix);
-                pending.retry_later(f.prefix, f.original.clone());
+                pending.retry_later(f.prefix, f.original);
                 stats.rejected += 1;
             }
         }
@@ -966,6 +929,92 @@ mod tests {
 
     fn nh(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn an_unacknowledged_replacement_keeps_its_original_list_unless_superseded() {
+        use std::sync::Arc;
+
+        let p = v4(198, 51, 100, 1, 32);
+        let mut ledger = RouteLedger::new(Capacity::new(1));
+        let mut pending = PendingMap::new();
+        let drainer = Drainer::default();
+        let next = nh(192, 0, 2, 2);
+        let via = ledger.intern_paths(&[installed_path_key(next, 3)]);
+        let old = ledger.intern_paths(&[installed_path_key(nh(192, 0, 2, 1), 3)]);
+        ledger.adopt_recorded(p, Some(old));
+        let hops: Arc<[IpAddr]> = Arc::from([next, next]);
+        let original = Arc::downgrade(&hops);
+        pending.upsert(p, hops);
+        for superseded in [false, true] {
+            let (_, op) = pending.drain_batch(1).pop().unwrap();
+            let PendingOp::Upsert { nexthops } = &op else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(nexthops, &original.upgrade().unwrap()));
+            ledger.classify_resolved(p, 2);
+            let sent = InFlight {
+                context: 1,
+                prefix: p,
+                original: op,
+                via: Some(via),
+            };
+            if superseded {
+                pending.withdraw(p);
+            }
+            drainer.unwind(&mut pending, &mut ledger, [sent], None, std::iter::empty());
+            assert_eq!(ledger.state_of(p), Some(RouteState::Installed));
+            assert_eq!(ledger.installed_via(p), None);
+        }
+        assert!(original.upgrade().is_none());
+        assert_eq!(pending.drain_batch(1), [(p, PendingOp::Withdraw)]);
+    }
+
+    #[test]
+    fn refused_derived_withdrawals_keep_the_upsert_for_retry_or_rejection() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let mut ledger = RouteLedger::new(Capacity::new(1));
+        let mut pending = PendingMap::new();
+        let mut stats = DrainStats::default();
+        let drainer = Drainer::default().with_families(FamilyPolicy::Both);
+        let p = v4(198, 51, 100, 1, 32);
+        let q = IpPrefix::V6 {
+            addr: "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+            prefix_len: 128,
+        };
+        let hops: Arc<[IpAddr]> = Arc::from([nh(192, 0, 2, 1)]);
+        let original = Arc::downgrade(&hops);
+        for prefix in [p, q] {
+            ledger.adopt_installed(prefix);
+            let sent = InFlight {
+                context: 1,
+                prefix,
+                via: None,
+                original: PendingOp::Upsert {
+                    nexthops: Arc::clone(&hops),
+                },
+            };
+            drainer.finish(sent, -1, &mut pending, &mut ledger, &mut stats);
+        }
+        drop(hops);
+        assert_eq!(stats.rejected, 2);
+        assert_eq!(pending.rejected_len(), 1);
+        assert_eq!(original.strong_count(), 2);
+        pending.withdraw(q);
+        assert_eq!(pending.drain_batch(1), [(q, PendingOp::Withdraw)]);
+        let retry = pending.scheduled_batch(1, Instant::now() + Duration::from_secs(1));
+        let [(key, PendingOp::Upsert { nexthops })] = &retry[..] else {
+            panic!()
+        };
+        assert_eq!(*key, p);
+        assert!(Arc::ptr_eq(nexthops, &original.upgrade().unwrap()));
+        drop(retry);
+        assert!(original.upgrade().is_none());
     }
 
     #[test]
