@@ -6848,8 +6848,27 @@ climbing by thousands a second.
 
 So while steered, the daemon reads `show device debug` again every
 10 s, with the same rules as verify (a receive aura at limit 0, or a
-send queue full on two readings 250 ms apart). One faulty scan is not
-acted on, because a saturated port can read full at both looks. A queue
+send queue full on two readings 250 ms apart). On the same scans it
+also judges:
+
+- **a send queue the NIC has disabled.** VPP's NIC library logs the
+  interrupt to VPP's stderr (`<state-dir>/vpp-diag/vpp-<start>.log`):
+  `nix_lf_q_irq() … pf=2, vf=0` followed by `SQ=0
+  NIX_SQINT_SQB_ALLOC_FAIL` and `SQ=0 NIX_SQINT_LMT_ERR, errcode 6`. The
+  queue was filled past the buffers the NIC gave it, and the NIC stopped
+  taking anything into it. VPP is not told: every packet routed out of
+  that port is dropped by the NIC without its buffer coming back, so the
+  port is dark and VPP's buffer pool drains. Nothing but a fresh VPP
+  brings the queue back. The `ports` row reads `<port> (<device>) tx
+  queue 0 was disabled by the NIC (NIX_SQINT_LMT_ERR, errcode 6; …)`.
+- **a buffer pool almost empty**: under 5% of `show buffers`' total free
+  or cached. Receive queues are refilled from the pool, so an empty pool
+  stops receive on every port at once, while VPP, its API and every
+  route stay healthy. The `ports` row reads `vpp (buffer-pool/<pool>)
+  buffer pool <pool> is exhausted (…)`.
+
+One faulty scan is not acted on, because a saturated port can read full
+at both looks and a burst can draw the pool down. A queue or pool
 faulty at every scan for **20 s** is stuck:
 
 - the `ports` row turns Unhealthy and reads `PORT QUEUES STUCK:
@@ -6869,8 +6888,8 @@ journal names its path (`stuck port queues written down before VPP is
 replaced`). It holds:
 
 - VPP's view, taken while the stuck VPP still runs: `show device
-  debug`, `show errors`, `show hardware-interfaces detail`, `show
-  threads`;
+  debug`, `show buffers`, `show errors`, `show hardware-interfaces
+  detail`, `show threads`;
 - the NIC's view, from the kernel's RVU debugfs
   (`/sys/kernel/debug/octeontx2`): the resource map `rsrc_alloc`, and for
   the stuck queue's VF every NIX send-queue context (`nix/sq_ctx`) and
@@ -6896,6 +6915,43 @@ vppctl -s /run/packetframe/vpp/api.sock.cli show device debug | grep -E "^device
 vppctl -s /run/packetframe/vpp/api.sock.cli show errors | grep -i "no free tx"
 ethtool -S <port> | grep -iE "pause|cgx_txstat"
 dmesg | grep -E "AF not responding|NPA_AQ_ENQ|NIX_AF"
+```
+
+#### A send count below zero: `VPP SEND COUNT BELOW ZERO`
+
+The octeon driver's normal send path bounds what it hands a send queue
+only by its own count, `n_enq`: packets handed in, less buffers the NIC
+has freed back. It does not ask the NIC how full the queue is (only the
+traffic-manager path does). The NIC frees every segment of a chained
+packet, so each chained packet sent leaves the count one lower per
+extra segment, and over days it runs below zero. `show device debug`
+prints it unsigned, so it reads as a huge number above the queue's
+size:
+
+```
+n_enq 4274970260 sq_nb_desc 1024
+```
+
+From then on nothing bounds the queue, and a burst can overfill it:
+the NIC disables it, as above. A small negative count ends as a queue
+stuck at full (`no free tx slots`, one port dark); a large one ends with
+VPP handing the disabled queue every buffer it has, and nothing
+forwarding at all.
+
+The daemon reports each such queue once per VPP: a journal warning,
+`VPP SEND COUNT BELOW ZERO`, and a `vpp_tx_count_negative` event with
+the count. It does not restart VPP for it, since a VPP can run for days
+below zero without the burst that overfills the queue. A fresh VPP
+starts the count over, so replace VPP at a quiet time:
+
+```bash
+packetframe vpp restart
+```
+
+and watch the count on the fresh VPP:
+
+```bash
+vppctl -s /run/packetframe/vpp/api.sock.cli show device debug | grep -E "^device|sq_nb_desc"
 ```
 
 Taking the port out of steering moves its traffic to the kernel path

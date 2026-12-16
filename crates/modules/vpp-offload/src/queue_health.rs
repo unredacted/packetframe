@@ -1,5 +1,6 @@
 //! Whether VPP's ports can actually move packets: their queues' buffer
-//! pools and send queues, read off `show device debug`.
+//! pools and send queues, read off `show device debug` and `show
+//! buffers`, and the send-queue errors VPP's NIC library logs.
 //!
 //! ## Why verify needs this
 //!
@@ -28,9 +29,50 @@
 //!   read again before it is called stuck; a healthy one at line rate
 //!   sits at a few dozen descriptors. Full means `n_enq` equal to
 //!   `sq_nb_desc`, never above it: the octeon driver's count can run
-//!   below zero on a healthy port and prints unsigned, so a working
-//!   queue has been read at 4294958846 of 1024 (and that reading, judged
-//!   as full, restarted a healthy VPP on 0.6.12).
+//!   below zero and prints unsigned, so a working queue has been read at
+//!   4294958846 of 1024 (and that reading, judged as full, restarted a
+//!   healthy VPP on 0.6.12). A count below zero is not a fault, but it is
+//!   a hazard: see "A send count below zero" below.
+//! - **A send queue the NIC has disabled.** When a send queue is filled
+//!   past the buffers the NIC gave it, the NIC raises `SQB_ALLOC_FAIL`
+//!   and `LMT_ERR` on it and stops taking stores to it (`lmt_dis`). VPP
+//!   is not told: it keeps handing the queue packets, the NIC drops each
+//!   one without ever freeing its buffer, and the queue never works again
+//!   in this VPP. VPP's NIC library logs the interrupt to stderr
+//!   ([`nic_sq_errors`]), which is where it is read; one line is
+//!   decisive.
+//! - **A buffer pool almost empty** ([`buffer_faults`]): under
+//!   [`BUFFERS_FREE_MIN_PERCENT`] of it free. A port's receive queue is
+//!   refilled from the pool, so an empty pool stops receive on every port
+//!   at once. Whatever holds the buffers, VPP forwards nothing until it
+//!   gets them back, and a fresh VPP starts with a full pool.
+//!
+//! ## A send count below zero
+//!
+//! The octeon driver's normal send path bounds what it hands a send
+//! queue only by its own count, `n_enq`: packets handed in, minus buffers
+//! the NIC has freed back. It never asks the NIC how full the queue
+//! really is (only the traffic-manager path does). The NIC frees every
+//! segment of a chained packet, so each chained packet sent leaves the
+//! count one lower per extra segment. Over days it runs below zero, and
+//! from then on `size - n_enq` no longer bounds anything: a burst can
+//! overfill the queue, and the NIC disables it (above).
+//!
+//! On the reference deployment that was the whole of two outages. On
+//! 2026-12-12 one port's count had gone only a little below zero: the
+//! queue was disabled, the count climbed back to the queue's size and
+//! stopped there, and every packet routed out of that port was dropped
+//! at enqueue (the full-send-queue check above). On 2026-12-16 the same
+//! port's count stood near minus twenty million: nothing bounded it, VPP
+//! handed the disabled queue every buffer it had, receive stopped on
+//! every port, and the site forwarded nothing for six hours. Both VPPs'
+//! stderr carried `NIX_SQINT_SQB_ALLOC_FAIL` and `NIX_SQINT_LMT_ERR,
+//! errcode 6` for that queue.
+//!
+//! A count below zero is reported ([`negative_counts`]), once per queue
+//! per VPP, so an operator can replace VPP at a quiet time. It is not
+//! acted on: a VPP has run for days below zero without a burst to
+//! overfill it, and a restart costs the reload's interruption.
 //!
 //! Only what the driver prints is judged. A driver that prints neither
 //! line (anything but octeon today) is simply not checked, and a VPP
@@ -70,6 +112,12 @@
 //! every fresh VPP is something a restart does not fix, and restarting
 //! into it again and again would only add the reload's interruption to
 //! the drops. Inside the gap the fault stays on the `ports` row.
+//!
+//! The buffer pool and the NIC's send-queue errors are read on the same
+//! scans and follow the same rules. A disabled send queue stays disabled,
+//! so it is faulty at every scan and is replaced once [`WATCH_PERSIST`]
+//! has passed; a pool that a burst drew down refills between scans and
+//! starts over, as a queue that drains does.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -294,6 +342,238 @@ pub fn faults(first: &[DeviceQueues], second: Option<&[DeviceQueues]>) -> Vec<Qu
         }
     }
     out
+}
+
+/// The command whose output [`parse_buffers`] reads.
+pub const BUFFERS_COMMAND: &str = "show buffers";
+
+/// A buffer pool with less than this share of its buffers free (on the
+/// free list or in the threads' caches) is a fault ([`buffer_faults`]).
+/// A healthy VPP uses a few percent at line rate; the outage this exists
+/// for had 0 free and under 1% cached.
+pub const BUFFERS_FREE_MIN_PERCENT: u64 = 5;
+
+/// One pool from `show buffers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferPool {
+    pub name: String,
+    pub total: u64,
+    pub avail: u64,
+    pub cached: u64,
+}
+
+/// Read `show buffers`: the header names the columns, so a VPP that adds
+/// or moves one is still read by name. Some names are two words (`Pool
+/// Name`, `Data Size`) and every value one, so a column is found by its
+/// place counted from the end of the line, where the counts sit. Rows
+/// that do not have a number in every needed column are skipped.
+pub fn parse_buffers(text: &str) -> Vec<BufferPool> {
+    let mut cols: Option<(usize, usize, usize)> = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if w.first() == Some(&"Pool") && w.get(1) == Some(&"Name") {
+            let from_end = |k: &str| w.iter().position(|x| *x == k).map(|i| w.len() - 1 - i);
+            cols = (|| Some((from_end("Total")?, from_end("Avail")?, from_end("Cached")?)))();
+            continue;
+        }
+        let Some((t, a, c)) = cols else {
+            continue;
+        };
+        let n = |back: usize| {
+            w.len()
+                .checked_sub(1 + back)
+                .and_then(|i| w.get(i))
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        if let (Some(name), Some(total), Some(avail), Some(cached)) = (w.first(), n(t), n(a), n(c))
+        {
+            out.push(BufferPool {
+                name: (*name).to_string(),
+                total,
+                avail,
+                cached,
+            });
+        }
+    }
+    out
+}
+
+/// Pools with less than [`BUFFERS_FREE_MIN_PERCENT`] of their buffers
+/// free, as faults. Keyed on the pool, so [`QueueWatch`] follows each
+/// from scan to scan like a queue.
+pub fn buffer_faults(pools: &[BufferPool]) -> Vec<QueueFault> {
+    pools
+        .iter()
+        .filter(|p| p.total > 0 && (p.avail + p.cached) * 100 < p.total * BUFFERS_FREE_MIN_PERCENT)
+        .map(|p| QueueFault {
+            interface: "vpp".to_string(),
+            device: format!("buffer-pool/{}", p.name),
+            queue: "buffers".to_string(),
+            detail: format!(
+                "buffer pool {} is exhausted ({} free and {} cached of {}): no receive queue can \
+                 be refilled, so no port receives",
+                p.name, p.avail, p.cached, p.total
+            ),
+        })
+        .collect()
+}
+
+/// A send-queue error VPP's NIC library logged: which PF and VF, which
+/// send queue, and the interrupt it raised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqError {
+    pub pf: u32,
+    pub vf: u32,
+    pub sq: u32,
+    /// `NIX_SQINT_LMT_ERR, errcode 6`, `NIX_SQINT_SQB_ALLOC_FAIL`.
+    pub what: String,
+}
+
+/// Whether an interrupt leaves the send queue disabled. `LMT_ERR` is the
+/// one that sets `lmt_dis`; `SQB_ALLOC_FAIL` comes with it when the
+/// queue was overfilled, and `MNQ_ERR` and `SEND_ERR` stop the queue's
+/// metadescriptor engine. All four need a fresh queue.
+fn disables(what: &str) -> bool {
+    ["LMT_ERR", "SQB_ALLOC_FAIL", "MNQ_ERR", "SEND_ERR"]
+        .iter()
+        .any(|k| what.contains(&format!("NIX_SQINT_{k}")))
+}
+
+/// The send-queue errors in VPP's stderr, from the NIC library's
+/// interrupt lines:
+///
+/// ```text
+/// vpp[1]: oct/roc: nix_lf_q_irq():269 Queue_intr=0x1 qintx=0 pf=2, vf=0
+/// vpp[1]: oct/roc: nix_lf_q_irq():315 SQ=0 NIX_SQINT_LMT_ERR, errcode 6
+/// vpp[1]: oct/roc: nix_lf_q_irq():332 SQ=0 NIX_SQINT_SQB_ALLOC_FAIL
+/// ```
+///
+/// Each `SQ=` line belongs to the `pf=, vf=` named before it. A line
+/// without that is skipped: an error that cannot be put on a port is not
+/// acted on.
+pub fn nic_sq_errors(log: &str) -> Vec<SqError> {
+    let mut at: Option<(u32, u32)> = None;
+    let mut out = Vec::new();
+    for line in log.lines() {
+        if !line.contains("nix_lf_q_irq") {
+            continue;
+        }
+        if let (Some(pf), Some(vf)) = (after(line, "pf="), after(line, "vf=")) {
+            at = Some((pf, vf));
+            continue;
+        }
+        let Some(rest) = line.split("SQ=").nth(1) else {
+            continue;
+        };
+        let (Some((pf, vf)), Some(sq)) = (at, leading_number(rest)) else {
+            continue;
+        };
+        let what = rest
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim()
+            .to_string();
+        if what.starts_with("NIX_SQINT_") {
+            out.push(SqError { pf, vf, sq, what });
+        }
+    }
+    out
+}
+
+/// The number right after `key` (`pf=2,` → 2).
+fn after(line: &str, key: &str) -> Option<u32> {
+    leading_number(line.split(key).nth(1)?)
+}
+
+fn leading_number(s: &str) -> Option<u32> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+/// The send queues the NIC has disabled, as faults on the port they
+/// belong to. A port is VPP's VF 0 of a PF; its device is
+/// `pci/<domain>:<bus>:00.1` and the PF's number is its bus less one
+/// ([`crate::queue_report::pf_label`]). An error for a VF or PF no port
+/// in `devs` matches is dropped.
+pub fn sq_disabled_faults(devs: &[DeviceQueues], errors: &[SqError]) -> Vec<QueueFault> {
+    let mut out: Vec<QueueFault> = Vec::new();
+    for e in errors.iter().filter(|e| disables(&e.what)) {
+        let Some(d) = devs.iter().find(|d| {
+            let bdf = d.device.strip_prefix("pci/").unwrap_or(&d.device);
+            crate::queue_report::pf_label(bdf).as_deref() == Some(&format!("PF{}", e.pf))
+                && bdf.rsplit('.').next().and_then(|f| f.parse::<u32>().ok()) == Some(e.vf + 1)
+        }) else {
+            continue;
+        };
+        let queue = format!("tx {}", e.sq);
+        if let Some(f) = out
+            .iter_mut()
+            .find(|f| f.device == d.device && f.queue == queue)
+        {
+            if !f.detail.contains(&e.what) {
+                f.detail = f.detail.replacen(")", &format!("; {})", e.what), 1);
+            }
+            continue;
+        }
+        let iface = d
+            .queues
+            .iter()
+            .map(|(i, _)| i.clone())
+            .next()
+            .unwrap_or_else(|| d.device.clone());
+        out.push(QueueFault {
+            interface: iface,
+            device: d.device.clone(),
+            queue,
+            detail: format!(
+                "tx queue {} was disabled by the NIC ({}): it sends nothing again, and every \
+                 packet routed into it is lost with its buffer",
+                e.sq, e.what
+            ),
+        });
+    }
+    out
+}
+
+/// A send queue whose driver count has gone below zero (module docs, "A
+/// send count below zero").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegativeCount {
+    pub interface: String,
+    pub device: String,
+    pub queue: u32,
+    /// The count as the driver meant it: below zero.
+    pub count: i64,
+    pub size: u32,
+}
+
+/// The send queues reading above their size: a count below zero printed
+/// unsigned.
+pub fn negative_counts(devs: &[DeviceQueues]) -> Vec<NegativeCount> {
+    devs.iter()
+        .flat_map(|d| {
+            d.queues.iter().filter_map(move |(iface, q)| match q {
+                Queue::Tx {
+                    id,
+                    enq: Some((enq, size)),
+                } if *size > 0 && enq > size => Some(NegativeCount {
+                    interface: iface.clone(),
+                    device: d.device.clone(),
+                    queue: *id,
+                    count: i64::from(*enq) - (1i64 << 32),
+                    size: *size,
+                }),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// What one scan read: the faults, and the hazards to report.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueScan {
+    pub faults: Vec<QueueFault>,
+    pub negative: Vec<NegativeCount>,
 }
 
 /// What one [`QueueWatch`] scan concluded.
@@ -641,5 +921,170 @@ device 'pci/0002:03:00.1':
         let mut w = QueueWatch::default();
         assert_eq!(w.observe(Instant::now(), Vec::new()), WatchVerdict::Clear);
         assert!(w.stuck().is_empty());
+    }
+
+    /// `show buffers` as the reference deployment's VPP printed it with
+    /// its pool exhausted (2026-12-16), and healthy after a restart.
+    const BUFFERS_EXHAUSTED: &str = "\
+Pool Name            Index NUMA  Size  Data Size  Total  Avail  Cached   Used  
+default-numa-0         0     0   2304     2048   220752    0     1887   218865 
+";
+    const BUFFERS_HEALTHY: &str = "\
+Pool Name            Index NUMA  Size  Data Size  Total  Avail  Cached   Used  
+default-numa-0         0     0   2304     2048   220752 214837    970    4945  
+";
+
+    #[test]
+    fn buffers_parse_by_column_name() {
+        assert_eq!(
+            parse_buffers(BUFFERS_EXHAUSTED),
+            vec![BufferPool {
+                name: "default-numa-0".into(),
+                total: 220752,
+                avail: 0,
+                cached: 1887,
+            }]
+        );
+        assert!(parse_buffers("no such command\n").is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_pool_is_a_fault_and_a_healthy_one_is_not() {
+        let f = buffer_faults(&parse_buffers(BUFFERS_EXHAUSTED));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].device, "buffer-pool/default-numa-0");
+        assert!(
+            f[0].detail.contains("0 free and 1887 cached of 220752"),
+            "{}",
+            f[0].detail
+        );
+        assert!(buffer_faults(&parse_buffers(BUFFERS_HEALTHY)).is_empty());
+        // At the threshold exactly it is not yet a fault.
+        let edge = BufferPool {
+            name: "p".into(),
+            total: 100,
+            avail: 3,
+            cached: 2,
+        };
+        assert!(buffer_faults(std::slice::from_ref(&edge)).is_empty());
+        let under = BufferPool { avail: 2, ..edge };
+        assert_eq!(buffer_faults(&[under]).len(), 1);
+    }
+
+    /// VPP's stderr from both outages (2026-12-12 and 2026-12-16), with a
+    /// line the parser must skip.
+    const SQ_DISABLED_LOG: &str = "\
+vpp[1]: interface: hw_add_del_mac_address: vnet_dev_port_err: pci/0002:02:00.1 port 0: already exists
+vpp[1]: oct/roc: nix_lf_q_irq():269 Queue_intr=0x1 qintx=0 pf=2, vf=0
+vpp[1]: oct/roc: nix_lf_q_irq():283 RQ=0 NIX_RQINT_DROP
+vpp[1]: oct/roc: nix_lf_q_irq():298 CQ=0 NIX_CQERRINT_WR_FULL
+vpp[1]: oct/roc: nix_lf_q_irq():315 SQ=0 NIX_SQINT_LMT_ERR, errcode 6
+vpp[1]: oct/roc: nix_lf_q_irq():332 SQ=0 NIX_SQINT_SQB_ALLOC_FAIL
+vpp[1]: received signal SIGTERM, PC 0xffff8f99f22c
+";
+
+    #[test]
+    fn the_nic_send_queue_errors_parse_with_their_port() {
+        assert_eq!(
+            nic_sq_errors(SQ_DISABLED_LOG),
+            vec![
+                SqError {
+                    pf: 2,
+                    vf: 0,
+                    sq: 0,
+                    what: "NIX_SQINT_LMT_ERR, errcode 6".into(),
+                },
+                SqError {
+                    pf: 2,
+                    vf: 0,
+                    sq: 0,
+                    what: "NIX_SQINT_SQB_ALLOC_FAIL".into(),
+                },
+            ]
+        );
+        assert!(
+            nic_sq_errors("vpp[1]: SQ=0 NIX_SQINT_LMT_ERR\n").is_empty(),
+            "no port named"
+        );
+        assert!(nic_sq_errors("").is_empty());
+    }
+
+    #[test]
+    fn a_disabled_send_queue_is_a_fault_on_its_port() {
+        let devs = parse(INCIDENT);
+        let f = sq_disabled_faults(&devs, &nic_sq_errors(SQ_DISABLED_LOG));
+        assert_eq!(f.len(), 1, "both interrupts are one queue: {f:?}");
+        // PF2 is bus 03: the second device, octeon1/0.
+        assert_eq!(f[0].device, "pci/0002:03:00.1");
+        assert_eq!(f[0].interface, "octeon1/0");
+        assert_eq!(f[0].queue, "tx 0");
+        assert!(f[0].detail.contains("LMT_ERR"), "{}", f[0].detail);
+        assert!(f[0].detail.contains("SQB_ALLOC_FAIL"), "{}", f[0].detail);
+    }
+
+    #[test]
+    fn an_error_for_no_known_port_or_a_harmless_one_is_dropped() {
+        let devs = parse(INCIDENT);
+        let other = [SqError {
+            pf: 9,
+            vf: 0,
+            sq: 0,
+            what: "NIX_SQINT_LMT_ERR, errcode 6".into(),
+        }];
+        assert!(sq_disabled_faults(&devs, &other).is_empty());
+        let harmless = [SqError {
+            pf: 2,
+            vf: 0,
+            sq: 0,
+            what: "NIX_SQINT_SOMETHING_NEW".into(),
+        }];
+        assert!(sq_disabled_faults(&devs, &harmless).is_empty());
+    }
+
+    #[test]
+    fn a_disabled_queue_is_replaced_after_the_persist_time() {
+        let devs = parse(INCIDENT);
+        let errs = nic_sq_errors(SQ_DISABLED_LOG);
+        let t0 = Instant::now();
+        let mut w = QueueWatch::default();
+        assert_eq!(
+            w.observe(t0, sq_disabled_faults(&devs, &errs)),
+            WatchVerdict::Clear
+        );
+        assert!(matches!(
+            w.observe(t0 + WATCH_PERSIST, sq_disabled_faults(&devs, &errs)),
+            WatchVerdict::Restart(_)
+        ));
+    }
+
+    #[test]
+    fn counts_above_the_size_are_negative_counts() {
+        let text = "\
+device 'pci/0002:03:00.1':
+  Port 0:
+    Interface assigned, primary interface name is 'octeon1/0', RX node is 'octeon1/0-rx'
+    TX queue 0:
+      n_enq 4274970260 sq_nb_desc 1024 io_addr 0x1 lmt_addr 0x2
+device 'pci/0002:04:00.1':
+  Port 0:
+    Interface assigned, primary interface name is 'octeon3/0', RX node is 'octeon3/0-rx'
+    TX queue 0:
+      n_enq 59 sq_nb_desc 1024 io_addr 0x1 lmt_addr 0x2
+";
+        let n = negative_counts(&parse(text));
+        assert_eq!(
+            n,
+            vec![NegativeCount {
+                interface: "octeon1/0".into(),
+                device: "pci/0002:03:00.1".into(),
+                queue: 0,
+                count: -19_997_036,
+                size: 1024,
+            }]
+        );
+        assert!(
+            negative_counts(&parse(INCIDENT)).is_empty(),
+            "full is not negative"
+        );
     }
 }

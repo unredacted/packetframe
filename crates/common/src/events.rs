@@ -178,6 +178,11 @@ pub mod kind {
     /// (`port`, `queues`, `dead: true`), or none is any more (`dead:
     /// false`).
     pub const KERNEL_QUEUE_DEAD: &str = "kernel_queue_dead";
+    /// A steered VPP's send queue reads a driver count below zero
+    /// (`interface`, `device`, `queue`, `count`, `size`): the driver no
+    /// longer bounds what it hands the queue, so a burst can overfill it
+    /// and the NIC disable it. Once per queue per VPP.
+    pub const VPP_TX_COUNT_NEGATIVE: &str = "vpp_tx_count_negative";
     /// PacketFrame took a steered port's dead kernel receive queues out
     /// of its RSS indirection table, or put the table back (`port`,
     /// `queues`, `action`: `applied`, `failed`, `leaking`, `restored`,

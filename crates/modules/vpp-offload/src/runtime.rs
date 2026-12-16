@@ -849,6 +849,10 @@ struct Core {
     /// A steered VPP's port queues, read again every few seconds
     /// ([`crate::queue_health::QueueWatch`]).
     queue_watch: crate::queue_health::QueueWatch,
+    /// The send queues already reported with a count below zero
+    /// ([`crate::queue_health::negative_counts`]), keyed on the VPP's pid
+    /// so a fresh VPP reports again: `(pid, device, queue)`.
+    negative_reported: std::collections::HashSet<(i32, String, u32)>,
     /// The member ports' admin state, and the ports out of the ntuple
     /// work while down ([`crate::port_wait`]).
     port_watch: Option<crate::port_wait::PortWatch>,
@@ -2620,6 +2624,46 @@ fn seeded_fresh_door(
 }
 
 /// Wall-clock seconds now, which a seed's expiry is written in.
+/// Report each send queue whose driver count has gone below zero, once
+/// per queue per VPP ([`crate::queue_health`], "A send count below
+/// zero"): a journal warning and a `vpp_tx_count_negative` event. Not a
+/// fault and not acted on; it says the driver no longer bounds what it
+/// hands that queue, so a burst can overfill it and the NIC disable it.
+/// Entries for an earlier VPP are dropped, so a fresh VPP reports again.
+fn report_negative_counts(
+    reported: &mut std::collections::HashSet<(i32, String, u32)>,
+    pid: i32,
+    negative: &[crate::queue_health::NegativeCount],
+) {
+    reported.retain(|(p, _, _)| *p == pid);
+    for n in negative {
+        if !reported.insert((pid, n.device.clone(), n.queue)) {
+            continue;
+        }
+        tracing::warn!(
+            interface = %n.interface,
+            device = %n.device,
+            queue = n.queue,
+            count = n.count,
+            size = n.size,
+            "VPP SEND COUNT BELOW ZERO: the driver no longer bounds what it hands this send \
+             queue, so a burst can overfill it and the NIC then disables the queue (every \
+             packet routed out of the port is lost, and with it VPP's buffers). Replace VPP \
+             at a quiet time (`packetframe vpp restart`) to start the count over"
+        );
+        packetframe_common::events::Event::warn(
+            crate::MODULE_NAME,
+            packetframe_common::events::kind::VPP_TX_COUNT_NEGATIVE,
+        )
+        .field("interface", n.interface.as_str())
+        .field("device", n.device.as_str())
+        .field("queue", n.queue)
+        .field("count", n.count)
+        .field("size", n.size)
+        .emit();
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2870,6 +2914,7 @@ impl Runtime {
                 load_progress: None,
                 irq_guard: None,
                 queue_watch: crate::queue_health::QueueWatch::default(),
+                negative_reported: std::collections::HashSet::new(),
                 port_watch: None,
                 kernel_watch: KernelWatch::default(),
                 last_steer_audit: None,
@@ -3275,8 +3320,18 @@ impl Runtime {
         if !c.queue_watch.due(now) || !c.engine.is_connected() {
             return None;
         }
-        let faults = match c.engine.queue_fault_scan() {
-            Ok(f) => f,
+        // VPP's stderr, for the send-queue errors its NIC library logs:
+        // read here, off the engine's lock-free path, and only when a
+        // scan is due.
+        let nic_log = c.process.as_ref().and_then(|p| p.output_tail());
+        let pid = c.process.as_ref().map(|p| p.pid());
+        let faults = match c.engine.queue_fault_scan(nic_log.as_deref()) {
+            Ok(scan) => {
+                if let Some(pid) = pid {
+                    report_negative_counts(&mut c.negative_reported, pid, &scan.negative);
+                }
+                scan.faults
+            }
             Err(e) => {
                 tracing::debug!(error = %e, "port queue scan could not reach VPP");
                 // As verify does on the same scan: a reply still in flight
@@ -8235,6 +8290,44 @@ impl Effects for EffectsView {
 fn release_fence(f: &mut crate::fence::CoreFence, reason: &str, held: std::time::Duration) {
     if let Some(r) = f.release() {
         crate::fence::report(reason, held, &r);
+    }
+}
+
+#[cfg(test)]
+mod negative_count_tests {
+    use super::report_negative_counts;
+    use crate::queue_health::NegativeCount;
+    use std::collections::HashSet;
+
+    fn drifted() -> Vec<NegativeCount> {
+        vec![NegativeCount {
+            interface: "octeon1/0".into(),
+            device: "pci/0002:03:00.1".into(),
+            queue: 0,
+            count: -19_997_036,
+            size: 1024,
+        }]
+    }
+
+    #[test]
+    fn a_negative_count_is_reported_once_per_queue_per_vpp() {
+        let mut seen = HashSet::new();
+        report_negative_counts(&mut seen, 100, &drifted());
+        report_negative_counts(&mut seen, 100, &drifted());
+        assert_eq!(seen.len(), 1);
+        // A fresh VPP (another pid) reports again, and the old one's
+        // entries go.
+        report_negative_counts(&mut seen, 200, &drifted());
+        assert_eq!(
+            seen,
+            HashSet::from([(200, "pci/0002:03:00.1".to_string(), 0)])
+        );
+        report_negative_counts(&mut seen, 200, &[]);
+        assert_eq!(
+            seen.len(),
+            1,
+            "a recovered count is not forgotten within one VPP"
+        );
     }
 }
 

@@ -5732,8 +5732,8 @@ impl ConvergenceEngine {
                 // the full verify runs, so it needs the port-queue check
                 // as much as the full steer does: a dead buffer pool
                 // passes every probe here too (`crate::queue_health`).
-                match self.queue_fault_scan() {
-                    Ok(faults) => outcome.queue_faults = faults,
+                match self.queue_fault_scan(None) {
+                    Ok(scan) => outcome.queue_faults = scan.faults,
                     Err(e) => {
                         self.disconnect();
                         return Err(EngineError::Transport(e));
@@ -5828,8 +5828,8 @@ impl ConvergenceEngine {
                 // The FIB can be right and a port still pass nothing: a
                 // buffer pool that never initialised leaves it up, linked
                 // and routed (`crate::queue_health`).
-                match self.queue_fault_scan() {
-                    Ok(faults) => outcome.queue_faults = faults,
+                match self.queue_fault_scan(None) {
+                    Ok(scan) => outcome.queue_faults = scan.faults,
                     Err(e) => {
                         // As below: "could not ask", not a verdict.
                         self.disconnect();
@@ -5874,24 +5874,47 @@ impl ConvergenceEngine {
     /// The queues of VPP's ports that cannot pass traffic
     /// ([`crate::queue_health`]): ONE `show device debug`, and a second
     /// [`crate::queue_health::TX_RECHECK`] later only when a send queue
-    /// reads full, since one full reading can be a burst. A VPP that
-    /// refuses the command (no device CLI) judges nothing. Verify's read,
-    /// and the steady-state watch's ([`crate::queue_health::QueueWatch`]).
+    /// reads full, since one full reading can be a burst; ONE `show
+    /// buffers`; and the send-queue errors in `nic_log`, VPP's stderr
+    /// when the caller has it. A VPP that refuses a command judges
+    /// nothing from it. Verify's read, and the steady-state watch's
+    /// ([`crate::queue_health::QueueWatch`]).
     pub(crate) fn queue_fault_scan(
         &mut self,
-    ) -> Result<Vec<crate::queue_health::QueueFault>, TransportError> {
+        nic_log: Option<&str>,
+    ) -> Result<crate::queue_health::QueueScan, TransportError> {
         use crate::queue_health;
-        let Some(first) = self.device_debug()? else {
-            return Ok(Vec::new());
-        };
-        let first = queue_health::parse(&first);
-        let second = if queue_health::tx_suspect(&first) {
-            std::thread::sleep(queue_health::TX_RECHECK);
-            self.device_debug()?.map(|t| queue_health::parse(&t))
-        } else {
-            None
-        };
-        Ok(queue_health::faults(&first, second.as_deref()))
+        let mut scan = queue_health::QueueScan::default();
+        if let Some(first) = self.device_debug()? {
+            let first = queue_health::parse(&first);
+            let second = if queue_health::tx_suspect(&first) {
+                std::thread::sleep(queue_health::TX_RECHECK);
+                self.device_debug()?.map(|t| queue_health::parse(&t))
+            } else {
+                None
+            };
+            scan.faults = queue_health::faults(&first, second.as_deref());
+            if let Some(log) = nic_log {
+                let disabled =
+                    queue_health::sq_disabled_faults(&first, &queue_health::nic_sq_errors(log));
+                // A disabled queue the full-queue check also caught is
+                // one fault: the NIC's reason is the better one.
+                scan.faults.retain(|f| {
+                    !disabled
+                        .iter()
+                        .any(|d| d.device == f.device && d.queue == f.queue)
+                });
+                scan.faults.extend(disabled);
+            }
+            scan.negative = queue_health::negative_counts(&first);
+        }
+        if let Some(text) = self.cli_text(queue_health::BUFFERS_COMMAND)? {
+            scan.faults
+                .extend(queue_health::buffer_faults(&queue_health::parse_buffers(
+                    &text,
+                )));
+        }
+        Ok(scan)
     }
 
     /// `show device debug` over `cli_inband`; `None` when there is no
