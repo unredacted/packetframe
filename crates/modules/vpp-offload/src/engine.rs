@@ -8039,7 +8039,7 @@ mod tests {
             RouteState::NotInstalled(NotInstalled::Withheld)
         );
         let upsert = |i| PendingOp::Upsert {
-            nexthops: vec![nh(i)],
+            nexthops: vec![nh(i)].into(),
         };
         e.pending.withhold(q, upsert(9));
         e.pending.reject(v6("2001:db8::", 65), upsert(9));
