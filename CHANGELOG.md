@@ -28,7 +28,21 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.6.16] - UNRELEASED
+## [0.7.0] - 2026-12-17
+
+A performance release, and the release that pairs with VPP 26.10 build 39. Route ingest from BGP and BMP, the `packetframe-fib` mirror, the route ledger and its replica, VPP route sync, verification and resync all use less CPU and less memory on large tables, with no configuration change. A steered VPP is now replaced when the NIC has disabled one of its send queues or its buffer pool runs dry, the two ways a VPP stopped forwarding while every other check read healthy. And PacketFrame now binds to vpp-unifi's build 39 of VPP 26.10, which carries a labelled hotfix that stops the octeon driver overfilling a send queue in the first place. Configs, route ledgers and the route-ledger replica format carry over unchanged.
+
+### Upgrading from 0.6.15
+
+1. Install the 0.7.0 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`. VPP, its steering and its routes stay up.
+3. Install VPP 26.10 build 39 (vpp-unifi release `vpp-v26.10-69027bb09-hf29c0339e-octeon9-<distro>-arm64-b39`) over the running VPP, then `packetframe vpp restart`. The fresh VPP loads from the route mirror while the eBPF fast path carries traffic, and steering comes back once it verifies.
+
+- **PacketFrame 0.7.0 and VPP build 39 go together.** The VPP sampler plugin is built against build 39 and loads only on it: under build 33 VPP refuses it, VPP still starts, and flow export's VPP path is off. 0.6.15's plugin is refused by build 39 in the same way. Upgrade both in one window.
+- **Build 39 is not upstream VPP.** It is VPP 26.10 up to stable/2610 at 69027bb09 plus one patch, listed in the release's manifest. Without it, chained packets drive the octeon driver's send count below zero, and a burst can then overfill a send queue until the NIC disables it: one port goes dark, or VPP's whole buffer pool drains into the dead queue and nothing forwards. On a lab gateway, build 33 reproduced exactly that and build 39 held under the same load.
+- **The daemon may now replace VPP by itself** when the NIC has disabled a steered port's send queue, or when VPP's buffer pool stays under 5% free for 20 s, at most once every 15 min, as for a stuck send queue. The event log shows a `vpp_restart` with a request id starting `queues-`.
+- **`packetframe run` no longer trial-attaches XDP at startup**, so starting can no longer bounce links. Run `packetframe feasibility --config …` for per-interface trials, never on a live router.
+- **Rolling back** to 0.6.15: reinstall 0.6.15 the same way and put VPP build 33 back, since 0.6.15's sampler plugin needs it. Configs and route ledgers written by 0.7.0 are read by 0.6.15.
 
 ### Changes
 
@@ -75,6 +89,29 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - Full-table VPP resyncs use less temporary memory and pause incoming route updates for less time during the route feed walk. Existing configurations and route ledgers carry over unchanged. [#509](https://github.com/unredacted/packetframe/pull/509)
 - VPP route resyncs run faster and use less temporary memory, especially on smaller routing tables. No configuration changes are needed. [#505](https://github.com/unredacted/packetframe/pull/505)
 - PacketFrame now binds to VPP 26.10 build 39, vpp-unifi's labelled hotfix of stable/2610 at 69027bb09, which stops the octeon driver overfilling a send queue until the NIC disables it. The VPP sampler plugin is built against that build and only loads on it, so install it together with this release. [#519](https://github.com/unredacted/packetframe/pull/519)
+
+### Known limitations
+
+- The disabled-send-queue check reads VPP's stderr: the file the daemon gave a VPP it started, or a VPP adopted from an earlier daemon's file through its fd 2. A VPP whose stderr goes elsewhere is judged by the buffer pool and the full-queue check alone.
+- A send queue whose driver count is below zero is reported (`vpp_tx_count_negative`), not acted on. Build 39 stops the count drifting; on another VPP build, replace VPP at a quiet time with `packetframe vpp restart`.
+- Build 39's hotfix is meant for upstream VPP. Until a VPP release carries it, PacketFrame binds to the vpp-unifi hotfix build.
+
+### Install and verify
+
+When upgrading, follow steps 1 to 3 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.7.0/packetframe_0.7.0_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.7.0/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.7.0_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 69027bb09 with vpp-unifi hotfix hf29c0339e, build 39).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.6.15...v0.7.0
 
 ## [0.6.15] - 2026-12-13
 
