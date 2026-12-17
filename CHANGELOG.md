@@ -28,7 +28,19 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.7.1] - UNRELEASED
+## [0.7.1] - 2026-12-17
+
+A point release on 0.7.0 for VPP on RVU (OCTEON) NICs. The daemon no longer aborts when it reads the NIC's resource map from the kernel's debugfs, which it does when a busy port drops frames with some of its receive queues idle, when it writes a stuck-queue report, and at `packetframe detach` with an RSS workaround in force; 0.6.15 and 0.7.0 abort there. And `vpp_tx_count_negative` no longer fires for a send queue draining a burst under VPP build 39. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
+
+### Upgrading from 0.7.0
+
+1. Install the 0.7.1 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`. VPP, its steering and its routes stay up.
+
+- **From 0.6.15, follow 0.7.0's three upgrade steps with the 0.7.1 package.** 0.7.1 pairs with VPP 26.10 build 39 exactly as 0.7.0 does, and its sampler plugin loads only on build 39.
+- **The running VPP keeps the sampler plugin it loaded** until its next fresh start (`packetframe vpp restart`, or any restart the daemon orders); the 0.7.1 plugin speaks the same shared-memory protocol, so nothing needs restarting for this upgrade.
+- **An abort cost more than the restart.** A daemon that died this way left no route ledger, so the fast path loaded its table cold from the route source and an adopted, steered VPP was briefly unsteered while its FIB was read back. 0.7.1 removes the abort; it changes nothing about that recovery.
+- **Rolling back** to 0.7.0 needs no config change and brings the abort back. Rolling back to 0.6.15 also needs VPP build 33, as described under 0.7.0.
 
 ### Changes
 
@@ -36,6 +48,23 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 - The daemon no longer aborts when it reads the NIC's resource map. The OCTEON kernel's `rsrc_alloc` debugfs file ignores the read size and writes its whole table into whatever buffer it is given; read with `std::fs::read_to_string`, whose first read is 32 bytes, it overwrote the daemon's stack and the daemon died with `range end index … out of range for slice of length 32`. Every admin-function debugfs file is now read into a 1 MiB heap buffer. The read happens when the dead receive-queue watch looks at a kernel port, when a stuck-queue report is written, and at `packetframe detach` with an RSS workaround in force, so 0.6.15 and 0.7.0 are affected under the same conditions. [#521](https://github.com/unredacted/packetframe/pull/521)
 - `vpp_tx_count_negative` is raised only for a send count that is really below zero (the driver's `u32` with its top bit set). With VPP build 39 a count reads a little over the queue size while a burst drains, and 0.7.0 reported that as a count near minus 2^32. [#521](https://github.com/unredacted/packetframe/pull/521)
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.7.1/packetframe_0.7.1_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.7.1/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.7.1_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 69027bb09 with vpp-unifi hotfix hf29c0339e, build 39).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.7.0...v0.7.1
 
 ## [0.7.0] - 2026-12-17
 
