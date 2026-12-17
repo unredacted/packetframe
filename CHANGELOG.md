@@ -67,6 +67,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
 - PacketFrame updates the VPP route ledger faster when loading, replacing or restoring routes. Existing configurations and saved ledgers carry over unchanged. [#514](https://github.com/unredacted/packetframe/pull/514)
 - The fast-path programmer can now publish route updates and withdrawals while VPP rechecks a large table after a next-hop or local subnet change. [#498](https://github.com/unredacted/packetframe/pull/498)
+- PacketFrame takes less time to recheck large route feeds during VPP resyncs. [#516](https://github.com/unredacted/packetframe/pull/516)
 - When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
 - When adopting a running VPP from a route dump, PacketFrame skips rewriting routes whose complete paths already match and checks sampled paths again before steering. [#501](https://github.com/unredacted/packetframe/pull/501)
 - Full-table VPP resyncs use less temporary memory and pause incoming route updates for less time during the route feed walk. Existing configurations and route ledgers carry over unchanged. [#509](https://github.com/unredacted/packetframe/pull/509)
