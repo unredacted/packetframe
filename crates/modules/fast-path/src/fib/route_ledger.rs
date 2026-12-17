@@ -648,15 +648,12 @@ impl RouteLedger {
                 let v4 = cursor.v4_left > 0;
                 let at = u32::try_from(r.at)
                     .map_err(|_| corrupt("a route past 4 GiB into the record".into()))?;
-                let route =
+                let summary: RouteSummary =
                     read_route(&mut r, v4, &ledger.peers, &ledger.nexthops).map_err(corrupt)?;
-                let len = match route.prefix {
-                    IpPrefix::V4 { prefix_len, .. } | IpPrefix::V6 { prefix_len, .. } => prefix_len,
-                };
                 if v4 {
-                    v4_at.push((at, len));
+                    v4_at.push((at, summary.prefix_len));
                 } else {
-                    v6_at.push((at, len));
+                    v6_at.push((at, summary.prefix_len));
                 }
                 let c = if v4 {
                     cursor.v4_left -= 1;
@@ -666,7 +663,7 @@ impl RouteLedger {
                     &mut seen.v6
                 };
                 c.prefixes += 1;
-                c.advertisements += route.adverts.len() as u32;
+                c.advertisements += summary.advertisements;
             }
             if r.remaining() != 0 {
                 return Err(corrupt("trailing bytes after the last route".into()));
@@ -775,12 +772,54 @@ impl RouteLedger {
     }
 }
 
-fn read_route(
+/// All the initial walk needs to order the seed and check the counts.
+struct RouteSummary {
+    prefix_len: u8,
+    advertisements: u32,
+}
+
+/// Specialise the same checked parser for validation and iteration. Only
+/// the iterators need storage for the advertisements and their nexthops.
+trait RouteOutput {
+    fn new(prefix: IpPrefix, n: usize) -> Self;
+    fn adverts_mut(&mut self) -> Option<&mut Vec<LedgerAdvert>>;
+}
+
+impl RouteOutput for RouteSummary {
+    fn new(prefix: IpPrefix, n: usize) -> Self {
+        let prefix_len = match prefix {
+            IpPrefix::V4 { prefix_len, .. } | IpPrefix::V6 { prefix_len, .. } => prefix_len,
+        };
+        Self {
+            prefix_len,
+            advertisements: n as u32,
+        }
+    }
+
+    fn adverts_mut(&mut self) -> Option<&mut Vec<LedgerAdvert>> {
+        None
+    }
+}
+
+impl RouteOutput for LedgerRoute {
+    fn new(prefix: IpPrefix, n: usize) -> Self {
+        Self {
+            prefix,
+            adverts: Vec::with_capacity(n),
+        }
+    }
+
+    fn adverts_mut(&mut self) -> Option<&mut Vec<LedgerAdvert>> {
+        Some(&mut self.adverts)
+    }
+}
+
+fn read_route<T: RouteOutput>(
     r: &mut Reader<'_>,
     v4: bool,
     peers: &[PeerId],
     nexthops: &[IpAddr],
-) -> Result<LedgerRoute, String> {
+) -> Result<T, String> {
     let prefix_len = r.u8()?;
     let prefix = if v4 {
         if prefix_len > 32 {
@@ -806,7 +845,7 @@ fn read_route(
     if n == 0 {
         return Err(format!("{prefix:?} with no advertisements"));
     }
-    let mut adverts = Vec::with_capacity(n);
+    let mut route = T::new(prefix, n);
     for _ in 0..n {
         let peer = r.varint()? as usize;
         let peer = *peers
@@ -832,23 +871,28 @@ fn read_route(
         if m == 0 {
             return Err(format!("{prefix:?}: an advertisement with no nexthop"));
         }
-        let mut nhs = Vec::with_capacity(m);
+        let mut output = route
+            .adverts_mut()
+            .map(|adverts| (adverts, Vec::with_capacity(m)));
         for _ in 0..m {
             let i = r.varint()? as usize;
-            nhs.push(
-                *nexthops
-                    .get(i)
-                    .ok_or_else(|| format!("{prefix:?} names nexthop {i} of {}", nexthops.len()))?,
-            );
+            let nh = nexthops
+                .get(i)
+                .ok_or_else(|| format!("{prefix:?} names nexthop {i} of {}", nexthops.len()))?;
+            if let Some((_, nhs)) = &mut output {
+                nhs.push(*nh);
+            }
         }
-        adverts.push(LedgerAdvert {
-            peer,
-            path_id,
-            local_pref,
-            nexthops: nhs,
-        });
+        if let Some((adverts, nexthops)) = output {
+            adverts.push(LedgerAdvert {
+                peer,
+                path_id,
+                local_pref,
+                nexthops,
+            });
+        }
     }
-    Ok(LedgerRoute { prefix, adverts })
+    Ok(route)
 }
 
 // --- Refusal, and the start's decision ---------------------------------
@@ -2257,6 +2301,77 @@ mod tests {
         }
     }
 
+    /// Reach the route checks past the checksum, including corruption
+    /// after a valid IPv4 section. No part of such a record may seed.
+    #[test]
+    fn malformed_routes_with_a_valid_checksum_are_refused_whole() {
+        let one = FamilyCounts {
+            prefixes: 1,
+            advertisements: 1,
+        };
+        let hops = [v4nh(1)];
+        let mut encoder =
+            LedgerEncoder::new(&meta(), LedgerCounts { v4: one, v6: one }, &[PEER], &hops);
+        let v4_at = encoder.out.len();
+        encoder
+            .route(
+                routes()[0].prefix,
+                &[AdvertRef {
+                    peer: PEER,
+                    path_id: None,
+                    local_pref: None,
+                    nexthops: &hops,
+                }],
+            )
+            .unwrap();
+        let mut body = encoder.out;
+        let v6_at = body.len();
+        body.push(128);
+        body.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+
+        let refused = |mut bytes: Vec<u8>, reason: &str| {
+            bytes.extend_from_slice(&fnv1a(&bytes).to_le_bytes());
+            match RouteLedger::decode(bytes) {
+                Err(Refusal::Corrupt(why)) => {
+                    assert!(why.contains(reason), "{why}, expected {reason}")
+                }
+                other => panic!("expected {reason}, got {other:?}"),
+            }
+        };
+        for (at, len) in [(v4_at, 33), (v6_at, 129)] {
+            let mut bytes = body.clone();
+            bytes[at] = len;
+            refused(bytes, &format!("length /{len}"));
+        }
+        refused(body[..v6_at + 16].to_vec(), "ends mid-field");
+
+        // The last route's tail: advert count, then peer index, flags,
+        // optional fields, nexthop count and indices per advertisement.
+        let bad_tail = |tail: &[u8], reason| {
+            let mut bytes = body.clone();
+            bytes.extend_from_slice(tail);
+            refused(bytes, reason);
+        };
+        bad_tail(&[0], "no advertisements");
+        bad_tail(&[2, 0, 0, 1, 0], "claims 2 items");
+        bad_tail(&[1, 1, 0, 1, 0], "names peer 1 of 1");
+        bad_tail(&[2, 0, 0, 1, 0, 1, 0, 1, 0], "names peer 1 of 1");
+        bad_tail(&[1, 0, 4, 1, 0], "unknown advertisement flags");
+        for flag in [FLAG_PATH_ID, FLAG_LOCAL_PREF] {
+            let mut tail = vec![1, 0, flag];
+            put_varint(&mut tail, u64::from(u32::MAX) + 1);
+            bad_tail(&tail, "does not fit 32 bits");
+            bad_tail(&[1, 0, flag, 0x80, 0x80], "ends mid-field");
+        }
+        bad_tail(&[1, 0, 0, 0, 0], "no nexthop");
+        bad_tail(&[1, 0, 0, 2, 0], "claims 2 items");
+        bad_tail(&[1, 0, 0, 2, 0, 1], "names nexthop 1 of 1");
+        bad_tail(&[1, 0, 0, 1, 0x80], "ends mid-field");
+        bad_tail(&[0x80; 10], "varint runs past 64 bits");
+        bad_tail(&[2, 0, 0, 1, 0, 0, 0, 1, 0], "where its header declares");
+        bad_tail(&[1, 0, 0, 1, 0, 0], "trailing bytes");
+    }
+
     /// A seed reads longest prefix first within each family, IPv4 before
     /// IPv6, whatever order the writer used, so a covering route never
     /// reaches the live FIB before the more-specific routes under it.
@@ -2277,6 +2392,20 @@ mod tests {
                 },
             );
         }
+        // A second /128 must follow the first, with even the widest
+        // optional fields and the order of the nexthops intact.
+        rs.push(LedgerRoute {
+            prefix: IpPrefix::V6 {
+                addr: "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets(),
+                prefix_len: 128,
+            },
+            adverts: vec![LedgerAdvert {
+                peer: PEER,
+                path_id: Some(u32::MAX),
+                local_pref: Some(u32::MAX),
+                nexthops: vec![v6nh(2), v6nh(1)],
+            }],
+        });
         let ledger = RouteLedger::decode(encode(&meta(), &rs).unwrap()).unwrap();
         assert_eq!(ledger.routes().collect::<Vec<_>>(), rs, "record order kept");
 
@@ -2302,6 +2431,7 @@ mod tests {
         }
         assert_eq!(lens[0], (true, 32));
         assert_eq!(lens[v6_from - 1], (true, 0), "the default route last");
+        assert_eq!(&seed[v6_from..v6_from + 2], &rs[rs.len() - 2..]);
     }
 
     #[test]

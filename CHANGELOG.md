@@ -41,26 +41,35 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - Fast-path uses less memory for the destination caches in `kernel-fib` mode and for the sample ring without `module flow-export`. You can still enable `fib-cache` on reload in `compare` and `packetframe-fib`. [#493](https://github.com/unredacted/packetframe/pull/493)
 - BGP and BMP batch changes within each UPDATE. A fully confirmed replay skips the full FIB sweep and still retries outstanding repairs. Expired periodic replica requests no longer start a snapshot. [#496](https://github.com/unredacted/packetframe/pull/496)
 - XDP and tc can skip allowlist trie lookups when an address family has zero or one prefix. No configuration change is needed. `packetframe vpp interfaces --per-thread` shows received packet counts by thread over the sample interval. [#499](https://github.com/unredacted/packetframe/pull/499)
+- `packetframe-fib` validates saved route ledgers faster during warm starts. Existing ledgers and configurations carry over unchanged. [#507](https://github.com/unredacted/packetframe/pull/507)
 - A route-ledger seed waiting for CPU can move to a quieter CPU within its existing control-plane placement. `route_ledger_seeded` reports chunk duration, CPU time and runnable wait where available, and how many times the seed moved. [#500](https://github.com/unredacted/packetframe/pull/500)
+- `packetframe-fib` installs multi-prefix BGP and BMP updates faster on kernels that support batched writes. Single-prefix updates still apply immediately. [#510](https://github.com/unredacted/packetframe/pull/510)
 
 **flow-export**
 
+- IPFIX spends less time looking up origin ASes for IPv6 flows, especially when routes use few prefix lengths. No configuration change is needed. [#508](https://github.com/unredacted/packetframe/pull/508)
 - IPFIX uses less temporary memory when the sampling rate changes or the exporter stops. The half-second shutdown send window is unchanged. [#488](https://github.com/unredacted/packetframe/pull/488)
+- When a route source supplies origin AS numbers, IPFIX spends less time exporting flows to multiple privacy profiles. Each profile gets the same origin AS numbers for a flow and keeps its own address privacy rules. [#504](https://github.com/unredacted/packetframe/pull/504)
 
 **neigh-snoop**
 
 - Route-server coverage uses less memory and spends less time in the capture engine when many received prefixes share a next hop. Coverage counts and configuration stay the same. [#485](https://github.com/unredacted/packetframe/pull/485)
+- Lowering `table-max` on reload takes less time when many neighbours must be evicted. The least recently seen entries are still evicted first. [#506](https://github.com/unredacted/packetframe/pull/506)
 
 **vpp-offload**
 
 - Checking unchanged routes that share next hops takes less CPU, and a fresh route load uses less temporary memory. No configuration changes are needed. [#494](https://github.com/unredacted/packetframe/pull/494)
 - PacketFrame uses less CPU to install or replace VPP routes when many prefixes share the same next hops. No configuration changes are needed. [#511](https://github.com/unredacted/packetframe/pull/511)
+- VPP route checks keep reusing previously resolved paths when a batch reaches 256 distinct next-hop lists. [#503](https://github.com/unredacted/packetframe/pull/503)
 - Full-table VPP verification now uses temporary memory proportional to the number of probes and checks the same routes in the same order for a given ledger and seed. [#486](https://github.com/unredacted/packetframe/pull/486)
 - IPv4 updates refused by VPP and routes waiting for an interface index no longer block unrelated updates. They stay pending until resolved, and retries alone no longer extend the resync deadline. [#497](https://github.com/unredacted/packetframe/pull/497)
 - PacketFrame now drains bursts from the VPP route feed without waiting for the next idle poll between full batches, even when the routes are already up to date. [#489](https://github.com/unredacted/packetframe/pull/489)
+- PacketFrame updates the VPP route ledger faster when loading, replacing or restoring routes. Existing configurations and saved ledgers carry over unchanged. [#514](https://github.com/unredacted/packetframe/pull/514)
 - The fast-path programmer can now publish route updates and withdrawals while VPP rechecks a large table after a next-hop or local subnet change. [#498](https://github.com/unredacted/packetframe/pull/498)
 - When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
 - When adopting a running VPP from a route dump, PacketFrame skips rewriting routes whose complete paths already match and checks sampled paths again before steering. [#501](https://github.com/unredacted/packetframe/pull/501)
+- Full-table VPP resyncs use less temporary memory and pause incoming route updates for less time during the route feed walk. Existing configurations and route ledgers carry over unchanged. [#509](https://github.com/unredacted/packetframe/pull/509)
+- VPP route resyncs run faster and use less temporary memory, especially on smaller routing tables. No configuration changes are needed. [#505](https://github.com/unredacted/packetframe/pull/505)
 
 ## [0.6.15] - 2026-12-13
 
