@@ -819,6 +819,74 @@ pub struct ResyncWalk {
     /// What the walk rebuilds of the engine's own view, kept here between
     /// slices and swapped in while one runs ([`Rebuilt`]).
     rebuilt: Rebuilt,
+    rows: ResyncRows,
+}
+
+/// Read ahead only within one source slice. The live feed usually follows
+/// ledger order, but the source owns its cursor and can visit in any order.
+/// Keep the allocation across slices, never the answers.
+#[derive(Default)]
+struct ResyncRows {
+    window: Vec<(PrefixKey, crate::sink::RouteState, Option<PathSetId>)>,
+    next: usize,
+    hits: usize,
+    budget: usize,
+}
+
+impl ResyncRows {
+    fn begin_slice(&mut self, max: usize) {
+        self.window.clear();
+        self.next = 0;
+        self.hits = 0;
+        self.budget = max;
+    }
+
+    fn refill(&mut self, ledger: &RouteLedger, key: PrefixKey) {
+        // Probe 32 rows first, even for an unlimited walk. Expand only
+        // when most of the last block helped. A sparse or disjoint source
+        // then falls back to point lookups for the rest of this slice.
+        let limit = if self.window.is_empty() {
+            32
+        } else if self.hits * 2 > self.window.len() {
+            256
+        } else {
+            self.budget = 0;
+            return;
+        };
+        let count = limit.min(self.budget);
+        self.window.clear();
+        self.window.reserve_exact(count);
+        self.window.extend(ledger.resync_rows(key).take(count));
+        self.next = 0;
+        self.hits = 0;
+        self.budget = if self.window.len() < count {
+            0 // End of ledger. Later out-of-order keys still get a lookup.
+        } else {
+            self.budget - count
+        };
+    }
+
+    fn lookup(
+        &mut self,
+        ledger: &RouteLedger,
+        key: PrefixKey,
+    ) -> Option<(crate::sink::RouteState, Option<PathSetId>)> {
+        if self.next == self.window.len() && self.budget > 1 {
+            self.refill(ledger, key);
+        }
+        while let Some(&(candidate, state, via)) = self.window.get(self.next) {
+            if candidate == key {
+                self.next += 1;
+                self.hits += 1;
+                return Some((state, via));
+            }
+            if candidate > key {
+                break;
+            }
+            self.next += 1;
+        }
+        ledger.resync_row(key)
+    }
 }
 
 /// A [`ResyncWalk`] every slice of which is done: the only kind
@@ -5402,6 +5470,7 @@ impl ConvergenceEngine {
             plan: ResyncPlan::default(),
             seen: (!pristine).then(|| SeenPrefixes::new(src.route_count())),
             ops,
+            rows: ResyncRows::default(),
             // Rebuilt from this walk, so a prefix the mirror dropped while
             // we were not looking leaves the count too.
             rebuilt: Rebuilt {
@@ -5439,6 +5508,8 @@ impl ConvergenceEngine {
     ) -> WalkSlice {
         self.swap_rebuilt(&mut walk.rebuilt);
         let mut left = max.max(1);
+        walk.rows
+            .begin_slice(if self.ledger.is_empty() { 0 } else { left });
         let done = loop {
             if left == 0 {
                 break false;
@@ -5631,7 +5702,11 @@ impl ConvergenceEngine {
         // it resolves to now, so re-sending it would replace a route
         // with itself. Anything owed for it from before this walk is
         // an OLDER intent, and goes.
-        if self.installed_unchanged(prefix, &scoped, paths) {
+        let row = walk.rows.lookup(&self.ledger, prefix.into());
+        if row
+            .and_then(|(_, via)| via)
+            .is_some_and(|via| self.matches_paths(via, &scoped, paths))
+        {
             ops.put(&mut self.pending, WalkOp::Discard(prefix));
             plan.unchanged += 1;
             return;
@@ -5642,7 +5717,7 @@ impl ConvergenceEngine {
         // or not a next hop resolves at this moment: see
         // [`Disturbance`].
         if matches!(
-            self.ledger.state_of(prefix),
+            row.map(|(state, _)| state),
             Some(crate::sink::RouteState::Installed | crate::sink::RouteState::Installing { .. })
         ) {
             plan.family_mut(&prefix).replaces += 1;
@@ -5675,6 +5750,10 @@ impl ConvergenceEngine {
         let Some(via) = self.ledger.installed_via(prefix) else {
             return false;
         };
+        self.matches_paths(via, nexthops, paths)
+    }
+
+    fn matches_paths(&self, via: PathSetId, nexthops: &[IpAddr], paths: &mut BatchPaths) -> bool {
         paths.lookup(nexthops, || self.desired_path_id(nexthops)) == Some(via)
     }
 
@@ -7904,6 +7983,108 @@ mod tests {
         assert_eq!(other, via, "new ledger reused the numeric ID");
         e.ledger.adopt_recorded(p, Some(other));
         assert!(!unchanged(&mut e));
+    }
+
+    #[test]
+    fn resync_rows_bound_read_ahead_and_forget_it_between_slices() {
+        use crate::sink::RouteState;
+        let mut e = engine();
+        let p = |i| v4(192, 0, 2, i, 32);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        for i in 0..=255 {
+            e.ledger.adopt_recorded(p(i), Some(via));
+        }
+        let mut rows = ResyncRows::default();
+        let installed = Some((RouteState::Installed, Some(via)));
+        rows.begin_slice(40);
+        for i in 0..33 {
+            assert_eq!(rows.lookup(&e.ledger, p(i).into()), installed);
+        }
+        assert_eq!((rows.window.len(), rows.budget), (8, 0));
+        // This key was read ahead, but the old paths no longer prove a match.
+        e.ledger.classify_resolved(p(33), 1);
+        rows.begin_slice(usize::MAX);
+        assert_eq!(
+            rows.lookup(&e.ledger, p(33).into()),
+            Some((RouteState::Installing { replacing: true }, None))
+        );
+        // Jump after half the probe. Even an unbounded walk stops reading
+        // ahead, and a late key below the window still gets its own answer.
+        for i in (34..49).chain([200, 201, 2]) {
+            assert_eq!(rows.lookup(&e.ledger, p(i).into()), installed);
+        }
+        assert_eq!((rows.window.len(), rows.budget), (32, 0));
+        rows.begin_slice(1);
+        assert_eq!(rows.lookup(&e.ledger, p(9).into()), installed);
+        assert!(rows.window.is_empty());
+    }
+
+    #[test]
+    fn resync_rows_distinguish_in_flight_unknown_and_out_of_order_routes() {
+        use crate::sink::{NotInstalled, PendingOp, RouteState};
+        let mut e = engine_carrying(FamilyPolicy::Both).with_v6_capacity(0);
+        e.port_index.insert("eth4", None, 3);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        let p = |len| v4(192, 0, 2, 0, len);
+        let q = v6("2001:db8::", 64);
+        for len in [24, 25, 27, 31] {
+            e.ledger.adopt_recorded(p(len), Some(via));
+        }
+        e.ledger.classify_resolved(p(25), 1); // replacing, still has the old paths
+        e.ledger.adopt_installed(p(26)); // unknown paths
+        e.ledger.classify_resolved(p(29), 0);
+        e.ledger.classify_resolved(p(30), 1); // first install
+        assert_eq!(
+            e.ledger.classify_resolved(q, 1),
+            RouteState::NotInstalled(NotInstalled::Withheld)
+        );
+        let upsert = |i| PendingOp::Upsert {
+            nexthops: vec![nh(i)],
+        };
+        e.pending.withhold(q, upsert(9));
+        e.pending.reject(v6("2001:db8::", 65), upsert(9));
+        e.pending.withdraw(p(31));
+        let src = Mirror {
+            routes: [p(24), p(25), p(26), p(28), p(29), p(30), q, p(31)]
+                .into_iter()
+                .map(|p| (p, vec![nh(1)]))
+                .collect(),
+            devices: vec![(nh(1), "eth4".into())],
+        };
+        let expected = ResyncPlan {
+            upserts: 6,
+            unchanged: 2,
+            withdrawals: 1,
+            v4: Disturbance {
+                withdrawals: 1,
+                replaces: 3,
+                additions: 2,
+            },
+            v6: Disturbance {
+                additions: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(e.begin_resync_judged(&src, &mut |_| false), Err(expected));
+        assert_eq!(e.pending.withheld_len(), 1);
+        assert_eq!(e.pending.rejected_len(), 1);
+        assert!(e.pending.owes(p(31)));
+        assert_eq!(e.begin_resync_judged(&src, &mut |_| true), Ok(expected));
+        assert_eq!(e.pending.withheld_len(), 0);
+        assert_eq!(e.pending.rejected_len(), 0);
+        assert_eq!(
+            e.pending.drain_batch(16),
+            vec![
+                (p(25), upsert(1)),
+                (p(26), upsert(1)),
+                (p(27), PendingOp::Withdraw),
+                (p(28), upsert(1)),
+                (p(29), upsert(1)),
+                (p(30), upsert(1)),
+                (q, upsert(1))
+            ]
+        );
     }
 
     #[test]

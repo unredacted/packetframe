@@ -1461,6 +1461,10 @@ struct Slot {
 }
 
 impl Slot {
+    fn installed_via(self) -> Option<PathSetId> {
+        (self.state == RouteState::Installed && self.via != UNKNOWN_PATHS).then_some(self.via)
+    }
+
     fn installed(via: Option<PathSetId>) -> Self {
         Self {
             state: RouteState::Installed,
@@ -1770,13 +1774,22 @@ impl RouteLedger {
     /// installed prefix whose paths are uncertain (e.g. a mixed dump
     /// row) — the caller must then assume nothing about them.
     pub fn installed_via(&self, prefix: IpPrefix) -> Option<PathSetId> {
-        match self.state.get(&prefix.into()) {
-            Some(Slot {
-                state: RouteState::Installed,
-                via,
-            }) if *via != UNKNOWN_PATHS => Some(*via),
-            _ => None,
-        }
+        self.state.get(&prefix.into())?.installed_via()
+    }
+
+    /// Both facts a resync needs, from a single lookup even on a replacement.
+    pub(crate) fn resync_row(&self, key: PrefixKey) -> Option<(RouteState, Option<PathSetId>)> {
+        self.state.get(&key).map(|s| (s.state, s.installed_via()))
+    }
+
+    /// The same facts in ledger order, starting at or above `from`.
+    pub(crate) fn resync_rows(
+        &self,
+        from: PrefixKey,
+    ) -> impl Iterator<Item = (PrefixKey, RouteState, Option<PathSetId>)> + '_ {
+        self.state
+            .range(from..)
+            .map(|(&k, s)| (k, s.state, s.installed_via()))
     }
 
     /// Every `Installed` prefix with the path set VPP is recorded
