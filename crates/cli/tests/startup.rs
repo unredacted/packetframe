@@ -1,12 +1,28 @@
 #![cfg(all(target_os = "linux", feature = "fast-path"))]
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+
+/// The CLI under test. cargo bakes in the path it built, which in the
+/// hardware-test bundle names the build machine (or cross container);
+/// there the binary is staged one directory above `tests/`.
+fn packetframe_bin() -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_packetframe"));
+    if built.exists() {
+        return built;
+    }
+    let exe = std::env::current_exe().unwrap();
+    exe.parent()
+        .and_then(|tests| tests.parent())
+        .unwrap()
+        .join("packetframe")
+}
 
 fn invoke(command: &str, mode: &str) -> Output {
     // procfs can never satisfy the required bpffs check. The old loader
     // still ran the trial before looking at the result of that check.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_packetframe"))
+    let mut child = Command::new(packetframe_bin())
         .args([command, "--config", "/dev/stdin"])
         .env("RUST_LOG", "debug")
         .stdin(Stdio::piped())
