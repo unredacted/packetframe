@@ -21,13 +21,13 @@ use std::time::Duration;
 use packetframe_common::fib::IpPrefix;
 use packetframe_vpp_offload::fib_sync::{Drainer, FamilyPolicy, PortIndex, ResolvedPath};
 use packetframe_vpp_offload::sink::{Capacity, NexthopMap, PendingMap, RouteLedger, RouteState};
-use packetframe_vpp_offload::vpp_api::codec::{Encode, SOCKCLNT_CREATE_MSG_ID};
+use packetframe_vpp_offload::vpp_api::codec::{Decode, Decoder, Encode, SOCKCLNT_CREATE_MSG_ID};
 #[path = "common/wire.rs"]
 mod wire;
 use wire::{id_for, read_frame, request_context, write_frame};
 
 use packetframe_vpp_offload::vpp_api::generated::{
-    IpRouteAddDelReply, MessageTableEntry, SockclntCreateReply, MESSAGE_META,
+    IpRouteAddDel, IpRouteAddDelReply, MessageTableEntry, SockclntCreateReply, MESSAGE_META,
 };
 use packetframe_vpp_offload::vpp_api::Transport;
 
@@ -42,6 +42,8 @@ enum Answer {
     Ok,
     /// VPP rejected this specific route.
     Retval(i32),
+    /// Check the actual paths before returning this route's retval.
+    Inspect(fn(&IpRouteAddDel) -> i32),
     /// Stop answering and drop the connection.
     Hangup,
 }
@@ -142,6 +144,12 @@ impl Fake {
                 let retval = match answer {
                     Answer::Ok => 0,
                     Answer::Retval(v) => v,
+                    Answer::Inspect(check) => {
+                        let mut d = Decoder::new(&req);
+                        let msg = IpRouteAddDel::decode(&mut d).unwrap();
+                        assert_eq!(d.remaining(), 0);
+                        check(&msg)
+                    }
                     Answer::Hangup => return,
                 };
                 let ctx = request_context(&req);
@@ -252,6 +260,203 @@ fn a_window_smaller_than_the_batch_still_drains_all_of_it() {
         .expect("drain");
     assert_eq!(stats.installed, 50);
     assert_eq!(fake.handled.load(Ordering::SeqCst), 50);
+}
+
+#[test]
+fn shared_paths_preserve_wire_order_and_duplicates_across_windows() {
+    use packetframe_vpp_offload::fib_sync::path_key;
+    let fake = Fake::start(
+        "order",
+        vec![Answer::Inspect(|msg| {
+            let a = nh(192, 0, 2, 1);
+            let b = nh(192, 0, 2, 2);
+            let expected = match msg.route.prefix.address.un.0[3] % 3 {
+                0 => vec![a, b],
+                1 => vec![b, a],
+                _ => vec![a, b, a],
+            };
+            assert_eq!(
+                msg.route
+                    .paths
+                    .iter()
+                    .map(|p| path_key(p).nexthop)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            0
+        })],
+        None,
+    );
+    let mut t = fake.connect();
+    let (mut pending, mut ledger, ports, mut map) = fixture();
+    let a = nh(192, 0, 2, 1);
+    let b = nh(192, 0, 2, 2);
+    map.set_device(b, "eth3");
+    let p = |i| v4(198, 51, 100, i, 32);
+    for (i, hops) in [vec![a, b], vec![b, a], vec![a, b, a]]
+        .into_iter()
+        .cycle()
+        .take(12)
+        .enumerate()
+    {
+        pending.upsert(p(i as u8), hops);
+    }
+    let calls = std::cell::Cell::new(0);
+    let stats = Drainer::new(2)
+        .drain(
+            &mut pending,
+            &mut ledger,
+            &|hops| {
+                calls.set(calls.get() + 1);
+                resolver(&map)(hops)
+            },
+            &ports,
+            &mut t,
+            12,
+        )
+        .unwrap();
+    assert_eq!(calls.get(), 3);
+    assert_eq!(stats.installed, 12);
+    let via = ledger.installed_via(p(0)).unwrap();
+    for i in 0..12 {
+        assert_eq!(ledger.installed_via(p(i)), Some(via));
+    }
+}
+
+#[test]
+fn a_full_cache_keeps_hits_and_falls_back_for_other_ipv6_paths() {
+    use packetframe_vpp_offload::fib_sync::installed_path_key;
+    use std::net::Ipv6Addr;
+    let fake = Fake::start("full", vec![Answer::Ok], None);
+    let mut t = fake.connect();
+    let (mut pending, mut ledger, ports, mut map) = fixture();
+    let drainer = Drainer::default().with_families(FamilyPolicy::Both);
+    // Shared low 64 bits, including on the one uncached list.
+    let hop = |i| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 1));
+    let prefix = |i| IpPrefix::V6 {
+        addr: Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, i).octets(),
+        prefix_len: 128,
+    };
+    for i in 0..514 {
+        let ip = hop(i % 257);
+        map.set_device(ip, "eth3");
+        pending.upsert(prefix(i), vec![ip]);
+    }
+    let calls = std::cell::Cell::new(0);
+    let resolve = |hops: &[IpAddr]| {
+        calls.set(calls.get() + 1);
+        resolver(&map)(hops)
+    };
+    let s = drainer
+        .drain(&mut pending, &mut ledger, &resolve, &ports, &mut t, 514)
+        .unwrap();
+    assert_eq!((s.installed, calls.get()), (514, 258));
+    for i in 0..514 {
+        let via = ledger.installed_via(prefix(i)).unwrap();
+        assert_eq!(
+            ledger.paths_of(via).unwrap(),
+            &[installed_path_key(hop(i % 257), 7)]
+        );
+    }
+}
+
+#[test]
+fn a_delayed_refusal_keeps_only_that_prefix_on_its_old_path() {
+    use packetframe_vpp_offload::fib_sync::installed_path_key;
+    let fake = Fake::start(
+        "late",
+        vec![
+            Answer::Ok,
+            Answer::Ok,
+            Answer::Ok,
+            Answer::Inspect(|_| {
+                thread::sleep(Duration::from_millis(2));
+                -1
+            }),
+            Answer::Ok,
+        ],
+        None,
+    );
+    let mut t = fake.connect();
+    let (mut pending, mut ledger, mut ports, mut map) = fixture();
+    let drainer = Drainer::default();
+    let a = nh(192, 0, 2, 1);
+    let b = nh(192, 0, 2, 9); // initially off-port
+    let p = v4(198, 51, 100, 1, 32);
+    let q = v4(198, 51, 100, 2, 32);
+    let mut update = |pending: &mut PendingMap,
+                      ledger: &mut RouteLedger,
+                      ports: &PortIndex,
+                      map: &NexthopMap| {
+        for prefix in [p, q] {
+            pending.upsert(prefix, vec![a, b]);
+        }
+        drainer
+            .drain(pending, ledger, &resolver(map), ports, &mut t, 2)
+            .unwrap()
+    };
+    assert_eq!(update(&mut pending, &mut ledger, &ports, &map).installed, 2);
+    let old = ledger.find_paths(&[installed_path_key(a, 7)]).unwrap();
+    // Same inputs and number of ports, but a new placement and port index.
+    map.set_device(a, "eth0");
+    map.set_device(b, "eth3");
+    ports.insert("eth3", None, 42);
+    let s = update(&mut pending, &mut ledger, &ports, &map);
+    assert_eq!((s.installed, s.rejected, pending.len()), (1, 1, 1));
+    let new = ledger.find_paths(&[installed_path_key(b, 42)]).unwrap();
+    assert_eq!(ledger.installed_via(p), Some(new));
+    assert_eq!(ledger.installed_via(q), Some(old));
+    map.forget_device(&b);
+    let s = update(&mut pending, &mut ledger, &ports, &map);
+    assert_eq!((s.withdrawn, s.unresolvable), (2, 2));
+    assert_eq!(ledger.unresolvable_nexthops(q), Some([a, b].as_slice()));
+    map.set_device(b, "eth3");
+    assert_eq!(update(&mut pending, &mut ledger, &ports, &map).installed, 2);
+    assert_eq!(ledger.installed_via(q), Some(new));
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn each_oversized_path_list_is_capped_before_interning() {
+    use packetframe_vpp_offload::fib_sync::{installed_path_key, MAX_FIB_PATHS};
+    let fake = Fake::start(
+        "cap",
+        vec![Answer::Inspect(|msg| {
+            assert_eq!(msg.route.paths.len(), MAX_FIB_PATHS);
+            assert!(msg
+                .route
+                .paths
+                .iter()
+                .all(|p| p.nh.address.0[..4] == [192, 0, 2, 1]));
+            0
+        })],
+        None,
+    );
+    let mut t = fake.connect();
+    let (mut pending, mut ledger, ports, mut map) = fixture();
+    let a = nh(192, 0, 2, 1);
+    let b = nh(192, 0, 2, 2);
+    map.set_device(b, "eth3");
+    let mut hops = vec![a; MAX_FIB_PATHS];
+    hops.push(b);
+    for i in 0..2 {
+        pending.upsert(v4(198, 51, 100, i, 32), hops.clone());
+    }
+    let stats = Drainer::default()
+        .drain(
+            &mut pending,
+            &mut ledger,
+            &resolver(&map),
+            &ports,
+            &mut t,
+            2,
+        )
+        .unwrap();
+    assert_eq!((stats.installed, stats.paths_capped), (2, 2));
+    let via = ledger.find_paths(&[installed_path_key(a, 7)]).unwrap();
+    for i in 0..2 {
+        assert_eq!(ledger.installed_via(v4(198, 51, 100, i, 32)), Some(via));
+    }
 }
 
 #[test]

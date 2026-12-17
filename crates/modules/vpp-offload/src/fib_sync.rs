@@ -512,6 +512,47 @@ pub struct Drainer {
     families: FamilyPolicy,
 }
 
+/// Successful preparations for one drain. The resolver's placement,
+/// interface indices and ledger interner are stable only within that call.
+struct PreparedPaths<'a> {
+    resolve: &'a dyn Fn(&[IpAddr]) -> Vec<ResolvedPath>,
+    ports: &'a PortIndex,
+    // Keep wire order and duplicates. The canonical ID alone loses both.
+    sets: HashMap<Box<[IpAddr]>, (Vec<FibPath>, PathSetId)>,
+    enabled: bool,
+}
+
+impl<'a> PreparedPaths<'a> {
+    const MAX_SETS: usize = 256;
+    const MAX_HOPS: usize = 16;
+
+    fn new(
+        batch: &[(IpPrefix, PendingOp)],
+        resolve: &'a dyn Fn(&[IpAddr]) -> Vec<ResolvedPath>,
+        ports: &'a PortIndex,
+    ) -> Self {
+        // Before allocating or hashing, sample one small list per chunk.
+        // Give it room to recur even with a full cache's worth of other
+        // keys. Missing a repeat here only costs an opportunity to reuse.
+        let enabled = batch.chunks(2 * Self::MAX_SETS).any(|chunk| {
+            let mut keys = chunk.iter().filter_map(|(_, op)| match op {
+                PendingOp::Upsert { nexthops } if nexthops.len() <= Self::MAX_HOPS => {
+                    Some(nexthops)
+                }
+                _ => None,
+            });
+            keys.next()
+                .is_some_and(|first| keys.any(|key| key == first))
+        });
+        Self {
+            resolve,
+            ports,
+            sets: HashMap::new(),
+            enabled,
+        }
+    }
+}
+
 /// What [`Drainer::begin`] decided to do with one pending op.
 enum Begun {
     /// A request went out; await its reply. `op` is the *effective*
@@ -589,6 +630,9 @@ impl Drainer {
 
     /// Drain up to `max_ops` pending operations.
     ///
+    /// `resolve` must use a stable placement for the duration of the
+    /// call. Equal ordered next-hop lists can share a prepared path.
+    ///
     /// On transport failure, everything not positively acknowledged is
     /// put back: in-flight ops are requeued and their ledger
     /// reservations unwound, and the untouched tail of the batch goes
@@ -617,6 +661,7 @@ impl Drainer {
         let mut stats = DrainStats::default();
         pending.note_interfaces(ports.idx.len() + ports.bvis.len());
         let batch = pending.scheduled_batch(max_ops, std::time::Instant::now());
+        let mut prepared = PreparedPaths::new(&batch, resolve, ports);
         let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(self.window);
         let mut iter = batch.into_iter();
         // Topped up once half the window is answered, not when all of it
@@ -633,7 +678,7 @@ impl Drainer {
                     let Some((prefix, op)) = iter.next() else {
                         break;
                     };
-                    match self.begin(prefix, &op, ledger, resolve, ports, transport, &mut stats) {
+                    match self.begin(prefix, &op, ledger, &mut prepared, transport, &mut stats) {
                         Ok(Begun::Sent {
                             context,
                             op: sent,
@@ -729,14 +774,12 @@ impl Drainer {
 
     /// Classify and send one op. `Ok(None)` means there was nothing to
     /// send and the outcome is already recorded.
-    #[allow(clippy::too_many_arguments)]
     fn begin(
         &self,
         prefix: IpPrefix,
         op: &PendingOp,
         ledger: &mut RouteLedger,
-        resolve: &dyn Fn(&[IpAddr]) -> Vec<ResolvedPath>,
-        ports: &PortIndex,
+        prepared: &mut PreparedPaths<'_>,
         transport: &mut Transport,
         stats: &mut DrainStats,
     ) -> Result<Begun, TransportError> {
@@ -751,13 +794,19 @@ impl Drainer {
         }
         match op {
             PendingOp::Upsert { nexthops } => {
-                let resolved = resolve(nexthops);
-                // Whether VPP currently holds a route for this prefix,
-                // captured BEFORE classification overwrites the entry.
-                let was_installed = matches!(
-                    ledger.state_of(prefix),
-                    Some(RouteState::Installed) | Some(RouteState::Installing { replacing: true })
-                );
+                let cacheable = prepared.enabled && nexthops.len() <= PreparedPaths::MAX_HOPS;
+                let cached = if cacheable {
+                    prepared.sets.get(nexthops.as_slice())
+                } else {
+                    None
+                };
+                let mut resolved = Vec::new();
+                let n_resolved = if let Some((paths, _)) = cached {
+                    paths.len()
+                } else {
+                    resolved = (prepared.resolve)(nexthops);
+                    resolved.len()
+                };
 
                 // A live route whose nexthops all left VPP's ports.
                 //
@@ -778,7 +827,13 @@ impl Drainer {
                 // route still live. Leaving the prefix `Installed` until
                 // VPP confirms the delete fixes both: rejection retries,
                 // success records the hole.
-                if resolved.is_empty() && was_installed {
+                if n_resolved == 0
+                    && matches!(
+                        ledger.state_of(prefix),
+                        Some(RouteState::Installed)
+                            | Some(RouteState::Installing { replacing: true })
+                    )
+                {
                     let ctx = transport.queue(withdraw_msg(prefix))?;
                     return Ok(Begun::Sent {
                         context: ctx,
@@ -793,7 +848,7 @@ impl Drainer {
                 // because we already resolved — running the mapping
                 // policy twice per route is a million redundant passes
                 // on a full-table load.
-                let state = ledger.classify_resolved(prefix, resolved.len());
+                let state = ledger.classify_resolved(prefix, n_resolved);
                 match state {
                     RouteState::Installing { .. } => {}
                     RouteState::NotInstalled(nf) => {
@@ -815,20 +870,37 @@ impl Drainer {
                     }
                     RouteState::Installed => return Ok(Begun::Done),
                 }
-                let Some(mut paths) = build_paths(&resolved, ports) else {
-                    // Interface index not known yet: unwind the
-                    // reservation and put it back rather than
-                    // installing a route pointed at local0.
-                    ledger.fail_install(prefix);
-                    stats.deferred += 1;
-                    return Ok(Begun::Defer);
+                let (paths, via) = if let Some(hit) = cached {
+                    hit.clone()
+                } else {
+                    let Some(mut paths) = build_paths(&resolved, prepared.ports) else {
+                        // Missing interface index: unwind the reservation
+                        // and retry instead of pointing at local0.
+                        ledger.fail_install(prefix);
+                        stats.deferred += 1;
+                        return Ok(Begun::Defer);
+                    };
+                    if cap_paths(&mut paths) {
+                        stats.paths_capped += 1;
+                    }
+                    // Intern only what went on the wire, after the cap.
+                    // A singleton is already canonical. Keep its key on
+                    // the stack even when the batch has no reuse.
+                    let via = if let [path] = paths.as_slice() {
+                        ledger.intern_paths(&[path_key(path)])
+                    } else {
+                        ledger.intern_paths(&path_set_of(&paths))
+                    };
+                    if cacheable
+                        && prepared.sets.len() < PreparedPaths::MAX_SETS
+                        && paths.len() <= PreparedPaths::MAX_HOPS
+                    {
+                        prepared
+                            .sets
+                            .insert(nexthops.clone().into_boxed_slice(), (paths.clone(), via));
+                    }
+                    (paths, via)
                 };
-                if cap_paths(&mut paths) {
-                    stats.paths_capped += 1;
-                }
-                // After the cap: what is recorded is what went on the
-                // wire, not what resolution produced.
-                let via = ledger.intern_paths(&path_set_of(&paths));
                 let msg = IpRouteAddDel {
                     context: 0,
                     is_add: true,
