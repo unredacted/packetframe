@@ -806,6 +806,204 @@ fn full_feed_batches_keep_draining_even_when_the_engine_goes_idle() {
     }
 }
 
+/// Isolate the two ledger transitions per write and the separate restore
+/// path. Build keys and intern single hops outside the timed sections.
+#[test]
+#[ignore = "measurement: run measure_ledger_ in release with --ignored --nocapture --test-threads=1"]
+fn measure_ledger_transitions() {
+    use packetframe_vpp_offload::fib_sync::installed_path_key;
+    use packetframe_vpp_offload::sink::{
+        Capacity, FamilyCounts, RouteLedger, RouteState, SinkCounts,
+    };
+    use std::hint::black_box;
+
+    const N: u32 = 1_000_000;
+    for (case, v6, stride) in [
+        ("v4", false, 1),
+        ("scattered", false, 0x9e37_79b1),
+        ("v6", true, 1),
+    ] {
+        let keys: Vec<_> = (0..N)
+            .map(|i| {
+                let a = i.wrapping_mul(stride);
+                if v6 {
+                    IpPrefix::V6 {
+                        addr: ((0x2001_0db8u128 << 96) | (u128::from(a) << 64)).to_be_bytes(),
+                        prefix_len: 64,
+                    }
+                } else {
+                    IpPrefix::V4 {
+                        addr: a.to_be_bytes(),
+                        prefix_len: 32,
+                    }
+                }
+            })
+            .collect();
+        let [a, b]: [IpAddr; 2] = if v6 {
+            [
+                "2001:db8::1".parse().unwrap(),
+                "2001:db8::2".parse().unwrap(),
+            ]
+        } else {
+            [fake_vpp::nh(), "192.0.2.2".parse().unwrap()]
+        };
+        let capacity = Capacity::new(2_000_000);
+        let mut ledger = RouteLedger::new(capacity);
+        for (phase, hop) in [("seed", a), ("replace", b), ("restore", a)] {
+            if phase == "restore" {
+                ledger = RouteLedger::new(capacity);
+            }
+            let id = ledger.intern_paths(&[installed_path_key(hop, ASSIGNED_INDEX)]);
+            let replacing = phase == "replace";
+            let start = Instant::now();
+            if phase == "restore" {
+                for &p in &keys {
+                    ledger.adopt_recorded(black_box(p), Some(id));
+                }
+            } else {
+                for batch in keys.chunks(256) {
+                    for &p in batch {
+                        assert_eq!(
+                            ledger.classify_resolved(black_box(p), 1),
+                            RouteState::Installing { replacing }
+                        );
+                    }
+                    for &p in batch {
+                        ledger.commit_installed_via(p, Some(id));
+                    }
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(
+                ledger.counts(),
+                SinkCounts {
+                    installed: if v6 { 0 } else { N.into() },
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                ledger.v6_counts(),
+                FamilyCounts {
+                    installed: if v6 { N.into() } else { 0 },
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                ledger.v4_nexthops(),
+                if v6 { Default::default() } else { [hop].into() }
+            );
+            assert!(keys.iter().all(|&p| ledger.installed_via(p) == Some(id)));
+            eprintln!("ledger {case} {phase} {ms:.4} ms");
+        }
+    }
+}
+
+/// Include the feed drain, supervisor, socket, replies and requested sleeps.
+/// Enqueue before timing, then check the fake's entire FIB after each pass.
+#[test]
+#[ignore = "measurement: run measure_ledger_ in release with --ignored --nocapture --test-threads=1"]
+fn measure_ledger_driver() {
+    use packetframe_common::fib::ResolvedRouteSink as _;
+    use packetframe_vpp_offload::driver::Observe as _;
+    use packetframe_vpp_offload::feed::RouteFeed;
+    use packetframe_vpp_offload::fib_sync::{installed_path_key, path_key};
+    use packetframe_vpp_offload::sink::SinkCounts;
+    use std::sync::Arc;
+
+    const N: u32 = 200_000;
+    const BASE: u32 = 0x0a00_0000;
+    let (ifindex, dev) = local_interface();
+    let fake = Fake::start("ledger");
+    let feed = Arc::new(RouteFeed::new());
+    let a = fake_vpp::nh();
+    let b = "192.0.2.2".parse().unwrap();
+    for hop in [a, b] {
+        feed.neighbour_resolved(hop, MAC, ifindex);
+    }
+    let enqueue = |hop| {
+        for i in BASE..BASE + N {
+            feed.route_resolved(
+                IpPrefix::V4 {
+                    addr: i.to_be_bytes(),
+                    prefix_len: 32,
+                },
+                &[hop],
+            );
+        }
+    };
+    enqueue(a);
+    let rt = feed_runtime(&fake, feed.clone(), dev);
+    let mut driver = Driver::new();
+    let t0 = Instant::now();
+    assert!(rt.views().0.api_ready());
+    driver.inject(t0, Event::Adopted { steered: false }, &mut rt.views().1);
+
+    for (phase, hop) in [
+        ("seed", a),
+        ("unchanged", a),
+        ("replace", b),
+        ("replace-back", a),
+    ] {
+        if phase != "seed" {
+            if phase == "unchanged" {
+                feed.requeue_via(&[hop]);
+            } else {
+                enqueue(hop);
+            }
+            assert_eq!(feed.backlog(), u64::from(N));
+        }
+        let mut writes = 0;
+        let mut passes = 0;
+        let start = Instant::now();
+        loop {
+            let (mut obs, mut fx) = rt.views();
+            let now = Instant::now();
+            let tick = driver.tick(now, &mut obs, &mut fx);
+            for event in rt.take_pending() {
+                driver.inject(now, event, &mut fx);
+            }
+            rt.set_steered(driver.supervisor().is_steered());
+            for event in fake.drain_events() {
+                if let fake_vpp::Event::Route(r) = event {
+                    assert!(r.is_add && !r.is_ip6 && !r.is_multipath);
+                    writes += 1;
+                }
+            }
+            passes += 1;
+            if feed.backlog() == 0 && driver.state() == State::Ready {
+                break;
+            }
+            assert!(passes < 1000, "driver failed to converge");
+            let max = Duration::from_millis(50);
+            let delay = tick.sleep.unwrap_or(max).min(max);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let status = rt.status();
+        assert_eq!(status.pending_ops, 0);
+        assert_eq!(status.source_backlog, 0);
+        assert_eq!(
+            status.counts,
+            SinkCounts {
+                installed: N.into(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(writes, if phase == "unchanged" { 0 } else { N });
+        let expected = installed_path_key(hop, ASSIGNED_INDEX);
+        let routes = fake.routes.lock().unwrap();
+        assert_eq!(routes.len(), N as usize);
+        for (i, (key, paths)) in (BASE..).zip(routes.iter()) {
+            assert_eq!(*key, (i.to_be_bytes(), 32));
+            assert_eq!(paths.len(), 1);
+            assert_eq!(path_key(&paths[0]), expected);
+        }
+        eprintln!("ledger driver {phase} {ms:.4} ms {writes} writes {passes} passes");
+    }
+}
+
 /// A real (ifindex, name) pair from this host.
 ///
 /// Scanned rather than hard-coded: `lo` on Linux is `lo0` on macOS, and

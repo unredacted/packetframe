@@ -38,10 +38,11 @@
 //! 2026-08-02 histogram of the live table found **129 nexthops across two
 //! egress devices** and zero ECMP groups.
 //!
-//! IDs are append-only. Both indexes and any outstanding deltas share
-//! one immutable slice per set. Even sets no longer named by a route
-//! stay interned until disconnect or drop, so [`RouteFeed::stats`]
-//! reports the number of distinct sets seen over the feed's lifetime.
+//! IDs are append-only. Both indexes, any outstanding deltas and any
+//! walk in progress share one immutable slice per set. Even sets no
+//! longer named by a route stay interned until disconnect or drop, so
+//! [`RouteFeed::stats`] reports the number of distinct sets seen over
+//! the feed's lifetime.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -621,25 +622,27 @@ impl RouteSource for RouteFeed {
         // delta, which is the same path every other live change takes.
         let mut after: Option<PrefixKey> = after.map(PrefixKey::from);
         let mut left = max;
+        // Reuse the buffer. Each handle keeps its slice alive outside
+        // the lock even if a visitor disconnects the feed mid-chunk.
+        let mut chunk = Vec::new();
         while left > 0 {
-            let chunk: Vec<(PrefixKey, Vec<IpAddr>)> = {
+            {
                 let g = self.slice_lock();
-                let lower = match after {
-                    Some(k) => std::ops::Bound::Excluded(k),
-                    None => std::ops::Bound::Unbounded,
-                };
-                g.routes
-                    .range((lower, std::ops::Bound::Unbounded))
-                    .take(WALK_CHUNK.min(left))
-                    .map(|(k, id)| (*k, g.sets[*id as usize].to_vec()))
-                    .collect()
-            };
+                let limit = WALK_CHUNK.min(left).min(g.routes.len());
+                chunk.reserve(limit);
+                chunk.extend(
+                    g.routes
+                        .range((after.map_or(Unbounded, Excluded), Unbounded))
+                        .take(limit)
+                        .map(|(&k, &id)| (k, Arc::clone(&g.sets[id as usize]))),
+                );
+            }
             if chunk.is_empty() {
                 return None;
             }
             left -= chunk.len();
             after = Some(chunk[chunk.len() - 1].0);
-            for (k, nhs) in chunk {
+            for (k, nhs) in chunk.drain(..) {
                 visit(k.into(), &nhs);
             }
         }
@@ -1051,7 +1054,68 @@ mod tests {
         // Order matters for identity, and that is correct rather than a
         // gap: the programmer hands over sorted, deduplicated unions, so
         // two orderings of the same addresses cannot both arrive.
-        assert_eq!(f.stats().routes, 51);
+        f.route_resolved(v4(172, 201), &[nh(2), nh(1)]);
+        assert_eq!(f.stats().nexthop_sets, 3);
+        assert_eq!(f.stats().routes, 52);
+    }
+
+    #[test]
+    fn a_walk_shares_the_interned_slice_even_across_disconnect() {
+        let f = RouteFeed::new();
+        let pair = [nh(1), nh(2)];
+        for i in 0..=WALK_CHUNK {
+            f.route_resolved(host(i), &pair);
+        }
+        let set = {
+            let g = f.lock();
+            let (key, &id) = g.set_ids.get_key_value(&pair[..]).unwrap();
+            assert!(Arc::ptr_eq(key, &g.sets[id as usize]));
+            Arc::downgrade(key)
+        };
+        let mut count = 0;
+        f.for_each_route(&mut |p, hops| {
+            assert!(f.inner.try_lock().is_ok(), "visitor outside the lock");
+            if count == 0 {
+                f.disconnect();
+            }
+            assert_eq!(p, host(count));
+            assert_eq!(hops, pair);
+            assert!(std::ptr::eq(hops, set.as_ptr()));
+            count += 1;
+        });
+        assert_eq!(count, WALK_CHUNK, "only the copied chunk survives");
+        assert!(set.upgrade().is_none());
+        assert_eq!(f.stats(), FeedStats::default());
+    }
+
+    #[test]
+    fn a_walk_sees_writes_in_the_next_chunk_and_leaves_the_deltas_queued() {
+        let f = RouteFeed::new();
+        for i in 0..=WALK_CHUNK {
+            f.route_resolved(host(i), &[nh(1)]);
+        }
+        f.discard_route_deltas();
+        let mut count = 0;
+        let last = f.for_each_route_from(None, WALK_CHUNK + 1, &mut |p, hops| {
+            if count == 0 {
+                f.route_resolved(host(1), &[nh(2)]);
+                f.route_withdrawn(host(2));
+                f.route_resolved(host(WALK_CHUNK), &[nh(3)]);
+            }
+            assert_eq!(p, host(count));
+            assert_eq!(hops, [if count == WALK_CHUNK { nh(3) } else { nh(1) }]);
+            count += 1;
+        });
+        assert_eq!(last, Some(host(WALK_CHUNK)));
+        assert_eq!(count, WALK_CHUNK + 1);
+        assert_eq!(
+            f.drain_changes(4).routes,
+            [
+                (host(1), Some(vec![nh(2)])),
+                (host(2), None),
+                (host(WALK_CHUNK), Some(vec![nh(3)])),
+            ]
+        );
     }
 
     /// The full-table walk visits every prefix exactly once, across more
