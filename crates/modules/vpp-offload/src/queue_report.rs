@@ -43,6 +43,7 @@ use crate::queue_health::QueueFault;
 /// What VPP is asked, in order.
 pub const VPP_COMMANDS: &[&str] = &[
     "show device debug",
+    "show buffers",
     "show errors",
     "show hardware-interfaces detail",
     "show threads",
@@ -210,8 +211,12 @@ pub fn host_sections(faults: &[QueueFault]) -> Vec<Section> {
         out.push(Section::new("kernel log", kmsg_tail(KMSG_TAIL)));
         return out;
     };
+    // Only a port's device has NIC contexts: a buffer pool's fault
+    // (`buffer-pool/<pool>`) is VPP's alone, and `show buffers` above
+    // covers it.
     let mut devices: Vec<&str> = faults
         .iter()
+        .filter(|f| !f.device.starts_with("buffer-pool/"))
         .map(|f| f.device.strip_prefix("pci/").unwrap_or(&f.device))
         .collect();
     devices.sort_unstable();

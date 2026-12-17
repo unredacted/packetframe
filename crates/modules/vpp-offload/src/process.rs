@@ -600,14 +600,19 @@ mod imp {
 
     impl Output {
         fn tail(&self) -> String {
-            use std::os::unix::fs::FileExt;
-            let len = self.file.metadata().map_or(0, |m| m.len());
-            let from = len.saturating_sub(OUTPUT_TAIL);
-            let mut buf = vec![0u8; (len - from) as usize];
-            let n = self.file.read_at(&mut buf, from).unwrap_or(0);
-            buf.truncate(n);
-            String::from_utf8_lossy(&buf).into_owned()
+            tail_of(&self.file)
         }
+    }
+
+    /// The last [`OUTPUT_TAIL`] bytes of `file`, as text.
+    fn tail_of(file: &fs::File) -> String {
+        use std::os::unix::fs::FileExt;
+        let len = file.metadata().map_or(0, |m| m.len());
+        let from = len.saturating_sub(OUTPUT_TAIL);
+        let mut buf = vec![0u8; (len - from) as usize];
+        let n = file.read_at(&mut buf, from).unwrap_or(0);
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     impl VppProcess {
@@ -783,6 +788,23 @@ mod imp {
 
         pub fn pid(&self) -> i32 {
             self.pid
+        }
+
+        /// The end of VPP's stdout and stderr while it runs: what its NIC
+        /// library logged ([`crate::queue_health::nic_sq_errors`]). From
+        /// the file this daemon gave it, or, for a VPP adopted from an
+        /// earlier daemon, through its fd 2 when that is a regular file
+        /// (the earlier daemon's file). `None` when VPP's stderr goes
+        /// nowhere readable.
+        pub fn output_tail(&self) -> Option<String> {
+            if let Some(o) = &self.output {
+                return Some(o.tail());
+            }
+            let f = fs::File::open(format!("/proc/{}/fd/2", self.pid)).ok()?;
+            if !f.metadata().ok()?.is_file() {
+                return None;
+            }
+            Some(tail_of(&f))
         }
 
         pub fn start_ticks(&self) -> u64 {
@@ -994,6 +1016,9 @@ mod imp {
         }
         pub fn pid(&self) -> i32 {
             0
+        }
+        pub fn output_tail(&self) -> Option<String> {
+            None
         }
         pub fn start_ticks(&self) -> u64 {
             0
