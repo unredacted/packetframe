@@ -282,12 +282,10 @@ pub struct AdvertRef<'a> {
 /// [`Self::finish`] refuses otherwise rather than produce a record the
 /// reader would refuse anyway.
 pub struct LedgerEncoder {
-    out: Vec<u8>,
+    routes: RouteWriter,
     peer_idx: HashMap<PeerId, u32>,
     nh_idx: HashMap<IpAddr, u32>,
     declared: LedgerCounts,
-    written: LedgerCounts,
-    in_v6: bool,
 }
 
 impl LedgerEncoder {
@@ -299,42 +297,24 @@ impl LedgerEncoder {
         peers: &[PeerId],
         nexthops: &[IpAddr],
     ) -> Self {
-        let estimate = 128
-            + peers.len() * 8
-            + nexthops.len() * 17
-            + counts.v4.prefixes as usize * 12
-            + counts.v6.prefixes as usize * 24;
-        let mut out = Vec::with_capacity(estimate);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&LEDGER_FORMAT_VERSION.to_le_bytes());
-        put_str(&mut out, &meta.writer_version);
-        out.extend_from_slice(&meta.written_at_unix.to_le_bytes());
-        out.extend_from_slice(&meta.confirmed_at_unix.to_le_bytes());
-        put_str(&mut out, &meta.attested_for);
-        put_str(&mut out, &meta.identity);
-        for c in [counts.v4, counts.v6] {
-            out.extend_from_slice(&c.prefixes.to_le_bytes());
-            out.extend_from_slice(&c.advertisements.to_le_bytes());
-        }
-        out.extend_from_slice(&(peers.len() as u32).to_le_bytes());
-        let mut peer_idx = HashMap::with_capacity(peers.len());
-        for (i, p) in peers.iter().enumerate() {
-            out.extend_from_slice(&p.0.to_le_bytes());
-            peer_idx.insert(*p, i as u32);
-        }
-        out.extend_from_slice(&(nexthops.len() as u32).to_le_bytes());
-        let mut nh_idx = HashMap::with_capacity(nexthops.len());
-        for (i, nh) in nexthops.iter().enumerate() {
-            put_addr(&mut out, *nh);
-            nh_idx.insert(*nh, i as u32);
-        }
+        let payload = counts.v4.prefixes as usize * 12 + counts.v6.prefixes as usize * 24;
+        let out = header(meta, counts, peers, nexthops, payload);
         Self {
-            out,
-            peer_idx,
-            nh_idx,
+            routes: RouteWriter {
+                out,
+                written: LedgerCounts::default(),
+            },
+            peer_idx: peers
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (p, i as u32))
+                .collect(),
+            nh_idx: nexthops
+                .iter()
+                .enumerate()
+                .map(|(i, &nh)| (nh, i as u32))
+                .collect(),
             declared: counts,
-            written: LedgerCounts::default(),
-            in_v6: false,
         }
     }
 
@@ -342,12 +322,158 @@ impl LedgerEncoder {
     /// advertisement's nexthops non-empty — the programmer holds no
     /// other kind, and a record carrying one could not be seeded.
     pub fn route(&mut self, prefix: IpPrefix, adverts: &[AdvertRef<'_>]) -> Result<(), String> {
+        if matches!(prefix, IpPrefix::V6 { .. }) && self.routes.written.v4 != self.declared.v4 {
+            return Err(format!(
+                "the IPv4 section holds {:?}, not the declared {:?}",
+                self.routes.written.v4, self.declared.v4
+            ));
+        }
+        self.routes.route(
+            prefix,
+            adverts,
+            |p| {
+                self.peer_idx
+                    .get(&p)
+                    .copied()
+                    .ok_or_else(|| format!("{prefix:?}: peer {:#x} not interned", p.0))
+            },
+            |nh| {
+                self.nh_idx
+                    .get(&nh)
+                    .copied()
+                    .ok_or_else(|| format!("{prefix:?}: nexthop {nh} not interned"))
+            },
+        )
+    }
+
+    /// Close the record: counts checked, checksum appended.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        self.routes.finish(self.declared)
+    }
+}
+
+/// The programmer discovers the tables, counts and confirmation time as
+/// it walks the mirror. Keep only the payload and the two intern tables.
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct SnapshotEncoder {
+    routes: RouteWriter,
+    peers: Vec<PeerId>,
+    nexthops: Vec<IpAddr>,
+    peer_idx: HashMap<PeerId, u32>,
+    nh_idx: HashMap<IpAddr, u32>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SnapshotEncoder {
+    /// Capacity hints only. Budget the address and length per prefix,
+    /// plus seven bytes per path (including room for a small path ID).
+    pub(super) fn new(v4: usize, v6: usize, adverts: usize) -> Self {
+        Self {
+            routes: RouteWriter {
+                out: Vec::with_capacity(v4 * 5 + v6 * 17 + adverts * 7),
+                written: LedgerCounts::default(),
+            },
+            peers: Vec::new(),
+            nexthops: Vec::new(),
+            peer_idx: HashMap::new(),
+            nh_idx: HashMap::new(),
+        }
+    }
+
+    pub(super) fn route(
+        &mut self,
+        prefix: IpPrefix,
+        adverts: &[AdvertRef<'_>],
+    ) -> Result<(), String> {
+        fn intern<T: Copy + Eq + std::hash::Hash>(
+            index: &mut HashMap<T, u32>,
+            table: &mut Vec<T>,
+            key: T,
+        ) -> u32 {
+            *index.entry(key).or_insert_with(|| {
+                let id = table.len() as u32;
+                table.push(key);
+                id
+            })
+        }
+        self.routes.route(
+            prefix,
+            adverts,
+            |peer| Ok(intern(&mut self.peer_idx, &mut self.peers, peer)),
+            |nh| Ok(intern(&mut self.nh_idx, &mut self.nexthops, nh)),
+        )
+    }
+
+    pub(super) fn finish(
+        mut self,
+        meta: &LedgerMeta,
+        counts: LedgerCounts,
+    ) -> Result<Vec<u8>, String> {
+        // The lookup maps can dwarf the header. Release them before
+        // allocating it, then make room in the payload's own allocation.
+        drop(self.peer_idx);
+        drop(self.nh_idx);
+        let header = header(meta, counts, &self.peers, &self.nexthops, 0);
+        let out = &mut self.routes.out;
+        let len = out.len();
+        out.reserve_exact(header.len() + 8);
+        out.resize(len + header.len(), 0);
+        out.copy_within(..len, header.len());
+        out[..header.len()].copy_from_slice(&header);
+        self.routes.finish(counts)
+    }
+}
+
+fn header(
+    meta: &LedgerMeta,
+    counts: LedgerCounts,
+    peers: &[PeerId],
+    nexthops: &[IpAddr],
+    payload_capacity: usize,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(128 + peers.len() * 8 + nexthops.len() * 17 + payload_capacity);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&LEDGER_FORMAT_VERSION.to_le_bytes());
+    put_str(&mut out, &meta.writer_version);
+    out.extend_from_slice(&meta.written_at_unix.to_le_bytes());
+    out.extend_from_slice(&meta.confirmed_at_unix.to_le_bytes());
+    put_str(&mut out, &meta.attested_for);
+    put_str(&mut out, &meta.identity);
+    for c in [counts.v4, counts.v6] {
+        out.extend_from_slice(&c.prefixes.to_le_bytes());
+        out.extend_from_slice(&c.advertisements.to_le_bytes());
+    }
+    out.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+    for p in peers {
+        out.extend_from_slice(&p.0.to_le_bytes());
+    }
+    out.extend_from_slice(&(nexthops.len() as u32).to_le_bytes());
+    for nh in nexthops {
+        put_addr(&mut out, *nh);
+    }
+    out
+}
+
+struct RouteWriter {
+    out: Vec<u8>,
+    written: LedgerCounts,
+}
+
+impl RouteWriter {
+    fn route(
+        &mut self,
+        prefix: IpPrefix,
+        adverts: &[AdvertRef<'_>],
+        mut peer_id: impl FnMut(PeerId) -> Result<u32, String>,
+        mut nh_id: impl FnMut(IpAddr) -> Result<u32, String>,
+    ) -> Result<(), String> {
         if adverts.is_empty() {
             return Err(format!("{prefix:?}: no advertisements"));
         }
         let fam = match prefix {
             IpPrefix::V4 { addr, prefix_len } => {
-                if self.in_v6 {
+                if self.written.v6.prefixes != 0 {
                     return Err("an IPv4 route after the IPv6 section began".into());
                 }
                 self.out.push(prefix_len);
@@ -355,15 +481,6 @@ impl LedgerEncoder {
                 &mut self.written.v4
             }
             IpPrefix::V6 { addr, prefix_len } => {
-                if !self.in_v6 {
-                    if self.written.v4 != self.declared.v4 {
-                        return Err(format!(
-                            "the IPv4 section holds {:?}, not the declared {:?}",
-                            self.written.v4, self.declared.v4
-                        ));
-                    }
-                    self.in_v6 = true;
-                }
                 self.out.push(prefix_len);
                 self.out.extend_from_slice(&addr);
                 &mut self.written.v6
@@ -376,11 +493,7 @@ impl LedgerEncoder {
             if a.nexthops.is_empty() {
                 return Err(format!("{prefix:?}: an advertisement with no nexthop"));
             }
-            let peer = *self
-                .peer_idx
-                .get(&a.peer)
-                .ok_or_else(|| format!("{prefix:?}: peer {:#x} not interned", a.peer.0))?;
-            put_varint(&mut self.out, u64::from(peer));
+            put_varint(&mut self.out, u64::from(peer_id(a.peer)?));
             let mut flags = 0u8;
             if a.path_id.is_some() {
                 flags |= FLAG_PATH_ID;
@@ -397,22 +510,17 @@ impl LedgerEncoder {
             }
             put_varint(&mut self.out, a.nexthops.len() as u64);
             for nh in a.nexthops {
-                let i = *self
-                    .nh_idx
-                    .get(nh)
-                    .ok_or_else(|| format!("{prefix:?}: nexthop {nh} not interned"))?;
-                put_varint(&mut self.out, u64::from(i));
+                put_varint(&mut self.out, u64::from(nh_id(*nh)?));
             }
         }
         Ok(())
     }
 
-    /// Close the record: counts checked, checksum appended.
-    pub fn finish(mut self) -> Result<Vec<u8>, String> {
-        if self.written != self.declared {
+    fn finish(mut self, declared: LedgerCounts) -> Result<Vec<u8>, String> {
+        if self.written != declared {
             return Err(format!(
                 "wrote {:?} where the header declares {:?}",
-                self.written, self.declared
+                self.written, declared
             ));
         }
         let sum = fnv1a(&self.out);
@@ -423,7 +531,7 @@ impl LedgerEncoder {
 
 /// Encode a whole record from owned routes — the tests' path, and a
 /// statement of the format in one place. The programmer encodes straight
-/// out of its mirror with [`LedgerEncoder`] instead.
+/// out of its mirror with `SnapshotEncoder` instead.
 pub fn encode(meta: &LedgerMeta, routes: &[LedgerRoute]) -> Result<Vec<u8>, String> {
     let mut peers: Vec<PeerId> = Vec::new();
     let mut nexthops: Vec<IpAddr> = Vec::new();
@@ -2219,6 +2327,80 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_matches_the_predeclared_record_byte_for_byte() {
+        let routes = routes();
+        let mut meta = meta();
+        meta.confirmed_at_unix -= 60;
+        let expected = encode(&meta, &routes).unwrap();
+        let counts = RouteLedger::decode(expected.clone()).unwrap().counts;
+        // No capacity hints: the tables and payload must grow as needed.
+        let mut enc = SnapshotEncoder::new(0, 0, 0);
+        for route in &routes {
+            let adverts: Vec<_> = route
+                .adverts
+                .iter()
+                .map(|a| AdvertRef {
+                    peer: a.peer,
+                    path_id: a.path_id,
+                    local_pref: a.local_pref,
+                    nexthops: &a.nexthops,
+                })
+                .collect();
+            enc.route(route.prefix, &adverts).unwrap();
+        }
+        let bytes = enc.finish(&meta, counts).unwrap();
+        assert_eq!(bytes, expected);
+        let ledger = RouteLedger::decode(bytes).unwrap();
+        assert_eq!(ledger.meta, meta);
+        assert_eq!(ledger.peers(), &[PEER, PeerId(0x7777)]);
+        assert_eq!(ledger.routes().collect::<Vec<_>>(), routes);
+    }
+
+    #[test]
+    fn a_snapshot_checks_family_order_and_independent_counts() {
+        let v4 = IpPrefix::V4 {
+            addr: [0; 4],
+            prefix_len: 0,
+        };
+        let v6 = IpPrefix::V6 {
+            addr: [0; 16],
+            prefix_len: 0,
+        };
+        let adverts = [AdvertRef {
+            peer: PEER,
+            path_id: Some(0),
+            local_pref: None,
+            nexthops: &[v4nh(1)],
+        }];
+        let mut enc = SnapshotEncoder::new(1, 1, 2);
+        assert!(enc.route(v4, &[]).is_err());
+        enc.route(v6, &adverts).unwrap();
+        assert!(enc.route(v4, &adverts).is_err());
+
+        let one = FamilyCounts {
+            prefixes: 1,
+            advertisements: 1,
+        };
+        for wrong in [
+            FamilyCounts { prefixes: 2, ..one },
+            FamilyCounts {
+                advertisements: 2,
+                ..one
+            },
+        ] {
+            for counts in [
+                LedgerCounts { v4: wrong, v6: one },
+                LedgerCounts { v4: one, v6: wrong },
+            ] {
+                let mut enc = SnapshotEncoder::new(1, 1, 2);
+                enc.route(v4, &adverts).unwrap();
+                enc.route(v6, &adverts).unwrap();
+                assert!(enc.finish(&meta(), counts).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn an_empty_record_round_trips() {
         let bytes = encode(&meta(), &[]).unwrap();
         let ledger = RouteLedger::decode(bytes).unwrap();
@@ -2312,7 +2494,7 @@ mod tests {
         let hops = [v4nh(1)];
         let mut encoder =
             LedgerEncoder::new(&meta(), LedgerCounts { v4: one, v6: one }, &[PEER], &hops);
-        let v4_at = encoder.out.len();
+        let v4_at = encoder.routes.out.len();
         encoder
             .route(
                 routes()[0].prefix,
@@ -2324,7 +2506,7 @@ mod tests {
                 }],
             )
             .unwrap();
-        let mut body = encoder.out;
+        let mut body = encoder.routes.out;
         let v6_at = body.len();
         body.push(128);
         body.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
