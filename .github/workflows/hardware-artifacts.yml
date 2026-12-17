@@ -339,6 +339,14 @@ jobs:
               kinds = tgt.get("kind", [])
               if build == "hwtest" and name in RELEASE_TESTS and "test" in kinds:
                   continue
+              if build == "hwtest" and not msg.get("profile", {}).get("test"):
+                  # A non-test executable in the hwtest build is a binary
+                  # cargo built only because an integration test names it
+                  # (CARGO_BIN_EXE_<name>, e.g. crates/cli/tests/startup.rs
+                  # spawning `packetframe`). The bundle's binaries come
+                  # from the release build; staging this one too would
+                  # collide with it.
+                  continue
               if msg.get("profile", {}).get("test"):
                   # A lib's or bin's own #[test] harness shares its
                   # target name with the library/binary itself; suffix so
