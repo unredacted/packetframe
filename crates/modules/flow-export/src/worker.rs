@@ -629,10 +629,6 @@ impl<S: SampleSource, P: Ports, T: Transport, V: VppDir> Worker<S, P, T, V> {
         let Some(flows) = &mut self.flows else {
             return 0;
         };
-        let privacy = Privacy {
-            local: &local,
-            asn: self.asn.as_deref(),
-        };
         let mut pending = flows.cache.pending();
         if !pending.is_empty() {
             let n = pending.len();
@@ -645,8 +641,10 @@ impl<S: SampleSource, P: Ports, T: Transport, V: VppDir> Worker<S, P, T, V> {
             if left == 0 {
                 break;
             }
-            let items = flows.cache.take(domain, left);
+            let mut items = flows.cache.take(domain, left);
             left -= items.len();
+            let privacy =
+                Privacy::for_batch(&local, self.asn.as_deref(), &mut items, flows.outs.len());
             for out in &mut flows.outs {
                 let mut messages = Vec::new();
                 out.encode(
@@ -1193,7 +1191,7 @@ pub fn run<S, P, T, V>(
 mod tests {
     use super::*;
     use crate::cfg::Collector;
-    use packetframe_common::config::CollectorKind;
+    use packetframe_common::config::{CollectorKind, CollectorProfile};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::net::SocketAddr;
@@ -1907,6 +1905,214 @@ mod tests {
             profile: Default::default(),
         });
         c
+    }
+
+    fn ipfix_config(profiles: &[CollectorProfile]) -> FlowExportConfig {
+        let mut c = cfg(1000);
+        c.collectors = profiles
+            .iter()
+            .enumerate()
+            .map(|(i, &profile)| Collector {
+                name: format!("collector-{i}"),
+                addr: ([198, 51, 100, 11], 4739 + i as u16).into(),
+                kind: CollectorKind::Stats,
+                format: CollectorFormat::Ipfix,
+                profile,
+            })
+            .collect();
+        c
+    }
+
+    /// Time a queued export through the worker and into FakeNet. Compare
+    /// the fingerprints (including destinations) with the same Rust build.
+    /// cargo test --release -p packetframe-flow-export --lib measure_ipfix_profiles -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement: run with --release --ignored --nocapture"]
+    fn measure_ipfix_profiles() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::net::Ipv6Addr;
+        use CollectorProfile::{AsOnly, Full, NoRemote, Truncate};
+
+        const N: usize = 131_072;
+        const BATCH: usize = 2048;
+        let subnet = |i: usize| (0x2001_0db8u128 << 96) | (((i * 1237 % 65536) as u128) << 80);
+        let table = Arc::new(AsnTable::new());
+        for i in 0..65536 {
+            table.set(
+                IpPrefix::V6 {
+                    addr: subnet(i).to_be_bytes(),
+                    prefix_len: 48,
+                },
+                (i % 5 != 0).then_some(64512 + (i % 256) as u32),
+            );
+        }
+        let at = Now {
+            ms: 0,
+            wall_ms: 1000,
+        };
+        let samples: Vec<_> = (0..N)
+            .map(|i| Sampled {
+                packet: flows::Packet {
+                    src: Ipv6Addr::from(subnet(i) + i as u128).into(),
+                    dst: Ipv6Addr::from(subnet(i / 4 * 217) + 42).into(),
+                    protocol: 17,
+                    src_port: 4501,
+                    dst_port: 6000,
+                    ip_len: 100,
+                },
+                generation: 1,
+                rate: 1000,
+                input_if: 7,
+                output_if: 8,
+                at,
+            })
+            .collect();
+
+        for origins in [true, false] {
+            for count in [1, 2, 4] {
+                let mut r = rig(1000);
+                let mut c = ipfix_config(&[Full, Truncate, NoRemote, AsOnly][..count]);
+                c.datagram = 1400;
+                c.cache.entries = N;
+                c.local.push(IpPrefix::V6 {
+                    addr: subnet(0).to_be_bytes(),
+                    prefix_len: 33,
+                });
+                r.w.apply(r.t0, c).unwrap();
+                r.w.asn = origins.then(|| table.clone());
+                let cache = &mut r.w.flows.as_mut().unwrap().cache;
+                cache.ingest(Domain::FastPath, &samples);
+                cache.drain();
+                // Start every batch with exactly BATCH records.
+                assert_eq!(cache.take(Domain::FastPath, 1), [flows::Export::Rate(1000)]);
+                assert_eq!(cache.queued(), N);
+
+                let start = Instant::now();
+                for _ in 0..N / BATCH {
+                    r.w.send_flows(r.t0, at, BATCH, None);
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+
+                let f = r.w.flows.as_ref().unwrap();
+                assert_eq!(f.cache.queued(), 0);
+                assert_eq!(f.outs.len(), count);
+                for out in &f.outs {
+                    assert_eq!(
+                        (out.records, out.unencodable, out.announcements),
+                        (N as u64, 0, 1)
+                    );
+                }
+                let sent = r.net.sent.borrow();
+                assert_eq!(sent.len() as u64, r.w.p.ipfix_messages_total);
+                assert!(sent.iter().all(|(_, d)| d.len() <= 1400));
+                let mut hash = DefaultHasher::new();
+                sent.hash(&mut hash);
+                println!(
+                    "origins={origins} profiles={count} ms={ms:.4} wire={:016x}",
+                    hash.finish()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_ipfix_profiles_send_the_same_bytes_as_independent_workers() {
+        use std::net::Ipv6Addr;
+        use CollectorProfile::{AsOnly, Full, NoRemote, Truncate};
+
+        let v4 = |addr, prefix_len| IpPrefix::V4 { addr, prefix_len };
+        let v6 = |addr: &str, prefix_len| IpPrefix::V6 {
+            addr: addr.parse::<Ipv6Addr>().unwrap().octets(),
+            prefix_len,
+        };
+        let local = vec![v4([192, 0, 2, 0], 24), v6("2001:db8:1::", 48)];
+        let table = Arc::new(AsnTable::new());
+        // Unknown hosts override their cover. The remote hosts match
+        // only before truncation, and the other remote addresses miss.
+        table.set(local[0], Some(64500));
+        table.set(local[1], Some(64501));
+        table.set(v4([192, 0, 2, 2], 32), None);
+        table.set(v6("2001:db8:1::2", 128), None);
+        table.set(v4([198, 51, 100, 9], 32), Some(64502));
+        table.set(v6("2001:db8:2::9", 128), Some(64503));
+        let pairs = [
+            ("192.0.2.1", "192.0.2.2"),
+            ("192.0.2.1", "198.51.100.9"),
+            ("198.51.100.9", "192.0.2.1"),
+            ("198.51.100.9", "203.0.113.7"),
+            ("2001:db8:1::1", "2001:db8:1::2"),
+            ("2001:db8:1::1", "2001:db8:2::9"),
+            ("2001:db8:2::9", "2001:db8:1::1"),
+            ("2001:db8:2::9", "2001:db8:3::7"),
+        ];
+        let at = Now {
+            ms: 0,
+            wall_ms: 1000,
+        };
+        let capture = |profiles: &[CollectorProfile], origins: bool| {
+            let mut r = rig(1000);
+            let mut cfg = ipfix_config(profiles);
+            cfg.local = local.clone();
+            r.w.apply(r.t0, cfg).unwrap();
+            r.w.asn = origins.then(|| table.clone());
+            let cache = &mut r.w.flows.as_mut().unwrap().cache;
+            let domains = [Domain::FastPath, Domain::Vpp, Domain::Kernel];
+            for (generation, rate) in [(1, 1000), (2, 500)] {
+                let samples = pairs.map(|(src, dst)| Sampled {
+                    packet: flows::Packet {
+                        src: src.parse().unwrap(),
+                        dst: dst.parse().unwrap(),
+                        protocol: 6,
+                        src_port: 40000,
+                        dst_port: 443,
+                        ip_len: 986,
+                    },
+                    generation,
+                    rate,
+                    input_if: 3,
+                    output_if: 5,
+                    at,
+                });
+                for domain in domains {
+                    cache.ingest(domain, &samples);
+                }
+            }
+            cache.drain();
+            // Split a domain across a bounded tick and a shutdown send.
+            r.w.send_flows(r.t0, at, 5, None);
+            assert!(r.w.flows.as_ref().unwrap().cache.queued() > 0);
+            let deadline = Instant::now() + STOP_FLUSH_WITHIN;
+            assert_eq!(r.w.send_flows(r.t0, at, 100, Some(deadline)), 0);
+            let flows = r.w.flows.as_ref().unwrap();
+            assert_eq!(flows.cache.queued(), 0);
+            for out in &flows.outs {
+                assert_eq!(out.records, (pairs.len() * domains.len() * 2) as u64);
+                assert_eq!(out.announcements, (domains.len() * 2) as u64);
+            }
+            let sent = r.net.sent.take();
+            r.w.collectors
+                .iter()
+                .map(|c| {
+                    assert!(c.datagrams > 0);
+                    sent.iter()
+                        .filter(|(to, _)| *to == c.cfg.addr)
+                        .map(|(_, d)| d.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Two full collectors must also share one sequence space.
+        let profiles = [Full, Truncate, NoRemote, AsOnly, Full];
+        let resolved = capture(&profiles, true);
+        let absent = capture(&profiles, false);
+        for (i, profile) in profiles.into_iter().enumerate() {
+            assert_ne!(resolved[i], absent[i], "{profile:?} must carry origins");
+            for (origins, together) in [(true, &resolved), (false, &absent)] {
+                let alone = capture(&[profile], origins);
+                assert_eq!(together[i], alone[0], "{profile:?}, origins={origins}");
+            }
+        }
     }
 
     #[test]
