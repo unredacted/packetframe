@@ -34,6 +34,9 @@
 //! the ledger's four-valued state exists precisely so the
 //! not-yet-acknowledged case has somewhere honest to live.
 
+mod seen;
+
+use seen::SeenPrefixes;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -48,7 +51,9 @@ use crate::fib_sync::{
     PortIndex, ResolvedPath, DEFAULT_WINDOW,
 };
 use crate::fib_sync::{from_prefix, to_address};
-use crate::sink::{Capacity, NexthopMap, PathSetId, PendingMap, RouteLedger, SinkCounts};
+use crate::sink::{
+    Capacity, NexthopMap, PathSetId, PendingMap, PrefixKey, RouteLedger, SinkCounts,
+};
 use crate::status::PortLink;
 use crate::verify::{verify_paths, VerifyOutcome, DEFAULT_SAMPLE};
 use crate::vpp_api::generated::{
@@ -636,27 +641,60 @@ struct BatchPaths {
     // Exact scoped input, including order and repeats: the wire cap
     // applies to resolved paths BEFORE the ledger sorts and deduplicates.
     ids: std::collections::HashMap<Box<[IpAddr]>, Option<PathSetId>>,
+    // A clear bit rules out a hit without hashing the whole list.
+    // Collisions only cost an exact lookup in `ids`.
+    bitmap: [u64; 32],
 }
 
 impl BatchPaths {
-    // Bound both the number and size of owned keys. Once a batch has
-    // this many distinct lists, stop paying even for hash lookups.
+    // Bound both the number and size of owned keys. A full cache still
+    // serves hits, including negative results, for the rest of the batch.
     const MAX_SETS: usize = 256;
     const MAX_HOPS: usize = 16;
+
+    fn bitmap_slot(nexthops: &[IpAddr]) -> usize {
+        const SLOT_BITS: u32 = 11; // 2,048 bitmap slots
+
+        // Gateways on different IPv6 subnets often share a host ID.
+        let fold = |ip: &IpAddr| match ip {
+            IpAddr::V4(ip) => u64::from(ip.to_bits()),
+            IpAddr::V6(ip) => {
+                let bits = ip.to_bits();
+                (bits ^ (bits >> 64)) as u64
+            }
+        };
+        // Either end can be shared. Rotate one so equal changes to
+        // both ends don't cancel. Middle hops still count in `ids`.
+        let key = match nexthops {
+            [] => 0,
+            [one] => fold(one),
+            [first, .., last] => fold(first).rotate_left(SLOT_BITS) ^ fold(last),
+        };
+        // Fibonacci hashing spreads changes in any address bit.
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SLOT_BITS)) as usize
+    }
 
     fn lookup(
         &mut self,
         nexthops: &[IpAddr],
         compute: impl FnOnce() -> Option<PathSetId>,
     ) -> Option<PathSetId> {
-        if self.ids.len() >= Self::MAX_SETS || nexthops.len() > Self::MAX_HOPS {
+        if nexthops.len() > Self::MAX_HOPS {
             return compute();
         }
-        if let Some(&id) = self.ids.get(nexthops) {
-            return id;
+        let slot = Self::bitmap_slot(nexthops);
+        let word = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        if self.bitmap[word] & bit != 0 {
+            if let Some(&id) = self.ids.get(nexthops) {
+                return id;
+            }
         }
         let id = compute();
-        self.ids.insert(nexthops.into(), id);
+        if self.ids.len() < Self::MAX_SETS {
+            self.bitmap[word] |= bit;
+            self.ids.insert(nexthops.into(), id);
+        }
         id
     }
 }
@@ -733,11 +771,79 @@ pub struct ResyncWalk {
     plan: ResyncPlan,
     /// The source's prefixes this walk has visited, so the ledger half can
     /// withdraw everything else. Absent only on a pristine immediate load.
-    seen: Option<HashSet<IpPrefix>>,
+    seen: Option<SeenPrefixes>,
     ops: WalkOps,
     /// What the walk rebuilds of the engine's own view, kept here between
     /// slices and swapped in while one runs ([`Rebuilt`]).
     rebuilt: Rebuilt,
+    rows: ResyncRows,
+}
+
+/// Read ahead only within one source slice. The live feed usually follows
+/// ledger order, but the source owns its cursor and can visit in any order.
+/// Keep the allocation across slices, never the answers.
+#[derive(Default)]
+struct ResyncRows {
+    window: Vec<(PrefixKey, crate::sink::RouteState, Option<PathSetId>)>,
+    next: usize,
+    hits: usize,
+    budget: usize,
+}
+
+impl ResyncRows {
+    fn begin_slice(&mut self, max: usize) {
+        self.window.clear();
+        self.next = 0;
+        self.hits = 0;
+        self.budget = max;
+    }
+
+    fn refill(&mut self, ledger: &RouteLedger, key: PrefixKey) {
+        // Probe 32 rows first, even for an unlimited walk. Expand only
+        // when most of the last block helped. A sparse or disjoint source
+        // then falls back to point lookups for the rest of this slice.
+        let limit = if self.window.is_empty() {
+            32
+        } else if self.hits * 2 > self.window.len() {
+            256
+        } else {
+            self.budget = 0;
+            return;
+        };
+        let count = limit.min(self.budget);
+        self.window.clear();
+        self.window.reserve_exact(count);
+        self.window.extend(ledger.resync_rows(key).take(count));
+        self.next = 0;
+        self.hits = 0;
+        self.budget = if self.window.len() < count {
+            0 // End of ledger. Later out-of-order keys still get a lookup.
+        } else {
+            self.budget - count
+        };
+    }
+
+    fn lookup(
+        &mut self,
+        ledger: &RouteLedger,
+        key: PrefixKey,
+    ) -> Option<(crate::sink::RouteState, Option<PathSetId>)> {
+        if self.next == self.window.len() && self.budget > 1 {
+            self.refill(ledger, key);
+        }
+        while let Some(&(candidate, state, via)) = self.window.get(self.next) {
+            if candidate == key {
+                self.next += 1;
+                self.hits += 1;
+                return Some((state, via));
+            }
+            if candidate > key {
+                break;
+            }
+            self.next += 1;
+        }
+        ledger.resync_row(key)
+    }
 }
 
 /// A [`ResyncWalk`] every slice of which is done: the only kind
@@ -763,7 +869,7 @@ enum WalkStage {
     Source(Option<IpPrefix>),
     /// In the ledger, after this prefix (from its first when `None`),
     /// withdrawing what the source did not hold.
-    Ledger(Option<IpPrefix>),
+    Ledger(Option<PrefixKey>),
 }
 
 /// The engine state a resync walk rebuilds from scratch rather than
@@ -5319,8 +5425,9 @@ impl ConvergenceEngine {
         let walk = ResyncWalk {
             stage: WalkStage::Source(None),
             plan: ResyncPlan::default(),
-            seen: (!pristine).then(|| HashSet::with_capacity(1 << 20)),
+            seen: (!pristine).then(|| SeenPrefixes::new(src.route_count())),
             ops,
+            rows: ResyncRows::default(),
             // Rebuilt from this walk, so a prefix the mirror dropped while
             // we were not looking leaves the count too.
             rebuilt: Rebuilt {
@@ -5358,6 +5465,8 @@ impl ConvergenceEngine {
     ) -> WalkSlice {
         self.swap_rebuilt(&mut walk.rebuilt);
         let mut left = max.max(1);
+        walk.rows
+            .begin_slice(if self.ledger.is_empty() { 0 } else { left });
         let done = loop {
             if left == 0 {
                 break false;
@@ -5377,23 +5486,24 @@ impl ConvergenceEngine {
                     };
                 }
                 WalkStage::Ledger(after) => {
-                    let Some(seen) = &walk.seen else {
+                    let Some(seen) = &mut walk.seen else {
                         break true;
                     };
-                    let prefixes = self.ledger.known_prefixes_after(after, left);
-                    left -= prefixes.len();
-                    for prefix in &prefixes {
-                        if !seen.contains(prefix) {
-                            walk.ops.put(&mut self.pending, WalkOp::Withdraw(*prefix));
+                    let mut last = after;
+                    for key in self.ledger.known_keys_after(after, left) {
+                        left -= 1;
+                        last = Some(key);
+                        if !seen.contains(&key) {
+                            let prefix = key.into();
+                            walk.ops.put(&mut self.pending, WalkOp::Withdraw(prefix));
                             walk.plan.withdrawals += 1;
-                            walk.plan.family_mut(prefix).withdrawals += 1;
+                            walk.plan.family_mut(&prefix).withdrawals += 1;
                         }
                     }
-                    // Fewer than asked for: the ledger is exhausted.
-                    match prefixes.last() {
-                        Some(last) if left == 0 => walk.stage = WalkStage::Ledger(Some(*last)),
-                        _ => break true,
+                    if left > 0 {
+                        break true;
                     }
+                    walk.stage = WalkStage::Ledger(last);
                 }
             }
         };
@@ -5461,10 +5571,10 @@ impl ConvergenceEngine {
         // VPP never received them, and a withdrawal for a route that was
         // never installed is a wasted round trip inside the convergence
         // budget.
-        if let Some(seen) = seen {
+        if let Some(mut seen) = seen {
             let ledger = &self.ledger;
             self.pending
-                .retain(|p| seen.contains(p) || ledger.state_of(*p).is_some());
+                .retain_keys(|key| seen.contains(key) || ledger.contains_key(key));
         }
 
         // Anything parked at the high-water mark gets another chance:
@@ -5543,13 +5653,17 @@ impl ConvergenceEngine {
             return;
         };
         if let Some(seen) = seen {
-            seen.insert(prefix);
+            seen.insert(prefix.into());
         }
         // Unchanged: VPP holds this prefix through exactly the paths
         // it resolves to now, so re-sending it would replace a route
         // with itself. Anything owed for it from before this walk is
         // an OLDER intent, and goes.
-        if self.installed_unchanged(prefix, &scoped, paths) {
+        let row = walk.rows.lookup(&self.ledger, prefix.into());
+        if row
+            .and_then(|(_, via)| via)
+            .is_some_and(|via| self.matches_paths(via, &scoped, paths))
+        {
             ops.put(&mut self.pending, WalkOp::Discard(prefix));
             plan.unchanged += 1;
             return;
@@ -5560,7 +5674,7 @@ impl ConvergenceEngine {
         // or not a next hop resolves at this moment: see
         // [`Disturbance`].
         if matches!(
-            self.ledger.state_of(prefix),
+            row.map(|(state, _)| state),
             Some(crate::sink::RouteState::Installed | crate::sink::RouteState::Installing { .. })
         ) {
             plan.family_mut(&prefix).replaces += 1;
@@ -5593,6 +5707,10 @@ impl ConvergenceEngine {
         let Some(via) = self.ledger.installed_via(prefix) else {
             return false;
         };
+        self.matches_paths(via, nexthops, paths)
+    }
+
+    fn matches_paths(&self, via: PathSetId, nexthops: &[IpAddr], paths: &mut BatchPaths) -> bool {
         paths.lookup(nexthops, || self.desired_path_id(nexthops)) == Some(via)
     }
 
@@ -6429,6 +6547,9 @@ fn next_seed(prev: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod resync;
+    mod resync_bench;
+
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -7617,24 +7738,74 @@ mod tests {
     }
 
     #[test]
-    fn batch_paths_reuse_exact_lists_and_bypass_diverse_or_wide_inputs() {
+    fn batch_paths_reuse_exact_lists_up_to_the_width_limit() {
         let mut paths = BatchPaths::default();
         let pair = [nh(1), nh(2)];
         assert_eq!(paths.lookup(&pair, || Some(3)), Some(3));
         assert_eq!(paths.lookup(&pair, || unreachable!()), Some(3));
         assert_eq!(paths.lookup(&[nh(2), nh(1)], || Some(4)), Some(4));
+        // Same endpoints and bitmap bit as `pair`, different exact key.
         assert_eq!(paths.lookup(&[nh(1), nh(1), nh(2)], || None), None);
+        assert_eq!(paths.lookup(&pair, || unreachable!()), Some(3));
         assert_eq!(
             paths.lookup(&[nh(1), nh(1), nh(2)], || unreachable!()),
             None
         );
-        paths.lookup(&[nh(1); BatchPaths::MAX_HOPS + 1], || None);
-        assert_eq!(paths.ids.len(), 3);
-        for i in 0..BatchPaths::MAX_SETS {
-            paths.lookup(&[IpAddr::from(Ipv4Addr::from(i as u32))], || None);
+        let widest = [nh(1); BatchPaths::MAX_HOPS];
+        assert_eq!(paths.lookup(&widest, || Some(5)), Some(5));
+        assert_eq!(paths.lookup(&widest, || unreachable!()), Some(5));
+        let wide = [nh(1); BatchPaths::MAX_HOPS + 1];
+        assert_eq!(paths.lookup(&wide, || None), None);
+        assert_eq!(paths.lookup(&wide, || Some(6)), Some(6));
+        assert_eq!(paths.ids.len(), 4);
+    }
+
+    #[test]
+    fn batch_bitmap_spreads_ipv6_subnets_and_lists_with_a_shared_endpoint() {
+        use std::net::Ipv6Addr;
+        let mut subnets = HashSet::new();
+        let mut first = HashSet::new();
+        let mut last = HashSet::new();
+        let addr = |net, host| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, net, 0, 0, 0, host));
+        let shared = addr(0, 1);
+        for i in 0..BatchPaths::MAX_SETS as u16 {
+            subnets.insert(BatchPaths::bitmap_slot(&[addr(i, 1)]));
+            first.insert(BatchPaths::bitmap_slot(&[addr(1, i), shared]));
+            last.insert(BatchPaths::bitmap_slot(&[shared, addr(1, i)]));
+        }
+        // Allow collisions without pinning any address to a specific bit.
+        for slots in [subnets, first, last] {
+            assert!(slots.len() >= BatchPaths::MAX_SETS / 2);
+        }
+    }
+
+    #[test]
+    fn full_batch_paths_still_serve_hits_and_never_admit_another_key() {
+        let mut paths = BatchPaths::default();
+        let key = |i: usize| [IpAddr::from(Ipv4Addr::from(i as u32))];
+        for i in 0..BatchPaths::MAX_SETS - 1 {
+            assert_eq!(paths.lookup(&key(i), || Some(i as u32)), Some(i as u32));
+        }
+        let last = key(BatchPaths::MAX_SETS - 1);
+        assert_eq!(paths.lookup(&last, || None), None);
+        assert_eq!(paths.lookup(&key(0), || unreachable!()), Some(0));
+        assert_eq!(paths.lookup(&last, || unreachable!()), None);
+
+        // Same final hop as the cached negative result, different list.
+        let pair = [nh(1), last[0]];
+        assert_eq!(paths.lookup(&pair, || Some(9)), Some(9));
+        assert_eq!(paths.lookup(&pair, || None), None);
+
+        // Repeated misses beyond capacity must neither grow the cache
+        // nor evict the positive or negative results already in it.
+        for result in [None, Some(7)] {
+            for i in BatchPaths::MAX_SETS..4096 {
+                assert_eq!(paths.lookup(&key(i), || result), result);
+            }
         }
         assert_eq!(paths.ids.len(), BatchPaths::MAX_SETS);
-        assert_eq!(paths.lookup(&pair, || Some(5)), Some(5), "bypassed");
+        assert_eq!(paths.lookup(&key(0), || unreachable!()), Some(0));
+        assert_eq!(paths.lookup(&last, || unreachable!()), None);
     }
 
     #[test]
@@ -7715,6 +7886,108 @@ mod tests {
     }
 
     #[test]
+    fn resync_rows_bound_read_ahead_and_forget_it_between_slices() {
+        use crate::sink::RouteState;
+        let mut e = engine();
+        let p = |i| v4(192, 0, 2, i, 32);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        for i in 0..=255 {
+            e.ledger.adopt_recorded(p(i), Some(via));
+        }
+        let mut rows = ResyncRows::default();
+        let installed = Some((RouteState::Installed, Some(via)));
+        rows.begin_slice(40);
+        for i in 0..33 {
+            assert_eq!(rows.lookup(&e.ledger, p(i).into()), installed);
+        }
+        assert_eq!((rows.window.len(), rows.budget), (8, 0));
+        // This key was read ahead, but the old paths no longer prove a match.
+        e.ledger.classify_resolved(p(33), 1);
+        rows.begin_slice(usize::MAX);
+        assert_eq!(
+            rows.lookup(&e.ledger, p(33).into()),
+            Some((RouteState::Installing { replacing: true }, None))
+        );
+        // Jump after half the probe. Even an unbounded walk stops reading
+        // ahead, and a late key below the window still gets its own answer.
+        for i in (34..49).chain([200, 201, 2]) {
+            assert_eq!(rows.lookup(&e.ledger, p(i).into()), installed);
+        }
+        assert_eq!((rows.window.len(), rows.budget), (32, 0));
+        rows.begin_slice(1);
+        assert_eq!(rows.lookup(&e.ledger, p(9).into()), installed);
+        assert!(rows.window.is_empty());
+    }
+
+    #[test]
+    fn resync_rows_distinguish_in_flight_unknown_and_out_of_order_routes() {
+        use crate::sink::{NotInstalled, PendingOp, RouteState};
+        let mut e = engine_carrying(FamilyPolicy::Both).with_v6_capacity(0);
+        e.port_index.insert("eth4", None, 3);
+        let via = e.ledger.intern_paths(&[installed_path_key(nh(1), 3)]);
+        let p = |len| v4(192, 0, 2, 0, len);
+        let q = v6("2001:db8::", 64);
+        for len in [24, 25, 27, 31] {
+            e.ledger.adopt_recorded(p(len), Some(via));
+        }
+        e.ledger.classify_resolved(p(25), 1); // replacing, still has the old paths
+        e.ledger.adopt_installed(p(26)); // unknown paths
+        e.ledger.classify_resolved(p(29), 0);
+        e.ledger.classify_resolved(p(30), 1); // first install
+        assert_eq!(
+            e.ledger.classify_resolved(q, 1),
+            RouteState::NotInstalled(NotInstalled::Withheld)
+        );
+        let upsert = |i| PendingOp::Upsert {
+            nexthops: vec![nh(i)],
+        };
+        e.pending.withhold(q, upsert(9));
+        e.pending.reject(v6("2001:db8::", 65), upsert(9));
+        e.pending.withdraw(p(31));
+        let src = Mirror {
+            routes: [p(24), p(25), p(26), p(28), p(29), p(30), q, p(31)]
+                .into_iter()
+                .map(|p| (p, vec![nh(1)]))
+                .collect(),
+            devices: vec![(nh(1), "eth4".into())],
+        };
+        let expected = ResyncPlan {
+            upserts: 6,
+            unchanged: 2,
+            withdrawals: 1,
+            v4: Disturbance {
+                withdrawals: 1,
+                replaces: 3,
+                additions: 2,
+            },
+            v6: Disturbance {
+                additions: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(e.begin_resync_judged(&src, &mut |_| false), Err(expected));
+        assert_eq!(e.pending.withheld_len(), 1);
+        assert_eq!(e.pending.rejected_len(), 1);
+        assert!(e.pending.owes(p(31)));
+        assert_eq!(e.begin_resync_judged(&src, &mut |_| true), Ok(expected));
+        assert_eq!(e.pending.withheld_len(), 0);
+        assert_eq!(e.pending.rejected_len(), 0);
+        assert_eq!(
+            e.pending.drain_batch(16),
+            vec![
+                (p(25), upsert(1)),
+                (p(26), upsert(1)),
+                (p(27), PendingOp::Withdraw),
+                (p(28), upsert(1)),
+                (p(29), upsert(1)),
+                (p(30), upsert(1)),
+                (q, upsert(1))
+            ]
+        );
+    }
+
+    #[test]
     fn sliced_walk_rechecks_the_port_index_and_each_recorded_path_set() {
         use crate::fib_sync::installed_path_key;
         use packetframe_common::fib::ResolvedRouteSink;
@@ -7764,8 +8037,20 @@ mod tests {
 
         const BATCH: usize = 4096;
         const ROUNDS: usize = 330;
+        #[derive(Clone, Copy, Debug)]
+        enum Layout {
+            Sequential,
+            SharedSuffix,
+            SharedLast,
+        }
         for width in [1, 2] {
-            for distinct in [129, BATCH] {
+            let counts = [1, 129, 255, 256, 257, 512, 1024, 2048, 3072, BATCH];
+            let mut cases = counts.map(|n| (n, Layout::Sequential)).to_vec();
+            cases.push((BATCH, Layout::SharedSuffix));
+            if width == 2 {
+                cases.push((BATCH, Layout::SharedLast));
+            }
+            for (distinct, layout) in cases {
                 let mut e = engine_carrying(FamilyPolicy::Both);
                 e.port_index.insert("eth4", None, 3);
                 let mut routes = Vec::new();
@@ -7775,8 +8060,17 @@ mod tests {
                         addr: addr(1, i as u16).octets(),
                         prefix_len: 128,
                     };
+                    let index = (i % distinct) as u16;
                     let hops: Vec<_> = (0..width)
-                        .map(|j| IpAddr::V6(addr(2 + j, (i % distinct) as u16)))
+                        .map(|j| {
+                            IpAddr::V6(match layout {
+                                Layout::SharedSuffix => {
+                                    Ipv6Addr::new(0x2001, 0xdb8, 2 + j, index, 0, 0, 0, 1)
+                                }
+                                Layout::SharedLast if j == 1 => addr(2 + j, 1),
+                                _ => addr(2 + j, index),
+                            })
+                        })
                         .collect();
                     let mut keys = Vec::new();
                     for &hop in &hops {
@@ -7797,7 +8091,9 @@ mod tests {
                     assert_eq!(taken, BATCH as u64);
                     assert!(e.pending.is_empty());
                 }
-                eprintln!("{ROUNDS} x {BATCH}, {width} hops, {distinct} sets: {elapsed:?}");
+                eprintln!(
+                    "{layout:?}, {ROUNDS} x {BATCH}, {width} hops, {distinct} sets: {elapsed:?}"
+                );
             }
         }
     }
