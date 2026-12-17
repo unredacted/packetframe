@@ -74,6 +74,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - Pending VPP route updates and retries use less memory, especially when many prefixes share the same next hops. No configuration changes are needed. [#515](https://github.com/unredacted/packetframe/pull/515)
 - Full-table VPP resyncs use less temporary memory and pause incoming route updates for less time during the route feed walk. Existing configurations and route ledgers carry over unchanged. [#509](https://github.com/unredacted/packetframe/pull/509)
 - VPP route resyncs run faster and use less temporary memory, especially on smaller routing tables. No configuration changes are needed. [#505](https://github.com/unredacted/packetframe/pull/505)
+- PacketFrame now binds to VPP 26.10 build 39, vpp-unifi's labelled hotfix of stable/2610 at 69027bb09, which stops the octeon driver overfilling a send queue until the NIC disables it. The VPP sampler plugin is built against that build and only loads on it, so install it together with this release. [#519](https://github.com/unredacted/packetframe/pull/519)
 
 ## [0.6.15] - 2026-12-13
 
