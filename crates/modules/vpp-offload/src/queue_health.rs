@@ -73,7 +73,12 @@
 //! errcode 6` for that queue.
 //!
 //! A count below zero is reported ([`negative_counts`]), once per queue
-//! per VPP, so an operator can replace VPP at a quiet time. It is not
+//! per VPP, so an operator can replace VPP at a quiet time. Below zero
+//! means the printed `u32` has its top bit set. A count a little above
+//! the size is not one: a driver that counts every segment of a chained
+//! packet (vpp-unifi's build 39) reads up to a few hundred over the size
+//! while a burst drains, and 0.7.0 reported that as a count near minus
+//! 2^32. It is not
 //! acted on: a VPP has run for days below zero without a burst to
 //! overfill it, and a restart costs the reload's interruption.
 //!
@@ -553,6 +558,10 @@ pub fn sq_disabled_faults(devs: &[DeviceQueues], errors: &[SqError]) -> Vec<Queu
     out
 }
 
+/// The smallest printed `n_enq` that is a count below zero: the top bit
+/// of the driver's `u32`.
+pub const NEGATIVE_FROM: u32 = 1 << 31;
+
 /// A send queue whose driver count has gone below zero (module docs, "A
 /// send count below zero").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,8 +574,9 @@ pub struct NegativeCount {
     pub size: u32,
 }
 
-/// The send queues reading above their size: a count below zero printed
-/// unsigned.
+/// The send queues whose count is below zero: printed unsigned, so its
+/// top bit is set. A count above the size but under 2^31 is a queue
+/// draining a burst, not a negative one (module docs).
 pub fn negative_counts(devs: &[DeviceQueues]) -> Vec<NegativeCount> {
     devs.iter()
         .flat_map(|d| {
@@ -574,7 +584,7 @@ pub fn negative_counts(devs: &[DeviceQueues]) -> Vec<NegativeCount> {
                 Queue::Tx {
                     id,
                     enq: Some((enq, size)),
-                } if *size > 0 && enq > size => Some(NegativeCount {
+                } if *size > 0 && *enq >= NEGATIVE_FROM => Some(NegativeCount {
                     interface: iface.clone(),
                     device: d.device.clone(),
                     queue: *id,
@@ -1104,6 +1114,29 @@ device 'pci/0002:04:00.1':
             negative_counts(&parse(INCIDENT)).is_empty(),
             "full is not negative"
         );
+    }
+
+    #[test]
+    fn a_count_draining_a_burst_above_the_size_is_not_negative() {
+        // Build 39 counts every segment: 1114 of 1024 mid-burst, seen on
+        // a cn9670, was reported by 0.7.0 as -4294966182.
+        let at = |enq: u32| {
+            format!(
+                "device 'pci/0002:05:00.1':\n  Port 0:\n    Interface assigned, primary \
+                 interface name is 'octeon1/0', RX node is 'octeon1/0-rx'\n    TX queue 0:\n      \
+                 n_enq {enq} sq_nb_desc 1024 io_addr 0x1 lmt_addr 0x2\n"
+            )
+        };
+        for enq in [1025, 1114, 1184, i32::MAX as u32] {
+            assert!(negative_counts(&parse(&at(enq))).is_empty(), "{enq}");
+        }
+        let n = negative_counts(&parse(&at(NEGATIVE_FROM)));
+        assert_eq!(n[0].count, i64::from(i32::MIN));
+        // Build 33 after 200,000 two-segment packets: -199,970.
+        let n = negative_counts(&parse(&at(4_294_767_326)));
+        assert_eq!(n[0].count, -199_970);
+        let n = negative_counts(&parse(&at(u32::MAX)));
+        assert_eq!(n[0].count, -1);
     }
 
     #[test]

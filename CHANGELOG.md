@@ -28,6 +28,15 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.7.1] - UNRELEASED
+
+### Changes
+
+**vpp-offload**
+
+- The daemon no longer aborts when it reads the NIC's resource map. The OCTEON kernel's `rsrc_alloc` debugfs file ignores the read size and writes its whole table into whatever buffer it is given; read with `std::fs::read_to_string`, whose first read is 32 bytes, it overwrote the daemon's stack and the daemon died with `range end index … out of range for slice of length 32`. Every admin-function debugfs file is now read into a 1 MiB heap buffer. The read happens when the dead receive-queue watch looks at a kernel port, when a stuck-queue report is written, and at `packetframe detach` with an RSS workaround in force, so 0.6.15 and 0.7.0 are affected under the same conditions. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+- `vpp_tx_count_negative` is raised only for a send count that is really below zero (the driver's `u32` with its top bit set). With VPP build 39 a count reads a little over the queue size while a burst drains, and 0.7.0 reported that as a count near minus 2^32. [#PR](https://github.com/unredacted/packetframe/pull/PR)
+
 ## [0.7.0] - 2026-12-17
 
 A performance release, and the release that pairs with VPP 26.10 build 39. Route ingest from BGP and BMP, the `packetframe-fib` mirror, the route ledger and its replica, VPP route sync, verification and resync all use less CPU and less memory on large tables, with no configuration change. A steered VPP is now replaced when the NIC has disabled one of its send queues or its buffer pool runs dry, the two ways a VPP stopped forwarding while every other check read healthy. And PacketFrame now binds to vpp-unifi's build 39 of VPP 26.10, which carries a labelled hotfix that stops the octeon driver overfilling a send queue in the first place. Configs, route ledgers and the route-ledger replica format carry over unchanged.
