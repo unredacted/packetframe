@@ -105,7 +105,7 @@ fn run(n: usize, step: usize, gaps: bool, unknown: bool) {
                     expected.family_mut(&p).replaces += 1;
                 }
                 PendingOp::Upsert {
-                    nexthops: vec![hop],
+                    nexthops: vec![hop].into(),
                 }
             } else {
                 expected.unchanged += 1;

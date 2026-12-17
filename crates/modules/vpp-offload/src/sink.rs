@@ -262,11 +262,9 @@ pub fn overlaps_any(p: IpPrefix, within: &[IpPrefix]) -> bool {
 /// than queueing behind it, which is what makes churn collapse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingOp {
-    /// Install or replace. Carries the full nexthop set — multipath from
-    /// day one (`RouteEvent` is already `Vec<IpAddr>`), because
-    /// retrofitting multi-path encoding after the fact is the expensive
-    /// path even on a box that currently runs zero ECMP groups.
-    Upsert { nexthops: Vec<IpAddr> },
+    /// Install or replace. Keep the exact ordered list, including
+    /// duplicates, across scheduling, retries and capacity holds.
+    Upsert { nexthops: Arc<[IpAddr]> },
     /// Withdraw. Always honored regardless of capacity — a withdrawal
     /// frees table space, so refusing one under pressure would be
     /// exactly backwards, and a withdrawn route left installed
@@ -1051,14 +1049,19 @@ impl PendingMap {
 
     /// Record an install/replace. Overwrites any pending op for this
     /// prefix, including a pending withdrawal (the newer intent wins).
-    pub fn upsert(&mut self, prefix: IpPrefix, nexthops: Vec<IpAddr>) {
+    pub fn upsert(&mut self, prefix: IpPrefix, nexthops: impl Into<Arc<[IpAddr]>>) {
         let k = PrefixKey::from(prefix);
         // A newer intent supersedes a parked one outright. Otherwise a
         // later release could restore old paths after the new op drains.
         self.withheld.remove(&k);
         self.rejected.remove(&k);
         self.cancel_retry(&k);
-        self.ops.insert(k, PendingOp::Upsert { nexthops });
+        self.ops.insert(
+            k,
+            PendingOp::Upsert {
+                nexthops: nexthops.into(),
+            },
+        );
     }
 
     /// Record a withdrawal, overwriting any pending upsert.
@@ -2460,7 +2463,7 @@ mod tests {
             vec![(
                 p,
                 PendingOp::Upsert {
-                    nexthops: vec![nh(192, 0, 2, 1)]
+                    nexthops: Arc::from([nh(192, 0, 2, 1)])
                 }
             )]
         );
@@ -2503,7 +2506,12 @@ mod tests {
         assert_eq!(m.len(), 4);
         assert_eq!(
             m.scheduled_batch(1, now),
-            vec![(p(0), PendingOp::Upsert { nexthops: via })]
+            vec![(
+                p(0),
+                PendingOp::Upsert {
+                    nexthops: via.into()
+                }
+            )]
         );
         let first = m.scheduled_batch(1, due);
         assert_eq!(first, vec![(p(3), PendingOp::Withdraw)]);
@@ -3267,11 +3275,35 @@ mod tests {
     }
 
     #[test]
+    fn capacity_holds_share_the_list_until_the_last_release_is_replaced() {
+        let mut m = PendingMap::new();
+        let p = |i| v4(198, 51, 100, i, 32);
+        let hops: Arc<[IpAddr]> = Arc::from([nh(192, 0, 2, 1)]);
+        let original = Arc::downgrade(&hops);
+        for i in 1..=2 {
+            m.upsert(p(i), Arc::clone(&hops));
+        }
+        drop(hops);
+        for (prefix, op) in m.drain_batch(2) {
+            m.withhold(prefix, op);
+        }
+        assert_eq!(m.release_withheld_family(false, 1), 1);
+        assert_eq!(original.strong_count(), 2);
+        m.upsert(p(1), vec![nh(192, 0, 2, 2)]);
+        assert_eq!(original.strong_count(), 1);
+        assert_eq!(m.release_withheld_family(false, 1), 0);
+        m.withdraw(p(1));
+        assert_eq!(m.release_withheld_family(false, 1), 1);
+        m.discard(p(2));
+        assert!(original.upgrade().is_none());
+    }
+
+    #[test]
     fn waiting_candidates_share_the_budget_until_taken_or_superseded() {
         let mut m = PendingMap::new();
         let p = |i| v4(198, 51, 100, i, 32);
         let op = PendingOp::Upsert {
-            nexthops: vec![nh(192, 0, 2, 1)],
+            nexthops: Arc::from([nh(192, 0, 2, 1)]),
         };
         for i in 1..=6 {
             m.withhold(p(i), op.clone());
@@ -3296,7 +3328,7 @@ mod tests {
         let p = v4(198, 51, 100, 1, 32);
         let q = v4(198, 51, 100, 2, 32);
         let old = PendingOp::Upsert {
-            nexthops: vec![nh(192, 0, 2, 1)],
+            nexthops: Arc::from([nh(192, 0, 2, 1)]),
         };
         m.withhold(p, old.clone());
         m.withhold(q, old.clone());
@@ -3310,7 +3342,7 @@ mod tests {
                 (
                     q,
                     PendingOp::Upsert {
-                        nexthops: vec![nh(192, 0, 2, 2)]
+                        nexthops: Arc::from([nh(192, 0, 2, 2)])
                     }
                 ),
             ]

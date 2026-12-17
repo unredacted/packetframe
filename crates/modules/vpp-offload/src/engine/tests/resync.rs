@@ -5,7 +5,7 @@ use packetframe_common::fib::ResolvedRouteSink;
 
 fn upsert(hop: u8) -> PendingOp {
     PendingOp::Upsert {
-        nexthops: vec![nh(hop)],
+        nexthops: vec![nh(hop)].into(),
     }
 }
 

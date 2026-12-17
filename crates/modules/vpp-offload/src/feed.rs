@@ -38,10 +38,11 @@
 //! 2026-08-02 histogram of the live table found **129 nexthops across two
 //! egress devices** and zero ECMP groups.
 //!
-//! IDs are append-only. The two indexes and any walk in progress share
-//! one immutable slice per set. Even sets no longer named by a route
-//! stay interned until disconnect or drop, so [`RouteFeed::stats`]
-//! reports the number of distinct sets seen over the feed's lifetime.
+//! IDs are append-only. Both indexes, any outstanding deltas and any
+//! walk in progress share one immutable slice per set. Even sets no
+//! longer named by a route stay interned until disconnect or drop, so
+//! [`RouteFeed::stats`] reports the number of distinct sets seen over
+//! the feed's lifetime.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -50,7 +51,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use packetframe_common::fib::{IpPrefix, ResolvedRouteSink};
 
-use crate::engine::{RouteSource, SourceChanges};
+use crate::engine::{RouteSource, SharedChanges, SourceChanges};
 use crate::sink::PrefixKey;
 
 /// Index into [`Inner::sets`].
@@ -222,6 +223,38 @@ impl RouteFeed {
             },
         );
         drop(old);
+    }
+
+    fn return_changes(&self, changes: SourceChanges<impl AsRef<[IpAddr]>>) {
+        let mut g = self.lock();
+        if g.disconnected {
+            return;
+        }
+        for (nh, state) in changes.neighbours {
+            if g.neigh_pending.contains_key(&nh) {
+                continue;
+            }
+            // Re-derived from the mirror rather than by converting the
+            // device NAME in the batch back to an ifindex. The mirror is
+            // authoritative and current, so a neighbour that moved links
+            // while the batch was out comes back pointing where it is
+            // now; one the mirror no longer holds comes back as a loss,
+            // which is the honest delta and a no-op in the engine for a
+            // nexthop it never managed to program.
+            let raw = match state {
+                Some(_) => g.neighbours.get(&nh).copied(),
+                None => None,
+            };
+            g.neigh_pending.insert(nh, raw);
+        }
+        for (prefix, nhs) in changes.routes {
+            let key = PrefixKey::from(prefix);
+            if g.pending_for(key).contains_key(&key) {
+                continue;
+            }
+            let id = nhs.map(|v| g.intern(v.as_ref()));
+            g.pending_for(key).insert(key, id);
+        }
     }
 
     /// A mutex need not be fair. Without this handoff a scan can win
@@ -402,6 +435,11 @@ impl ResolvedRouteSink for RouteFeed {
 
 impl RouteSource for RouteFeed {
     fn drain_changes(&self, max: usize) -> SourceChanges {
+        self.drain_shared_changes(max)
+            .map_nexthops(|hops| hops.to_vec())
+    }
+
+    fn drain_shared_changes(&self, max: usize) -> SharedChanges {
         // Neighbours are taken whole rather than bounded: there are ~129
         // of them against ~1.05M routes, so a cap would add a resumption
         // path for a set that cannot produce a batch worth resuming.
@@ -415,7 +453,7 @@ impl RouteSource for RouteFeed {
                     let Some((k, state)) = family.pop_first() else {
                         break;
                     };
-                    let nhs = state.map(|id| sets[id as usize].to_vec());
+                    let nhs = state.map(|id| Arc::clone(&sets[id as usize]));
                     routes.push((IpPrefix::from(k), nhs));
                 }
             }
@@ -522,35 +560,11 @@ impl RouteSource for RouteFeed {
     /// left forwarding an unreconciled table by the very mechanism that
     /// exists to protect it.
     fn requeue(&self, changes: SourceChanges) {
-        let mut g = self.lock();
-        if g.disconnected {
-            return;
-        }
-        for (nh, state) in changes.neighbours {
-            if g.neigh_pending.contains_key(&nh) {
-                continue;
-            }
-            // Re-derived from the mirror rather than by converting the
-            // device NAME in the batch back to an ifindex. The mirror is
-            // authoritative and current, so a neighbour that moved links
-            // while the batch was out comes back pointing where it is
-            // now; one the mirror no longer holds comes back as a loss,
-            // which is the honest delta and a no-op in the engine for a
-            // nexthop it never managed to program.
-            let raw = match state {
-                Some(_) => g.neighbours.get(&nh).copied(),
-                None => None,
-            };
-            g.neigh_pending.insert(nh, raw);
-        }
-        for (prefix, nhs) in changes.routes {
-            let key = PrefixKey::from(prefix);
-            if g.pending_for(key).contains_key(&key) {
-                continue;
-            }
-            let id = nhs.map(|v| g.intern(&v));
-            g.pending_for(key).insert(key, id);
-        }
+        self.return_changes(changes)
+    }
+
+    fn requeue_shared(&self, changes: SharedChanges) {
+        self.return_changes(changes)
     }
 
     /// Route deltas only, under the same lock every writer takes: a
@@ -665,7 +679,13 @@ impl RouteSource for RouteFeed {
 /// needs a `Box<dyn RouteSource>`; without this the second one would have
 /// to be a separate object, and two objects is two mirrors — the engine
 /// would resync from a table nothing was writing to.
-impl RouteSource for std::sync::Arc<RouteFeed> {
+impl RouteSource for Arc<RouteFeed> {
+    fn drain_shared_changes(&self, max: usize) -> SharedChanges {
+        (**self).drain_shared_changes(max)
+    }
+    fn requeue_shared(&self, changes: SharedChanges) {
+        (**self).requeue_shared(changes)
+    }
     fn drain_changes(&self, max: usize) -> SourceChanges {
         (**self).drain_changes(max)
     }

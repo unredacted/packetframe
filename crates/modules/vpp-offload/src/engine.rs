@@ -39,6 +39,7 @@ mod seen;
 use seen::SeenPrefixes;
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use packetframe_common::fib::IpPrefix;
@@ -313,6 +314,12 @@ pub trait RouteSource {
         SourceChanges::default()
     }
 
+    /// Like [`Self::drain_changes`], but let sources with immutable
+    /// storage pass the very same lists on to the pending map.
+    fn drain_shared_changes(&self, max: usize) -> SharedChanges {
+        self.drain_changes(max).map_nexthops(Arc::from)
+    }
+
     /// Take back the part of a [`Self::drain_changes`] batch that could
     /// not be applied, so it is retried intact.
     ///
@@ -341,6 +348,12 @@ pub trait RouteSource {
     /// method, and a `requeue` that silently does not delegate is
     /// exactly the bug above, back again.
     fn requeue(&self, changes: SourceChanges);
+
+    /// Return the unapplied part of [`Self::drain_shared_changes`].
+    /// Keep the same fill-if-absent contract for owned sources.
+    fn requeue_shared(&self, changes: SharedChanges) {
+        self.requeue(changes.map_nexthops(|hops| hops.to_vec()))
+    }
 
     /// Queue every route through any of `nexthops` for re-programming.
     ///
@@ -507,7 +520,10 @@ pub trait RouteSource {
 
 /// One route change: the prefix, and its new nexthop set — or `None`
 /// if it was withdrawn.
-pub type RouteChange = (IpPrefix, Option<Vec<IpAddr>>);
+pub type RouteChange<H = Vec<IpAddr>> = (IpPrefix, Option<H>);
+
+/// Deltas that can outlive the feed lock and the feed itself.
+pub type SharedChanges = SourceChanges<Arc<[IpAddr]>>;
 
 /// One neighbour change: the nexthop, and its (egress device, MAC) —
 /// or `None` if it is no longer resolved.
@@ -532,14 +548,25 @@ pub struct SourceBacklog {
 /// genuinely new nexthop black-holes its own routes until the next full
 /// resync.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SourceChanges {
+pub struct SourceChanges<H = Vec<IpAddr>> {
     /// Prefix → new nexthop set, or `None` for withdrawn.
-    pub routes: Vec<RouteChange>,
+    pub routes: Vec<RouteChange<H>>,
     /// Nexthop → (egress device, MAC), or `None` for lost.
     pub neighbours: Vec<NeighbourChange>,
 }
 
-impl SourceChanges {
+impl<H> SourceChanges<H> {
+    pub(crate) fn map_nexthops<T>(self, convert: impl Fn(H) -> T) -> SourceChanges<T> {
+        SourceChanges {
+            routes: self
+                .routes
+                .into_iter()
+                .map(|(prefix, hops)| (prefix, hops.map(&convert)))
+                .collect(),
+            neighbours: self.neighbours,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.routes.is_empty() && self.neighbours.is_empty()
     }
@@ -641,6 +668,9 @@ struct BatchPaths {
     // Exact scoped input, including order and repeats: the wire cap
     // applies to resolved paths BEFORE the ledger sorts and deduplicates.
     ids: std::collections::HashMap<Box<[IpAddr]>, Option<PathSetId>>,
+    // Walks lend slices and filtering can create new ones. Share those
+    // within this slice only, without displacing cached path IDs.
+    pending: HashSet<Arc<[IpAddr]>>,
     // A clear bit rules out a hit without hashing the whole list.
     // Collisions only cost an exact lookup in `ids`.
     bitmap: [u64; 32],
@@ -651,6 +681,19 @@ impl BatchPaths {
     // serves hits, including negative results, for the rest of the batch.
     const MAX_SETS: usize = 256;
     const MAX_HOPS: usize = 16;
+
+    // Unfiltered deltas already own a feed handle and bypass this.
+    fn share(&mut self, nexthops: &[IpAddr]) -> Arc<[IpAddr]> {
+        if self.pending.len() >= Self::MAX_SETS || nexthops.len() > Self::MAX_HOPS {
+            return nexthops.into();
+        }
+        if let Some(hops) = self.pending.get(nexthops) {
+            return Arc::clone(hops);
+        }
+        let hops: Arc<[IpAddr]> = nexthops.into();
+        self.pending.insert(Arc::clone(&hops));
+        hops
+    }
 
     fn bitmap_slot(nexthops: &[IpAddr]) -> usize {
         const SLOT_BITS: u32 = 11; // 2,048 bitmap slots
@@ -704,7 +747,7 @@ enum WalkOp {
     /// An older intent for a prefix VPP already holds as the walk found
     /// it ([`crate::sink::PendingMap::discard`]).
     Discard(IpPrefix),
-    Upsert(IpPrefix, Vec<IpAddr>),
+    Upsert(IpPrefix, Arc<[IpAddr]>),
     Withdraw(IpPrefix),
 }
 
@@ -5094,7 +5137,7 @@ impl ConvergenceEngine {
         if self.transport.is_some() {
             self.reconcile_unacked_neighbours()?;
         }
-        let mut changes = src.drain_changes(max);
+        let mut changes = src.drain_shared_changes(max);
         self.full_pull_progress = false;
         if changes.is_empty() {
             return Ok(0);
@@ -5118,7 +5161,7 @@ impl ConvergenceEngine {
         while let Some((nh, state)) = changes.neighbours.pop() {
             if let Err(e) = self.apply_neighbour(nh, state.clone()) {
                 changes.neighbours.push((nh, state));
-                src.requeue(changes);
+                src.requeue_shared(changes);
                 return Err(e);
             }
         }
@@ -5174,7 +5217,7 @@ impl ConvergenceEngine {
                             self.link_local_refused.remove(&prefix);
                             let hops = match scoped {
                                 std::borrow::Cow::Borrowed(_) => v,
-                                std::borrow::Cow::Owned(global) => global,
+                                std::borrow::Cow::Owned(global) => paths.share(&global),
                             };
                             self.pending.upsert(prefix, hops);
                         }
@@ -5683,7 +5726,7 @@ impl ConvergenceEngine {
         }
         ops.put(
             &mut self.pending,
-            WalkOp::Upsert(prefix, scoped.into_owned()),
+            WalkOp::Upsert(prefix, paths.share(&scoped)),
         );
         plan.upserts += 1;
     }
@@ -7709,6 +7752,82 @@ mod tests {
     }
 
     #[test]
+    fn shared_deltas_survive_requeue_and_disconnect_without_reviving_old_intent() {
+        use crate::feed::RouteFeed;
+        use crate::sink::PendingOp;
+        use packetframe_common::fib::ResolvedRouteSink;
+
+        let feed = Arc::new(RouteFeed::new());
+        let src: &dyn RouteSource = &feed; // The loader's delegating wrapper.
+        let mut e = engine();
+        let p = |i| v4(198, 51, 100, i, 32);
+        let hops = [nh(2), nh(1), nh(2)];
+        for i in 1..=3 {
+            feed.route_resolved(p(i), &hops);
+        }
+        let batch = src.drain_shared_changes(3);
+        let original = Arc::downgrade(batch.routes[0].1.as_ref().unwrap());
+        feed.route_withdrawn(p(2));
+        feed.route_resolved(p(3), &[nh(1), nh(2)]);
+        src.requeue_shared(batch);
+        assert_eq!(e.apply_changes(src, 3).unwrap(), 3);
+        feed.disconnect();
+
+        let batch = e.pending.drain_batch(3);
+        let PendingOp::Upsert { nexthops } = &batch[0].1 else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(nexthops, &original.upgrade().unwrap()));
+        assert_eq!(nexthops.as_ref(), hops);
+        assert_eq!(batch[1], (p(2), PendingOp::Withdraw));
+        assert_eq!(
+            batch[2],
+            (
+                p(3),
+                PendingOp::Upsert {
+                    nexthops: Arc::from([nh(1), nh(2)])
+                }
+            )
+        );
+        drop(batch);
+        assert!(original.upgrade().is_none());
+    }
+
+    #[test]
+    fn scoping_a_delta_leaves_the_interned_list_intact() {
+        use crate::feed::RouteFeed;
+        use crate::sink::PendingOp;
+        use packetframe_common::fib::ResolvedRouteSink;
+
+        let mut e = engine_carrying(FamilyPolicy::Both);
+        let feed = RouteFeed::new();
+        let a = "2001:db8::1".parse().unwrap();
+        let b = "2001:db8::2".parse().unwrap();
+        let local = "fe80::1".parse().unwrap();
+        let hops = [b, local, a, b];
+        let p = v6("2001:db8:1::", 64);
+        let q = v6("2001:db8:2::", 64);
+        feed.route_resolved(p, &hops);
+        feed.route_resolved(q, &[local]);
+        e.apply_changes(&feed, 2).unwrap();
+        assert_eq!(
+            e.pending.drain_batch(2),
+            [
+                (
+                    p,
+                    PendingOp::Upsert {
+                        nexthops: Arc::from([b, a, b])
+                    }
+                ),
+                (q, PendingOp::Withdraw)
+            ]
+        );
+        feed.requeue_via(&[local]);
+        let batch = feed.drain_shared_changes(2);
+        assert_eq!(batch.routes[0].1.as_deref(), Some(&hops[..]));
+    }
+
+    #[test]
     fn batch_paths_reuse_exact_lists_up_to_the_width_limit() {
         let mut paths = BatchPaths::default();
         let pair = [nh(1), nh(2)];
@@ -7777,6 +7896,16 @@ mod tests {
         assert_eq!(paths.ids.len(), BatchPaths::MAX_SETS);
         assert_eq!(paths.lookup(&key(0), || unreachable!()), Some(0));
         assert_eq!(paths.lookup(&last, || unreachable!()), None);
+
+        let shared = paths.share(&pair);
+        assert!(Arc::ptr_eq(&shared, &paths.share(&pair)));
+        paths.share(&[nh(1); BatchPaths::MAX_HOPS + 1]);
+        assert_eq!(paths.pending.len(), 1);
+        for i in 0..BatchPaths::MAX_SETS {
+            paths.share(&[IpAddr::from(Ipv4Addr::from(i as u32))]);
+        }
+        assert_eq!(paths.pending.len(), BatchPaths::MAX_SETS);
+        assert!(!Arc::ptr_eq(&shared, &paths.share(&pair)));
     }
 
     #[test]
@@ -7910,7 +8039,7 @@ mod tests {
             RouteState::NotInstalled(NotInstalled::Withheld)
         );
         let upsert = |i| PendingOp::Upsert {
-            nexthops: vec![nh(i)],
+            nexthops: vec![nh(i)].into(),
         };
         e.pending.withhold(q, upsert(9));
         e.pending.reject(v6("2001:db8::", 65), upsert(9));
@@ -7986,7 +8115,7 @@ mod tests {
         let plan = e.finish_resync_walk(walked, None).unwrap();
         assert_eq!((plan.unchanged, plan.upserts), (1, 2));
         let upsert = || crate::sink::PendingOp::Upsert {
-            nexthops: vec![hop],
+            nexthops: Arc::from([hop]),
         };
         assert_eq!(
             e.pending.drain_batch(3),
@@ -8312,7 +8441,7 @@ mod tests {
             vec![(
                 lan,
                 crate::sink::PendingOp::Upsert {
-                    nexthops: vec![own]
+                    nexthops: Arc::from([own])
                 }
             )]
         );

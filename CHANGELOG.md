@@ -70,6 +70,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 - PacketFrame takes less time to recheck large route feeds during VPP resyncs. [#516](https://github.com/unredacted/packetframe/pull/516)
 - When withdrawals free space in a full IPv4 or IPv6 table, PacketFrame retries only as many withheld routes as that family can fit. [#491](https://github.com/unredacted/packetframe/pull/491)
 - When adopting a running VPP from a route dump, PacketFrame skips rewriting routes whose complete paths already match and checks sampled paths again before steering. [#501](https://github.com/unredacted/packetframe/pull/501)
+- Pending VPP route updates and retries use less memory, especially when many prefixes share the same next hops. No configuration changes are needed. [#515](https://github.com/unredacted/packetframe/pull/515)
 - Full-table VPP resyncs use less temporary memory and pause incoming route updates for less time during the route feed walk. Existing configurations and route ledgers carry over unchanged. [#509](https://github.com/unredacted/packetframe/pull/509)
 - VPP route resyncs run faster and use less temporary memory, especially on smaller routing tables. No configuration changes are needed. [#505](https://github.com/unredacted/packetframe/pull/505)
 
