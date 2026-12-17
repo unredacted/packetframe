@@ -35,6 +35,20 @@
 //! Every part is best effort and says why when it could not be read: a
 //! report must never hold a restart up, and a kernel without debugfs, or
 //! a debugfs laid out differently, still leaves the VPP half.
+//!
+//! ## Reading the admin function's debugfs
+//!
+//! Every file under [`RVU_DEBUGFS`] is read with [`read_debugfs`], never
+//! `std::fs::read_to_string`. The kernel's `rsrc_alloc` handler ignores
+//! the size it is asked for: it copies the whole table (a fixed-width
+//! line per function, 2,125 bytes on a cn9670 EFG) whatever buffer it is
+//! given. `read_to_string` starts with a 32-byte probe on the stack, so
+//! the kernel wrote two kilobytes over the daemon's stack and the probe's
+//! own bounds check then aborted it (`range end index 2125 out of range
+//! for slice of length 32`, 2026-12-17, on a cn9670 under a send burst
+//! that made [`kernel_rq_drops`] look at a port). A 32-byte read of the file
+//! from any program does the same. The context and `qsize` files honour
+//! the size; they go through the same reader anyway.
 
 use std::path::Path;
 
@@ -54,6 +68,52 @@ pub const RVU_DEBUGFS: &str = "/sys/kernel/debug/octeontx2";
 
 /// Kernel log lines kept, from the end.
 pub const KMSG_TAIL: usize = 300;
+
+/// The free space every read of an admin-function debugfs file is
+/// offered ([`read_debugfs`]). `rsrc_alloc` is one fixed-width line per
+/// function holding a resource (85 bytes each on a cn9670); 1 MiB covers
+/// every PF and VF the RVU can have many times over.
+pub const DEBUGFS_READ_CHUNK: usize = 1 << 20;
+
+/// Read an admin-function debugfs file whole, offering every `read` at
+/// least [`DEBUGFS_READ_CHUNK`] bytes on the heap. See the module docs
+/// ("Reading the admin function's debugfs") for why never
+/// `std::fs::read_to_string`.
+pub fn read_debugfs(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_large(&mut f, DEBUGFS_READ_CHUNK).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// [`read_debugfs`]'s loop, over any reader: read until end of file,
+/// every call offered at least `chunk` free bytes. A reader that claims
+/// more than it was offered is an error, not a panic: on a kernel file
+/// that is the overflow this reader exists to contain.
+pub fn read_large<R: std::io::Read + ?Sized>(r: &mut R, chunk: usize) -> std::io::Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut filled = 0;
+    loop {
+        if buf.len() - filled < chunk {
+            buf.resize(filled + chunk, 0);
+        }
+        let room = buf.len() - filled;
+        let n = match r.read(&mut buf[filled..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        if n > room {
+            return Err(std::io::Error::other(format!(
+                "read returned {n} bytes into {room} offered"
+            )));
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 /// One part of the report: what was read, or why it could not be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +265,7 @@ pub fn block_dir(block: &str) -> Option<&'static str> {
 /// map, and each VF's NIX send-queue and NPA aura contexts.
 pub fn host_sections(faults: &[QueueFault]) -> Vec<Section> {
     let root = Path::new(RVU_DEBUGFS);
-    let rsrc = std::fs::read_to_string(root.join("rsrc_alloc")).map_err(|e| e.to_string());
+    let rsrc = read_debugfs(&root.join("rsrc_alloc"));
     let mut out = vec![Section::new("rvu rsrc_alloc", rsrc.clone())];
     let Ok(rsrc) = rsrc else {
         out.push(Section::new("kernel log", kmsg_tail(KMSG_TAIL)));
@@ -332,8 +392,7 @@ pub fn kernel_rq_drops(
         .ok_or_else(|| format!("{}: no PCI address", dev.display()))?;
     let label = pf_label(bdf).ok_or_else(|| format!("{bdf} is not an RVU PF"))?;
     let rsrc_path = debugfs.join("rsrc_alloc");
-    let rsrc =
-        std::fs::read_to_string(&rsrc_path).map_err(|e| format!("{}: {e}", rsrc_path.display()))?;
+    let rsrc = read_debugfs(&rsrc_path)?;
     let (dir, lf) = rsrc_lfs(&rsrc, &label)
         .into_iter()
         .find_map(|(block, cell)| {
@@ -359,7 +418,7 @@ pub fn kernel_rq_drops(
 pub fn debugfs_rq_ctx(file: &Path, lf: u32, queue: u32) -> Result<String, String> {
     std::fs::write(file, format!("{lf} {queue}\n"))
         .map_err(|e| format!("selecting LF {lf} queue {queue} in {}: {e}", file.display()))?;
-    std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))
+    read_debugfs(file).map_err(|e| format!("reading {e}"))
 }
 
 /// Select every context of `lf` in a debugfs context file and read it:
@@ -368,7 +427,7 @@ pub fn debugfs_rq_ctx(file: &Path, lf: u32, queue: u32) -> Result<String, String
 fn debugfs_ctx(file: &Path, lf: u32) -> Result<String, String> {
     std::fs::write(file, format!("{lf} all\n"))
         .map_err(|e| format!("selecting LF {lf} in {}: {e}", file.display()))?;
-    std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))
+    read_debugfs(file).map_err(|e| format!("reading {e}"))
 }
 
 /// The kernel log's last `n` records, without waiting for more.
@@ -580,5 +639,80 @@ W10: re_pkts \t\t\t0
         assert!(r.contains("===== show errors =====\n128363 no free tx slots\n"));
         assert!(r.contains("===== rvu rsrc_alloc =====\n(not read: No such file or directory)\n"));
         assert_eq!(file_name(1_797_120_000), "queues-1797120000.txt");
+    }
+
+    /// A kernel file that hands out `data` `step` bytes at a time and
+    /// fails the test if it is ever offered less than `min_offer`: the
+    /// `rsrc_alloc` handler writes its whole table whatever it is offered.
+    struct Kernel {
+        data: Vec<u8>,
+        at: usize,
+        step: usize,
+        min_offer: usize,
+        offers: Vec<usize>,
+    }
+
+    impl std::io::Read for Kernel {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.offers.push(buf.len());
+            assert!(
+                buf.len() >= self.min_offer,
+                "offered {} bytes, the file writes {}",
+                buf.len(),
+                self.min_offer
+            );
+            let n = self.step.min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn every_read_is_offered_a_full_chunk() {
+        // The cn9670's table: 25 fixed-width lines, 2,125 bytes in one go.
+        let table = RSRC.repeat(400);
+        let mut k = Kernel {
+            data: table.clone().into_bytes(),
+            at: 0,
+            step: 2125,
+            min_offer: 4096,
+            offers: Vec::new(),
+        };
+        assert_eq!(read_large(&mut k, 4096).unwrap(), table);
+        // Every call, the last (end of file) included, had the full chunk.
+        assert!(k.offers.iter().all(|o| *o >= 4096), "{:?}", k.offers);
+        assert!(k.offers.len() > 2, "the table took several reads");
+    }
+
+    #[test]
+    fn a_reader_claiming_more_than_offered_is_an_error_not_a_panic() {
+        struct Liar;
+        impl std::io::Read for Liar {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(buf.len() + 2093)
+            }
+        }
+        let e = read_large(&mut Liar, 32).unwrap_err();
+        assert!(e.to_string().contains("bytes into 32 offered"), "{e}");
+    }
+
+    #[test]
+    fn a_table_that_is_not_text_is_an_error() {
+        let mut bytes: &[u8] = &[b'P', b'F', 0xff, b'\n'];
+        let e = read_large(&mut bytes, 64).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_debugfs_reads_a_file_whole_and_names_a_missing_one() {
+        let dir = std::env::temp_dir().join(format!("pf-dbgfs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rsrc_alloc");
+        std::fs::write(&file, RSRC).unwrap();
+        assert_eq!(read_debugfs(&file).unwrap(), RSRC);
+        let gone = dir.join("nope");
+        assert!(read_debugfs(&gone).unwrap_err().contains("nope"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
