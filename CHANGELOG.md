@@ -34,7 +34,7 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 
 **vpp-offload**
 
-- A member port losing its link no longer gets a steered VPP torn down as wedged. While the link is down, the platform keeps re-opening the port at another speed, and VPP's main thread can wait seconds behind the NIC's reconfiguration of the dead port; the 1.5 s wedge budget read that as a hang, and the replacement VPP could not open the dead port's VF until the link was back. The budget is now 10 s while a member port is settling: for an hour after a carrier loss the daemon saw happen, while the port stays down, and for 30 s after any carrier change. A port down since the daemon started does not count. `port_link_settling` and `port_link_settled` record each episode, and a wedge called meanwhile names the port.
+- A member port losing its link no longer gets a steered VPP torn down as wedged. While the link is down, the platform keeps re-opening the port at another speed, and VPP's main thread can wait seconds behind the NIC's reconfiguration of the dead port; the 1.5 s wedge budget read that as a hang, and the replacement VPP could not open the dead port's VF until the link was back. The budget is now 10 s while a member port is settling: for an hour after a carrier loss the daemon saw happen, while the port stays down, and for 30 s after any carrier change. A port down since the daemon started does not count. `port_link_settling` and `port_link_settled` record each episode, and a wedge called meanwhile names the port. [#523](https://github.com/unredacted/packetframe/pull/523)
 
 ## [0.7.1] - 2026-12-17
 
