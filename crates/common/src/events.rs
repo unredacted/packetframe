@@ -258,6 +258,14 @@ pub mod kind {
     /// A member port that was waiting came up (`port`): `steer-capacity`
     /// is applied and the steering is planned again with it.
     pub const PORT_IN_SERVICE: &str = "port_in_service";
+    /// A member port's carrier changed (`port`, `down`): VPP's binary
+    /// API may stall behind the NIC's reconfiguration of it, so the wedge
+    /// detector uses the relaxed `budget_ms` until it settles. A warning;
+    /// said once per settling port.
+    pub const PORT_LINK_SETTLING: &str = "port_link_settling";
+    /// No member port is settling any more (`port`: the last one that
+    /// was): the wedge budget is back to its steady value.
+    pub const PORT_LINK_SETTLED: &str = "port_link_settled";
     /// A steering member's kernel bridge changed under it (`port`): it
     /// joined or left the bridge, or its VLANs or receive MACs moved. Its
     /// steering is planned again once VPP holds what the plan diverts.

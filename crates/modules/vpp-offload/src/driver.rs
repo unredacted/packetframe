@@ -309,6 +309,16 @@ pub trait Observe {
     /// verdict reads the new one on its next retry. The default does
     /// nothing, which is every harness that does not exercise it.
     fn poll_reverify(&mut self, _now: Instant) {}
+
+    /// A member port whose link is settling right now, if any, said for
+    /// the journal ([`crate::link_watch`]). While one is, the wedge
+    /// detector holds VPP's silence to the relaxed
+    /// [`crate::liveness::LINK_SETTLE_PING_BUDGET`]. Read once per pass,
+    /// so a few sysfs reads at most. The default, `None`, is every
+    /// harness whose ports never lose their link.
+    fn link_settling(&mut self, _now: Instant) -> Option<String> {
+        None
+    }
 }
 
 /// A convergence step that lost the API, waiting to be resumed.
@@ -401,6 +411,9 @@ pub struct Driver {
     /// The evidence behind the most recent `Wedged`, for the teardown's
     /// event and for tests. See [`crate::liveness::WedgeReport`].
     wedge_report: Option<WedgeReport>,
+    /// [`Observe::link_settling`] at this pass: why the wedge budget is
+    /// relaxed, if it is. See [`Self::budget`].
+    link_settling: Option<String>,
 }
 
 impl Default for Driver {
@@ -428,6 +441,7 @@ impl Driver {
             api_wait_at_answer: None,
             answers_seen: None,
             wedge_report: None,
+            link_settling: None,
         }
     }
 
@@ -462,8 +476,20 @@ impl Driver {
     /// can never disagree with the detector about what "too silent"
     /// means.
     pub fn api_health(&self, now: Instant) -> crate::status::ApiHealth {
-        let budget = budget_for(self.sup.is_steered(), self.sup.is_converging());
+        let budget = self.budget();
         crate::status::ApiHealth::observe(self.sup.state(), self.detector.as_ref(), now, budget)
+    }
+
+    /// The wedge budget in force: [`budget_for`] on the supervisor's
+    /// state and whether a member port's link is settling. The one place
+    /// it is chosen, so the verdict, the loop-gap excuse and the health
+    /// surface cannot disagree about it.
+    fn budget(&self) -> std::time::Duration {
+        budget_for(
+            self.sup.is_steered(),
+            self.sup.is_converging(),
+            self.link_settling.is_some(),
+        )
     }
 
     /// Feed an externally-sourced event (an operator's start/stop, an
@@ -521,6 +547,9 @@ impl Driver {
         // Measured on every pass so the gap is always pass to pass; acted
         // on below only by a detector that existed at entry.
         let api_wait = obs.api_wait();
+        // Before anything judges silence this pass: the loop-gap excuse
+        // and the verdict both read the budget it relaxes.
+        self.link_settling = obs.link_settling(now);
         let prev_pass = self.last_pass.replace((now, api_wait));
         let loop_gap = prev_pass.map(|(then, waited)| {
             now.saturating_duration_since(then)
@@ -980,7 +1009,7 @@ impl Driver {
     /// for longer than VPP is allowed to stay silent.
     fn note_loop_gap(&mut self, now: Instant, gap: Duration) {
         let steered = self.sup.is_steered();
-        let budget = budget_for(steered, self.sup.is_converging());
+        let budget = self.budget();
         let Some(d) = self.detector.as_mut() else {
             return;
         };
@@ -1087,7 +1116,11 @@ impl Driver {
         // time, and the published bound applies whenever packets are on
         // VPP.
         let steered = self.sup.is_steered();
-        let budget = budget_for(steered, self.sup.is_converging());
+        let budget = budget_for(
+            steered,
+            self.sup.is_converging(),
+            self.link_settling.is_some(),
+        );
         if !d.is_wedged(now, budget) {
             return Vec::new();
         }
@@ -1098,7 +1131,7 @@ impl Driver {
         let vpp_wait = obs
             .api_wait()
             .saturating_sub(self.api_wait_at_answer.unwrap_or_default());
-        let r = d.report(now, budget, steered, vpp_wait);
+        let r = d.report(now, budget, steered, vpp_wait, self.link_settling.clone());
         tracing::warn!(
             silent_ms = ms(r.silent_for),
             counted_ms = ms(r.counted),
@@ -1109,6 +1142,7 @@ impl Driver {
             vpp_wait_ms = ms(r.vpp_wait),
             loop_gap_ms = ms(r.worst_loop_gap),
             stalls_excused = r.stalls_excused,
+            link_settling = r.link_settling.as_deref().unwrap_or("none"),
             "VPP's binary API stayed silent past the wedge budget; calling it wedged. \
              vpp_wait_ms near counted_ms: VPP kept the loop waiting. A large loop_gap_ms: \
              the loop itself was away"
@@ -1381,6 +1415,9 @@ impl Driver {
                             .field("vpp_wait_ms", ms(r.vpp_wait))
                             .field("loop_gap_ms", ms(r.worst_loop_gap))
                             .field("stalls_excused", r.stalls_excused);
+                        if let Some(l) = &r.link_settling {
+                            ev = ev.field("link_settling", l.as_str());
+                        }
                     }
                     ev.detail(
                         "the supervisor ordered VPP torn down; `cause` is the event that did it",
@@ -1421,7 +1458,9 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::liveness::{PING_BUDGET, PING_INTERVAL, SYNC_PING_BUDGET};
+    use crate::liveness::{
+        worst_case_detection, LINK_SETTLE_PING_BUDGET, PING_BUDGET, PING_INTERVAL, SYNC_PING_BUDGET,
+    };
     use crate::process::Disposition;
     use crate::runtime::SteerOutcome;
     use crate::supervisor::{Action, ConvergenceStep, CONVERGENCE_BUDGET};
@@ -1517,9 +1556,14 @@ mod tests {
         /// Replies each successful drain brings back — a route batch VPP
         /// is getting through. Zero by default.
         answers_per_drain: u64,
+        /// What `link_settling` reports: a member port losing its link.
+        link_settling: Option<String>,
     }
 
     impl Observe for World {
+        fn link_settling(&mut self, _now: Instant) -> Option<String> {
+            self.link_settling.clone()
+        }
         fn api_wait(&self) -> Duration {
             self.api_wait
         }
@@ -2565,7 +2609,11 @@ mod tests {
         d.inject(at(t0, 21), Event::SteerRequested, fx);
         assert_eq!(d.state(), State::Steered);
         assert_eq!(
-            budget_for(d.supervisor().is_steered(), d.supervisor().is_converging()),
+            budget_for(
+                d.supervisor().is_steered(),
+                d.supervisor().is_converging(),
+                false
+            ),
             PING_BUDGET,
             "the published bound governs"
         );
@@ -2573,6 +2621,119 @@ mod tests {
         let t = d.tick(at(t0, 500), w, fx);
         assert_eq!(w.pings, pings + 1, "a probe went out");
         assert!(t.events.is_empty(), "{:?}", t.events);
+    }
+
+    /// 2026-12-17: a far-end switch lost power, a member port lost its
+    /// link, and each re-open of that dead port held VPP's API silent for
+    /// up to 2.6 s behind the NIC admin function's SMQ flush. The steady
+    /// budget tore a steered VPP down for it, three times. While a port
+    /// settles the same silence is not a wedge; once it has settled the
+    /// published budget is back.
+    #[test]
+    fn a_steered_vpp_silent_behind_a_settling_link_is_not_torn_down() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            batches: 1,
+            ..Default::default()
+        };
+        steered_and_answering(t0, &mut d, &mut w, &mut fx);
+        fx.calls.clear();
+
+        w.link_settling = Some("eth5 lost carrier 53 s ago".into());
+        w.ping_fails = true;
+        // 2.6 s of silence from the last pong at 500 ms, the longest
+        // measured, and more: up to 9.5 s.
+        for ms in (1_000..=10_000).step_by(500) {
+            let t = d.tick(at(t0, ms), &mut w, &mut fx);
+            assert!(
+                !t.events.contains(&Event::Wedged),
+                "at {ms} ms: {:?}",
+                t.events
+            );
+        }
+        assert_eq!(d.state(), State::Steered);
+        assert!(
+            fx.calls.is_empty(),
+            "nothing unsteered or killed: {:?}",
+            fx.calls
+        );
+        assert!(
+            !matches!(
+                d.api_health(at(t0, 10_000)),
+                crate::status::ApiHealth::Silent { .. }
+            ),
+            "the health surface uses the same relaxed budget"
+        );
+
+        // VPP answers again: the flush is over.
+        w.ping_fails = false;
+        let t = d.tick(at(t0, 10_500), &mut w, &mut fx);
+        assert!(t.events.is_empty(), "{:?}", t.events);
+
+        // The link has settled: the published budget governs again.
+        w.link_settling = None;
+        w.ping_fails = true;
+        let mut wedged_at = None;
+        for ms in (11_000..=14_000).step_by(500) {
+            if d.tick(at(t0, ms), &mut w, &mut fx)
+                .events
+                .contains(&Event::Wedged)
+            {
+                wedged_at = Some(ms);
+                break;
+            }
+        }
+        let wedged_at = wedged_at.expect("silence past the steady budget is a wedge again");
+        assert!(
+            Duration::from_millis(wedged_at - 10_500) <= worst_case_detection(PING_BUDGET),
+            "detected {wedged_at} ms, last pong 10500 ms"
+        );
+        assert_eq!(d.last_wedge().and_then(|r| r.link_settling.clone()), None);
+    }
+
+    /// A VPP that stays silent past the relaxed budget is wedged while a
+    /// port settles too, and the report says why the budget was relaxed.
+    #[test]
+    fn silence_past_the_settling_budget_is_still_a_wedge() {
+        let t0 = Instant::now();
+        let mut d = Driver::new();
+        let mut fx = Fx::default();
+        let mut w = World {
+            api: true,
+            batches: 1,
+            ..Default::default()
+        };
+        steered_and_answering(t0, &mut d, &mut w, &mut fx);
+        w.link_settling = Some("eth5 lost carrier 71 s ago".into());
+        w.ping_fails = true;
+        let mut wedged_at = None;
+        for ms in (1_000..=12_000).step_by(500) {
+            if d.tick(at(t0, ms), &mut w, &mut fx)
+                .events
+                .contains(&Event::Wedged)
+            {
+                wedged_at = Some(ms);
+                break;
+            }
+        }
+        let wedged_at = wedged_at.expect("a VPP silent past the relaxed budget is wedged");
+        assert!(
+            wedged_at > 10_500,
+            "not before the relaxed budget: {wedged_at} ms"
+        );
+        assert!(
+            Duration::from_millis(wedged_at - 500) <= worst_case_detection(LINK_SETTLE_PING_BUDGET),
+            "{wedged_at} ms"
+        );
+        let r = d.last_wedge().expect("a report");
+        assert_eq!(r.budget, LINK_SETTLE_PING_BUDGET);
+        assert_eq!(
+            r.link_settling.as_deref(),
+            Some("eth5 lost carrier 71 s ago")
+        );
     }
 
     /// The loop held in the kernel for 40 s — a bridge flushing a million
@@ -3132,7 +3293,7 @@ mod tests {
         // No detector was created (no ApiUp from Adopted), so this
         // asserts the budget choice rather than the wedge itself.
         assert_eq!(
-            budget_for(true, true),
+            budget_for(true, true, false),
             PING_BUDGET,
             "steered means the published bound applies"
         );

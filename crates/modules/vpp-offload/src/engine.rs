@@ -119,8 +119,16 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 /// margin: a reply that takes longer than the budget *is* a wedge by the
 /// detector's own definition, and erroring at precisely that point is the
 /// only value that contradicts neither side.
+///
+/// The one budget that does NOT reach the socket is the relaxed one for a
+/// settling link ([`crate::liveness::LINK_SETTLE_PING_BUDGET`]). That
+/// silence is waited out by the detector, pass after pass, not inside one
+/// read: a probe into it fails at the steady deadline, the loop keeps its
+/// cadence (pings, exits, steering), and only the detector's verdict
+/// waits longer. Drains failing meanwhile are retried, as any steady-state
+/// drain failure is.
 fn op_timeout(steered: bool, converging: bool) -> Duration {
-    crate::liveness::budget_for(steered, converging)
+    crate::liveness::budget_for(steered, converging, false)
 }
 
 /// Route ops handed to VPP per drain call.
@@ -7114,7 +7122,7 @@ mod tests {
             for converging in [false, true] {
                 assert_eq!(
                     op_timeout(steered, converging),
-                    crate::liveness::budget_for(steered, converging),
+                    crate::liveness::budget_for(steered, converging, false),
                     "steered={steered} converging={converging}"
                 );
             }

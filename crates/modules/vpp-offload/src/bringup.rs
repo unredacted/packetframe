@@ -1256,6 +1256,8 @@ fn finish(
     // best path may egress any of them, so the nexthop mapping must
     // resolve all of them (plan v5, membership vs steering).
     let members: Vec<String> = state.ports.iter().map(|p| p.iface.clone()).collect();
+    // The ports whose carrier the wedge budget follows (`crate::link_watch`).
+    let link_members = members.clone();
     let recorded: Vec<(String, u32)> = state
         .ports
         .iter()
@@ -1836,6 +1838,13 @@ fn finish(
             )
             .mailbox_core(irq_guard_inputs.4, irq_guard_inputs.5),
         );
+        // A member port losing its link can hold VPP's API silent behind
+        // the NIC's reconfiguration of it; the wedge budget follows their
+        // carrier (`crate::link_watch`).
+        runtime.link_watch(crate::link_watch::LinkWatch::new(
+            irq_guard_inputs.0.clone(),
+            link_members,
+        ));
         #[cfg(target_os = "linux")]
         match crate::process::boot_id() {
             Ok(boot) => {
