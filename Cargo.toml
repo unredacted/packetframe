@@ -59,16 +59,17 @@ exclude = [
 # of RSS, PF kicks held until a fresh VPP's attach pass is done),
 # 0.7.0 (less CPU and memory across route ingest, VPP sync and resync;
 # VPP replaced when the NIC disables a send queue or the buffer pool
-# empties; paired with vpp-unifi's octeon send-queue hotfix, build 39)
-# and 0.7.1 (no abort reading the NIC's resource map from debugfs; no
-# false below-zero send count with build 39).
+# empties; paired with vpp-unifi's octeon send-queue hotfix, build 39),
+# 0.7.1 (no abort reading the NIC's resource map from debugfs; no
+# false below-zero send count with build 39) and 0.7.2 (no wedge
+# teardown while a member port's link settles).
 # Code comments that cite 0.2.8/0.2.9/0.2.10 name versions that never
 # shipped; that work is part of 0.5.0 (see CHANGELOG.md).
 #
 # Every crate inherits this via `version.workspace = true`, and the
 # release workflow refuses a tag that disagrees with it or with the
 # root `VERSION` file — keep all three in step.
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 # MSRV. Never below a compiler CI has actually run: CI only builds with
 # the stable pin (which lives in `rust-toolchain.toml`), and the old
