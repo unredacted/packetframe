@@ -68,6 +68,7 @@ pub mod inbound;
 pub mod irq_guard;
 pub mod kernel_path;
 pub mod ledger_record;
+pub mod link_watch;
 pub mod liveness;
 pub mod load_clock;
 pub mod mailbox_irqs;

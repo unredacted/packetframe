@@ -72,8 +72,24 @@ pub const SYNC_PING_BUDGET: Duration = Duration::from_secs(10);
 /// It is also less likely than it looks: the drainer holds at most
 /// [`crate::fib_sync::DEFAULT_WINDOW`] requests in flight, so a ping
 /// queues behind ~256 route ops, not behind the whole table.
-pub const fn budget_for(steered: bool, converging: bool) -> Duration {
-    if steered {
+///
+/// One exception overrides that: `link_settling`, a member port that is
+/// losing or regaining its link ([`crate::link_watch`]). VPP's main
+/// thread then queues its mailbox requests behind the NIC admin
+/// function's reconfiguration of that port, and on a dead link each SMQ
+/// flush waits out its drain timeout: seconds of silence from a VPP whose
+/// workers are still forwarding on every other port. The steady budget
+/// read that as a wedge and tore down a steered VPP four times in one
+/// afternoon on the reference deployment, each time for nothing (the
+/// dead port carried nothing either way) and at the price of a full
+/// reload, with a replacement that could not initialise the dead port
+/// until its link came back. So while a port settles, silence is held
+/// to [`LINK_SETTLE_PING_BUDGET`], steered or not. A VPP that really
+/// hangs then is found within that budget instead of the steady one.
+pub const fn budget_for(steered: bool, converging: bool, link_settling: bool) -> Duration {
+    if link_settling {
+        LINK_SETTLE_PING_BUDGET
+    } else if steered {
         PING_BUDGET
     } else if converging {
         SYNC_PING_BUDGET
@@ -81,6 +97,17 @@ pub const fn budget_for(steered: bool, converging: bool) -> Duration {
         PING_BUDGET
     }
 }
+
+/// The budget while a member port's link is settling. See
+/// [`budget_for`].
+///
+/// Sized from the silences measured: 1.75 s, 2.0 s and 2.6 s, each on
+/// one SMQ flush of a dead 25G port, with the platform re-opening the
+/// port every 10 to 25 s. Ten seconds absorbs a flush with room to
+/// spare and still calls a VPP that stays silent across several of them
+/// wedged. The same figure as [`SYNC_PING_BUDGET`], for the same kind of
+/// reason: VPP is slow because of work it was handed, not hung.
+pub const LINK_SETTLE_PING_BUDGET: Duration = Duration::from_secs(10);
 
 /// Worst-case time from "VPP wedges" to "we notice", for a given
 /// silence budget, measured on a supervision loop that is running.
@@ -160,6 +187,9 @@ pub struct WedgeReport {
     pub stalls_excused: u32,
     /// Time spent blocked on VPP's API socket since the last answer.
     pub vpp_wait: Duration,
+    /// The member port whose link was settling, if one was: why the
+    /// relaxed budget was in force ([`budget_for`]).
+    pub link_settling: Option<String>,
 }
 
 /// Tracks API liveness from ping/pong timestamps, and from every other
@@ -363,6 +393,7 @@ impl WedgeDetector {
         budget: Duration,
         steered: bool,
         vpp_wait: Duration,
+        link_settling: Option<String>,
     ) -> WedgeReport {
         WedgeReport {
             silent_for: self.silent_for(now),
@@ -374,6 +405,7 @@ impl WedgeDetector {
             worst_loop_gap: self.worst_loop_gap,
             stalls_excused: self.stalls_excused,
             vpp_wait,
+            link_settling,
         }
     }
 
@@ -482,12 +514,12 @@ mod tests {
     #[test]
     fn a_steered_resync_keeps_the_published_budget() {
         assert_eq!(
-            budget_for(true, true),
+            budget_for(true, true, false),
             PING_BUDGET,
             "steered + converging (adoption) must not get the relaxed budget"
         );
         assert!(
-            worst_case_detection(budget_for(true, true)) <= Duration::from_secs(2),
+            worst_case_detection(budget_for(true, true, false)) <= Duration::from_secs(2),
             "a steered dataplane must stay inside the published 2 s"
         );
     }
@@ -495,9 +527,33 @@ mod tests {
     /// The relaxed budget is only for a dataplane carrying no traffic.
     #[test]
     fn only_an_unsteered_resync_gets_the_relaxed_budget() {
-        assert_eq!(budget_for(false, true), SYNC_PING_BUDGET);
-        assert_eq!(budget_for(false, false), PING_BUDGET);
-        assert_eq!(budget_for(true, false), PING_BUDGET);
+        assert_eq!(budget_for(false, true, false), SYNC_PING_BUDGET);
+        assert_eq!(budget_for(false, false, false), PING_BUDGET);
+        assert_eq!(budget_for(true, false, false), PING_BUDGET);
+    }
+
+    /// A port losing its link relaxes the budget in every state, steered
+    /// included: the silence it causes is the NIC's reconfiguration of
+    /// that port, measured at 1.75 to 2.6 s, past the steady budget.
+    #[test]
+    fn a_settling_link_relaxes_the_budget_even_while_steered() {
+        for steered in [false, true] {
+            for converging in [false, true] {
+                assert_eq!(
+                    budget_for(steered, converging, true),
+                    LINK_SETTLE_PING_BUDGET
+                );
+            }
+        }
+        let t0 = Instant::now();
+        let mut d = WedgeDetector::started(t0);
+        d.on_ping_sent(at(t0, 2_000));
+        assert!(
+            d.is_wedged(at(t0, 2_600), PING_BUDGET),
+            "the longest silence measured is a wedge to the steady budget"
+        );
+        assert!(!d.is_wedged(at(t0, 2_600), LINK_SETTLE_PING_BUDGET));
+        assert!(d.is_wedged(at(t0, 10_001), LINK_SETTLE_PING_BUDGET));
     }
 
     /// A slow resync must not read as a wedge — this is the one that
@@ -678,6 +734,7 @@ mod tests {
             PING_BUDGET,
             true,
             Duration::from_millis(1_500),
+            Some("eth5 lost carrier 71 s ago".into()),
         );
         assert_eq!(
             r,
@@ -691,10 +748,11 @@ mod tests {
                 worst_loop_gap: Duration::from_millis(400),
                 stalls_excused: 0,
                 vpp_wait: Duration::from_millis(1_500),
+                link_settling: Some("eth5 lost carrier 71 s ago".into()),
             }
         );
         d.on_pong(at(t0, 2_100));
-        let r = d.report(at(t0, 2_100), PING_BUDGET, true, Duration::ZERO);
+        let r = d.report(at(t0, 2_100), PING_BUDGET, true, Duration::ZERO, None);
         assert_eq!(
             (r.unanswered, r.last_error, r.worst_loop_gap),
             (0, None, Duration::ZERO)

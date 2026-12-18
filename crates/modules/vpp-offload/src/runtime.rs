@@ -846,6 +846,8 @@ struct Core {
     load_progress: Option<std::time::Instant>,
     /// NIC queue IRQs kept off VPP's cores after attach ([`crate::irq_guard`]).
     irq_guard: Option<crate::irq_guard::IrqGuard>,
+    /// Member ports' carrier, for the wedge budget ([`crate::link_watch`]).
+    link_watch: Option<crate::link_watch::LinkWatch>,
     /// A steered VPP's port queues, read again every few seconds
     /// ([`crate::queue_health::QueueWatch`]).
     queue_watch: crate::queue_health::QueueWatch,
@@ -2918,6 +2920,7 @@ impl Runtime {
                 sender_watch: None,
                 load_progress: None,
                 irq_guard: None,
+                link_watch: None,
                 queue_watch: crate::queue_health::QueueWatch::default(),
                 negative_reported: std::collections::HashSet::new(),
                 sq_errors: (0, Vec::new()),
@@ -3297,6 +3300,12 @@ impl Runtime {
     /// Keep NIC queue IRQs off VPP's cores from now on ([`crate::irq_guard`]).
     pub fn irq_guard(&self, g: crate::irq_guard::IrqGuard) {
         self.core.borrow_mut().irq_guard = Some(g);
+    }
+
+    /// Watch the member ports' carrier from now on, for the wedge budget
+    /// ([`crate::link_watch`]).
+    pub fn link_watch(&self, w: crate::link_watch::LinkWatch) {
+        self.core.borrow_mut().link_watch = Some(w);
     }
 
     /// Once per supervision pass: move NIC queue IRQs a port re-open put
@@ -6368,6 +6377,11 @@ impl Observe for ObserveView {
 
     fn api_answers(&self) -> u64 {
         self.core.borrow().engine.api_answers()
+    }
+
+    fn link_settling(&mut self, now: std::time::Instant) -> Option<String> {
+        let mut c = self.core.borrow_mut();
+        c.link_watch.as_mut()?.tick(now).map(|s| s.to_string())
     }
 
     fn api_error(&self) -> Option<String> {
