@@ -28,13 +28,47 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.7.2] - UNRELEASED
+## [0.7.2] - 2026-12-18
+
+A point release on 0.7.1 for VPP on RVU (OCTEON) NICs. A steered VPP is no longer torn down as wedged when one of its member ports loses its link: while the platform re-opens a dead port at each speed in turn, VPP's main thread can wait seconds behind the NIC, and 0.7.1 read that wait as a hang. The replacement VPP then could not open the dead port until its link came back, so a lost link cost the whole fast path rather than one port. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
+
+### Upgrading from 0.7.1
+
+1. Install the 0.7.2 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`. VPP, its steering and its routes stay up.
+
+- **From 0.6.15, follow 0.7.0's three upgrade steps with the 0.7.2 package.** 0.7.2 pairs with VPP 26.10 build 39 exactly as 0.7.0 and 0.7.1 do, and its sampler plugin loads only on build 39.
+- **The running VPP keeps the sampler plugin it loaded** until its next fresh start; the 0.7.2 plugin speaks the same shared-memory protocol, so nothing needs restarting for this upgrade.
+- **A real hang is caught later while a port settles.** The wedge budget is 10 s instead of 1.5 s for an hour after a carrier loss the daemon saw, while that port stays down, and for 30 s after any carrier change. A VPP that hangs in that window is replaced after 10 s. Outside it nothing changes.
+- **Alert on `port_link_settling`** (warn) if you want a lost member link paged; `port_link_settled` (info) closes the episode. A `vpp_teardown` for a wedge called while a port settles names that port in its `link_settling` field.
+- **Rolling back** to 0.7.1 needs no config change and brings the teardown back. Rolling back to 0.6.15 also needs VPP build 33, as described under 0.7.0.
 
 ### Changes
 
 **vpp-offload**
 
 - A member port losing its link no longer gets a steered VPP torn down as wedged. While the link is down, the platform keeps re-opening the port at another speed, and VPP's main thread can wait seconds behind the NIC's reconfiguration of the dead port; the 1.5 s wedge budget read that as a hang, and the replacement VPP could not open the dead port's VF until the link was back. The budget is now 10 s while a member port is settling: for an hour after a carrier loss the daemon saw happen, while the port stays down, and for 30 s after any carrier change. A port down since the daemon started does not count. `port_link_settling` and `port_link_settled` record each episode, and a wedge called meanwhile names the port. [#523](https://github.com/unredacted/packetframe/pull/523)
+
+### Known limitations
+
+- A member port that is already down when the daemon starts never counts as settling, so a VPP that stalls behind it gets the steady 1.5 s budget. This keeps a port that is dead for good from relaxing the budget forever.
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.7.2/packetframe_0.7.2_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.7.2/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.7.2_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 69027bb09 with vpp-unifi hotfix hf29c0339e, build 39).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.7.1...v0.7.2
 
 ## [0.7.1] - 2026-12-17
 
