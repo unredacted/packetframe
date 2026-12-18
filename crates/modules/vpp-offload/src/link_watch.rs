@@ -185,9 +185,14 @@ impl LinkWatch {
                 }
             }
         }
-        self.seen
+        // Only ports read THIS pass take part in the verdict. A port that
+        // has vanished or stopped answering keeps its history (a later
+        // read still sees the loss it had), but it must not hold the
+        // budget relaxed for the rest of the window on a stale reading.
+        links
             .iter()
-            .filter_map(|(port, s)| settling_of(port, s, now))
+            .filter(|(_, link)| link.is_some())
+            .filter_map(|(port, _)| settling_of(port, self.seen.get(port)?, now))
             .min_by_key(|s| s.since)
     }
 
@@ -393,6 +398,19 @@ mod tests {
         one(&mut w, t, "eth5", link(true, 24));
         assert_eq!(one(&mut w, at(t, 1), "eth5", None), None);
         assert!(one(&mut w, at(t, 2), "eth5", link(false, 25)).is_some());
+    }
+
+    #[test]
+    fn a_port_that_stops_answering_after_a_loss_does_not_hold_the_budget() {
+        let t = Instant::now();
+        let mut w = watch();
+        one(&mut w, t, "eth5", link(true, 24));
+        assert!(one(&mut w, at(t, 1), "eth5", link(false, 25)).is_some());
+        // Gone from sysfs: not settling, though the loss is recent.
+        assert_eq!(one(&mut w, at(t, 2), "eth5", None), None);
+        // Back and still down: the loss it had is still the one counted.
+        let s = one(&mut w, at(t, 60), "eth5", link(false, 25)).unwrap();
+        assert_eq!(s.since, Duration::from_secs(59));
     }
 
     #[test]
