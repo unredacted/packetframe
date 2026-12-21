@@ -132,7 +132,7 @@ tokio-util = { version = "0.7", default-features = false }
 # shape changes across minor versions and we rely on specific constants.
 rtnetlink = "0.24"
 netlink-packet-route = "0.34"
-netlink-packet-core = "0.9"
+netlink-packet-core = "1.0"
 futures = "0.3"
 # BMP parser for Option F Phase 3's RouteSource. Supports RFC 7854
 # (classic BMP) and RFC 9069 (Loc-RIB / peer type 3) natively, which
