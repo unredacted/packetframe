@@ -71,9 +71,6 @@ pub fn kernel_receive_macs_in(
     vlan_config: &std::path::Path,
     port: &str,
 ) -> Vec<[u8; 6]> {
-    let Ok(vlans) = read_vlan_config(vlan_config) else {
-        return Vec::new();
-    };
     #[cfg(target_os = "linux")]
     let carried: Option<Vec<u16>> = crate::fdb::dump_port_vlans().ok().map(|entries| {
         entries
@@ -84,7 +81,39 @@ pub fn kernel_receive_macs_in(
     });
     #[cfg(not(target_os = "linux"))]
     let carried: Option<Vec<u16>> = None;
-    sysfs_receive_macs(sysfs_net, &vlans, carried.as_deref(), port)
+    receive_macs_carrying(sysfs_net, vlan_config, carried.as_deref(), port)
+}
+
+/// [`kernel_receive_macs_in`] with the port's VLAN membership handed in:
+/// files only, no netlink.
+fn receive_macs_carrying(
+    sysfs_net: &std::path::Path,
+    vlan_config: &std::path::Path,
+    carried: Option<&[u16]>,
+    port: &str,
+) -> Vec<[u8; 6]> {
+    let Ok(vlans) = read_vlan_config(vlan_config) else {
+        return Vec::new();
+    };
+    sysfs_receive_macs(sysfs_net, &vlans, carried, port)
+}
+
+/// [`kernel_receive_macs_in`] on the port VLANs [`KernelTopology`]'s
+/// thread last read. The engine asks for every member on each placement
+/// pass, on the supervision loop, and a dump there waits for the kernel's
+/// `rtnl_lock` once per port: on a router whose routing daemon keeps that
+/// lock busy, those waits added up to seconds in which VPP was not
+/// pinged. An unreadable snapshot takes every VLAN, as an unreadable dump
+/// does.
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_receive_macs(
+    sysfs_net: &std::path::Path,
+    vlan_config: &std::path::Path,
+    vlans: &Result<PortVlans, String>,
+    port: &str,
+) -> Vec<[u8; 6]> {
+    let carried = vlans.as_ref().ok().map(|v| v.carried(port));
+    receive_macs_carrying(sysfs_net, vlan_config, carried.as_deref(), port)
 }
 
 /// The VLANs the kernel bridge carries TAGGED on `port` right now — the
@@ -194,6 +223,17 @@ impl PortVlans {
         self.pick(port, true)
     }
 
+    /// Every VLAN `port` carries, tagged or not, ascending.
+    #[cfg(any(target_os = "linux", test))]
+    fn carried(&self, port: &str) -> Vec<u16> {
+        self.by_port
+            .get(port)
+            .into_iter()
+            .flatten()
+            .map(|(v, _)| *v)
+            .collect()
+    }
+
     fn pick(&self, port: &str, untagged: bool) -> Vec<u16> {
         self.by_port
             .get(port)
@@ -274,7 +314,8 @@ pub trait Topology {
     fn master_of(&self, port: &str) -> Option<String>;
     /// Every MAC frames to the router arrive with on `port` now: its own,
     /// its bridge master's when it is a member, and the L3 devices of the
-    /// VLANs it carries ([`kernel_receive_macs`]). The steering plans
+    /// VLANs it carries (what [`kernel_receive_macs`] reads). Asked on the
+    /// supervision loop, so it must not wait on netlink. The steering plans
     /// rules for each, so the port's VF must accept each
     /// ([`crate::engine::ConvergenceEngine`] follows the set at runtime).
     /// `None` when it cannot be read.
@@ -569,12 +610,30 @@ impl Topology for KernelTopology {
     }
 
     fn receive_macs(&self, port: &str) -> Option<Vec<[u8; 6]>> {
-        let macs = kernel_receive_macs(port);
+        let macs = snapshot_receive_macs(
+            std::path::Path::new("/sys/class/net"),
+            std::path::Path::new("/proc/net/vlan/config"),
+            &self.vlans.lock().unwrap_or_else(|e| e.into_inner()),
+            port,
+        );
         (!macs.is_empty()).then_some(macs)
     }
 
     fn bridge_l3(&self, bridge: &str, vid: u16) -> Option<BridgeL3> {
         let links = kernel_links().ok()?;
+        let want = DevKind::BridgeVlan {
+            bridge: bridge.to_string(),
+            vid,
+        };
+        let devs: Vec<String> = all_netdevs()
+            .into_iter()
+            .filter(|d| classify(&links, d).as_ref() == Some(&want))
+            .collect();
+        // A VLAN with no L3 device is asked about on every placement pass,
+        // and the address read is a netlink dump: not for nothing.
+        if devs.is_empty() {
+            return None;
+        }
         let mut addressed: std::collections::HashSet<String> = crate::bringup::kernel_v4_addrs()
             .into_iter()
             .map(|(dev, _)| dev)
@@ -582,13 +641,8 @@ impl Topology for KernelTopology {
         addressed.extend(parse_if_inet6_global(
             &std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default(),
         ));
-        let want = DevKind::BridgeVlan {
-            bridge: bridge.to_string(),
-            vid,
-        };
-        let candidates: Vec<L3Candidate> = all_netdevs()
+        let candidates: Vec<L3Candidate> = devs
             .into_iter()
-            .filter(|d| classify(&links, d).as_ref() == Some(&want))
             .map(|dev| L3Candidate {
                 addressed: addressed.contains(&dev),
                 enslaved: self.master_of(&dev).is_some(),
@@ -909,5 +963,52 @@ fe800000000000000000000000000002 0c 40 20 80 br3998
             publish_self_networks(read(&[a(1, 30)]), &mut last),
             want(&[a(1, 30)])
         );
+    }
+
+    /// The placement pass asks for every member's receive MACs on the
+    /// supervision loop: they come from the VLANs the topology thread last
+    /// read, tagged and untagged, and an unreadable read takes every VLAN.
+    #[test]
+    fn receive_macs_follow_the_vlan_snapshot() {
+        let dir = std::env::temp_dir().join(format!("pf-snap-macs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let net = dir.join("net");
+        let dev = |name: &str, mac: &str| {
+            std::fs::create_dir_all(net.join(name)).unwrap();
+            std::fs::write(net.join(name).join("address"), format!("{mac}\n")).unwrap();
+        };
+        dev("eth4", "02:00:00:00:00:04");
+        dev("br0", "02:00:00:00:00:10");
+        dev("br0.20", "02:00:00:00:00:20");
+        dev("br0.30", "02:00:00:00:00:30");
+        std::fs::create_dir_all(net.join("br0/bridge")).unwrap();
+        std::fs::create_dir_all(net.join("br0/brif/eth4")).unwrap();
+        std::os::unix::fs::symlink("../br0", net.join("eth4/master")).unwrap();
+        let config = dir.join("config");
+        std::fs::write(
+            &config,
+            "VLAN Dev name    | VLAN ID\n\
+             Name-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD\n\
+             br0.20         | 20  | br0\n\
+             br0.30         | 30  | br0\n",
+        )
+        .unwrap();
+        let macs = |v: Result<PortVlans, String>| snapshot_receive_macs(&net, &config, &v, "eth4");
+        let with = |vids: &[(u16, bool)]| {
+            Ok(PortVlans::from_entries(
+                vids.iter().map(|(v, u)| ("eth4".to_string(), *v, *u)),
+            ))
+        };
+        let m = |last: u8| [2, 0, 0, 0, 0, last];
+
+        assert_eq!(macs(with(&[(1, true)])), [m(0x10)]);
+        assert_eq!(macs(with(&[(1, true), (20, false)])), [m(0x10), m(0x20)]);
+        // An untagged VLAN is carried too.
+        assert_eq!(macs(with(&[(30, true)])), [m(0x10), m(0x30)]);
+        assert_eq!(
+            macs(Err("netlink recv: timed out".into())),
+            [m(0x10), m(0x20), m(0x30)]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

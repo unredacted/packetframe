@@ -108,8 +108,8 @@ pub fn dump_bridge_fdb() -> Result<Vec<FdbEntry>, String> {
     use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(|e| format!("netlink socket: {e}"))?;
-    // This dump runs ON the supervision loop, so an unbounded receive
-    // would stall liveness, wedge detection and `steer off` alike.
+    // Bounds the receive only: the request itself waits for `rtnl_lock` as
+    // long as the kernel makes it, so this stays off the supervision loop.
     bound_recv(&socket)?;
     socket
         .bind_auto()
