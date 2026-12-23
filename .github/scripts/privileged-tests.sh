@@ -41,6 +41,7 @@ both    crates/modules/neigh-snoop          *
 both    crates/modules/flow-export          *
 both    crates/modules/probe                *
 both    crates/modules/vpp-offload          drift_netns
+both    crates/modules/vpp-offload          bridge_vlan_netns
 native  crates/sampler-shm                  *
 native  crates/vpp-plugins/pf-sampler-core  *
 # The sampler tmpfs for real: mounted, marked, recorded, reused across a

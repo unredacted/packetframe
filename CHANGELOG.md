@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.7.3] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- One port without any VLAN on a bridge that filters by VLAN no longer costs the bridge's other ports the fast path. Kernels 5.9 to 5.18 describe such a port in a way that made the whole VLAN table unreadable: the other member ports had no receive MACs, so their traffic took the kernel path, counted as `pass_not_for_us`. With `vpp-offload`, the bridge tables were also reported unreadable and neighbour placement stayed at its last read. Such a port now reads as having no VLANs. On earlier releases, giving the port any unused VLAN avoids it. [#530](https://github.com/unredacted/packetframe/pull/530)
+
 ## [0.7.2] - 2026-12-18
 
 A point release on 0.7.1 for VPP on RVU (OCTEON) NICs. A steered VPP is no longer torn down as wedged when one of its member ports loses its link: while the platform re-opens a dead port at each speed in turn, VPP's main thread can wait seconds behind the NIC, and 0.7.1 read that wait as a hang. The replacement VPP then could not open the dead port until its link came back, so a lost link cost the whole fast path rather than one port. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
