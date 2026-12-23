@@ -3229,6 +3229,9 @@ impl FibProgrammer {
             },
         );
         self.by_id.insert(id, ip);
+        if let Some(h) = &self.neigh_handle {
+            h.set_in_use(ip, true);
+        }
         debug!(?ip, id, "NexthopId allocated");
 
         // The router's own address: the kernel delivers what routes
@@ -3653,6 +3656,9 @@ impl FibProgrammer {
         self.by_id.remove(&id);
         self.seq_by_id.remove(&id);
         self.free_ids.push(id);
+        if let Some(h) = &self.neigh_handle {
+            h.set_in_use(ip, false);
+        }
         // Nothing routes through it any more, so nothing to recover. A
         // stretch reported slow ends without `nexthop_resolved_late`.
         self.reprobe.remove(&ip);

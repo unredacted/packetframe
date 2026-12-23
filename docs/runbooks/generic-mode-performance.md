@@ -758,9 +758,10 @@ Mechanism and safety:
   bounded by FDB notification latency: a MAC move emits RTM_NEWNEIGH and the
   pin follows within the event round-trip.
 - **FDB age-out unpins** (fall back to the bridge path) until the entry
-  relearns. On a box where forwarded traffic bypasses the bridge, relearning
-  rides host-path traffic — ARP/ND keepalives, and on UniFi OS udapi's
-  neighbor polling (the one time that tax pays us back). Sustained flapping
+  relearns. Forwarded traffic bypasses the bridge and does not refresh the
+  entry, so the resolver has the kernel verify a nexthop in use before its
+  entry expires (`packetframe-fib.md`, "Keeping bridge entries of nexthops in
+  use"). Sustained flapping
   would show as `fdb_pins_sent`/`fdb_pins_cleared` churning in the resolver's
   periodic stats line.
 - Requires `bridge-resolve` active — the pin extends the same

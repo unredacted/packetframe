@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.7.3] - UNRELEASED
+
+### Changes
+
+**fast-path**
+
+- Traffic to a nexthop behind a bridge is no longer flooded to every port when the bridge forgets the host. Fast-pathed traffic never refreshes the bridge's address table, so a busy host could expire after 300 seconds while the kernel's neighbour entry stayed valid for minutes more. The neighbour resolver now has the kernel verify a nexthop in use shortly before its entry expires, or at once when the entry is removed early: one unicast ARP request or neighbour solicitation. It never does so on an `ix-mode` interface. Applies to `packetframe-fib`; nothing to configure. [#529](https://github.com/unredacted/packetframe/pull/529)
+
 ## [0.7.2] - 2026-12-18
 
 A point release on 0.7.1 for VPP on RVU (OCTEON) NICs. A steered VPP is no longer torn down as wedged when one of its member ports loses its link: while the platform re-opens a dead port at each speed in turn, VPP's main thread can wait seconds behind the NIC, and 0.7.1 read that wait as a hang. The replacement VPP then could not open the dead port until its link came back, so a lost link cost the whole fast path rather than one port. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
