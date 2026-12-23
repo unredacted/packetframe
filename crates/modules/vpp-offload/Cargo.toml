@@ -8,7 +8,7 @@ repository.workspace = true
 description = "PacketFrame vpp-offload module: VPP-on-VF forwarding vector orchestrator (phase 4)"
 
 [dependencies]
-packetframe-common = { workspace = true }
+packetframe-common = { workspace = true, features = ["bridge-vlan"] }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

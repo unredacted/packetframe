@@ -35,6 +35,11 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **fast-path**
 
 - Traffic to a nexthop behind a bridge is no longer flooded to every port when the bridge forgets the host. Fast-pathed traffic never refreshes the bridge's address table, so a busy host could expire after 300 seconds while the kernel's neighbour entry stayed valid for minutes more. The neighbour resolver now has the kernel verify a nexthop in use shortly before its entry expires, or at once when the entry is removed early: one unicast ARP request or neighbour solicitation. It never does so on an `ix-mode` interface. Applies to `packetframe-fib`; nothing to configure. [#529](https://github.com/unredacted/packetframe/pull/529)
+- One port without any VLAN on a bridge that filters by VLAN no longer costs the bridge's other ports the fast path. Kernels 5.9 to 5.18 describe such a port in a way that made the whole VLAN table unreadable: the other member ports had no receive MACs, so their traffic took the kernel path, counted as `pass_not_for_us`. With `vpp-offload`, the bridge tables were also reported unreadable and neighbour placement stayed at its last read. Such a port now reads as having no VLANs. On earlier releases, giving the port any unused VLAN avoids it. [#530](https://github.com/unredacted/packetframe/pull/530)
+
+**vpp-offload**
+
+- The supervision loop no longer waits for the kernel's routing lock once per member port every 2 seconds. Each placement pass read the bridge VLANs over netlink again for every port to learn its receive MACs; on a router whose routing daemon keeps that lock busy the waits added up to seconds, so `packetframe status` could briefly report a healthy VPP as wedged, the journal filled with loop-stall warnings, and enough stalls in a row could have had a steered VPP torn down. It now uses the table its background thread already reads every 2 seconds. 0.6.10 to 0.7.2 are affected. [#528](https://github.com/unredacted/packetframe/pull/528)
 
 ## [0.7.2] - 2026-12-18
 
