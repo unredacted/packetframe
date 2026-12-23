@@ -381,11 +381,14 @@ fn a_permanent_neighbour_stays_permanent_and_its_other_address_is_asked() {
     });
 }
 
-/// Hundreds of entries flushed at once are asked at a bounded rate.
+/// Many entries flushed at once are asked at a bounded rate.
 #[test]
 #[ignore = "needs CAP_NET_ADMIN + CAP_SYS_ADMIN; run via sudo -E cargo test -- --ignored"]
 fn a_mass_flush_is_probed_at_a_bounded_rate() {
-    const N: usize = 200;
+    // Few enough to stay under gc_thresh1 (128): the kernel counts the
+    // neighbours of all namespaces together, and past it drops failed ones
+    // that a test running beside this one may be looking at.
+    const N: usize = 60;
     let lab = Lab::new(300, false);
     let mac = |i: usize| format!("02:00:00:00:01:{i:02x}");
     let ips: Vec<String> = (0..N).map(|i| format!("198.51.100.{}", i + 20)).collect();
@@ -410,6 +413,6 @@ fn a_mass_flush_is_probed_at_a_bounded_rate() {
             asked.len() == N
         });
         let took = *asked.values().max().unwrap() - *asked.values().min().unwrap();
-        assert!(took >= Duration::from_millis(1800), "all within {took:?}");
+        assert!(took >= Duration::from_millis(550), "all within {took:?}");
     });
 }
