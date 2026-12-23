@@ -64,6 +64,8 @@ pub struct Link {
     pub name: String,
     /// For a VLAN device: its lower link and its VID.
     pub vlan: Option<(u32, u16)>,
+    /// The bridge it is a port of.
+    pub master: Option<u32>,
     pub bridge: Option<Bridge>,
 }
 
@@ -73,9 +75,11 @@ pub struct Bridge {
     /// forward delay during a spanning-tree topology change. Zero is a
     /// bridge told to learn nothing and flood everything.
     pub hold: Duration,
-    /// `Some(default PVID)` when the bridge filters by VLAN, and so keys
-    /// its FDB by VLAN too.
-    pub filtering: Option<u16>,
+    /// It filters by VLAN, and so keys its FDB by VLAN too.
+    pub filtering: bool,
+    /// The VLAN of what the router sends out of a filtering bridge device
+    /// untagged: its own PVID. Without one the bridge drops that.
+    pub pvid: Option<u16>,
 }
 
 /// A bridge FDB entry.
@@ -115,7 +119,7 @@ struct Path {
 impl Snapshot {
     /// Follow a frame for `mac` from `dev` to a port, bridge by bridge,
     /// as the kernel would. `None` when no bridge decides anything on the
-    /// way, or an `ix-mode` interface is on it.
+    /// way, or when a probe could leave on an `ix-mode` interface.
     fn path(&self, mut dev: u32, mac: Mac, ix: &HashSet<String>) -> Option<Path> {
         let mut path: Option<Path> = None;
         let mut tag = None;
@@ -131,22 +135,46 @@ impl Snapshot {
                 dev = lower;
                 continue;
             }
-            let Some(bridge) = link.bridge.as_ref().filter(|b| !b.hold.is_zero()) else {
+            let Some(bridge) = &link.bridge else {
                 break;
             };
-            let hold = path
-                .as_ref()
-                .map_or(bridge.hold, |p| p.hold.min(bridge.hold));
-            let vid = bridge.filtering.map_or(0, |pvid| tag.unwrap_or(pvid));
+            let vid = if bridge.filtering {
+                tag.or(bridge.pvid)?
+            } else {
+                0
+            };
             let entry = self.fdb.get(&(dev, vid, mac));
-            let due = entry.is_none_or(|e| e.age.is_some_and(|a| a >= bridge.hold / 4 * 3));
-            path = Some(Path { hold, due });
+            if !bridge.hold.is_zero() {
+                let path = path.get_or_insert(Path {
+                    hold: bridge.hold,
+                    due: false,
+                });
+                path.hold = path.hold.min(bridge.hold);
+                path.due |= entry.is_none_or(|e| e.age.is_some_and(|a| a >= bridge.hold / 4 * 3));
+            }
             match entry {
-                Some(e) if !due && e.port != dev => dev = e.port,
+                Some(e) if e.port != dev => dev = e.port,
+                // Flooded, and so would the probe be.
+                None if self.reaches(dev, ix, MAX_DEPTH) => return None,
                 _ => break,
             }
         }
         path
+    }
+
+    /// Whether anything sent out of `dev` can leave on one of `names`.
+    fn reaches(&self, dev: u32, names: &HashSet<String>, depth: usize) -> bool {
+        let Some(link) = self.links.get(&dev).filter(|_| depth > 0) else {
+            return false;
+        };
+        names.contains(&link.name)
+            || link
+                .vlan
+                .is_some_and(|(lower, _)| self.reaches(lower, names, depth - 1))
+            || self
+                .links
+                .iter()
+                .any(|(&port, l)| l.master == Some(dev) && self.reaches(port, names, depth - 1))
     }
 }
 
@@ -181,6 +209,9 @@ struct Asked {
 }
 
 impl Refresher {
+    /// Whom to ask now. Each target that was asked is reported back with
+    /// [`Self::asked`], so one that a failed check never reached is not
+    /// counted as asked in vain.
     pub fn plan(
         &mut self,
         now: Instant,
@@ -203,27 +234,39 @@ impl Refresher {
             if !path.due {
                 continue; // Heard since: whatever was counted is over.
             }
-            let mut a = asked.remove(&(ifindex, mac)).unwrap_or(Asked {
-                times: 0,
-                last: now,
-            });
-            if a.times < FRUITLESS || now.saturating_duration_since(a.last) >= path.hold {
+            let mut times = 0;
+            let mut wait = false;
+            if let Some(a) = asked.remove(&(ifindex, mac)) {
+                times = a.times;
+                wait = times >= FRUITLESS && now.saturating_duration_since(a.last) < path.hold;
+                self.asked.insert((ifindex, mac), a);
+            }
+            if !wait {
                 // Another address each time: a host may have dropped one
                 // and still answer for the next.
                 ips.sort_unstable();
-                let first = a.times as usize % ips.len();
+                let first = times as usize % ips.len();
                 ips.rotate_left(first);
-                a.times = a.times.saturating_add(1);
-                a.last = now;
                 targets.push(Target { ifindex, mac, ips });
             }
-            self.asked.insert((ifindex, mac), a);
         }
         targets.sort_unstable_by_key(|t| (t.ifindex, t.mac));
         Plan {
             targets,
             next: shortest.map_or(CHECK_MAX, |h| (h / 10).clamp(CHECK_MIN, CHECK_MAX)),
         }
+    }
+
+    pub fn asked(&mut self, now: Instant, target: &Target) {
+        let a = self
+            .asked
+            .entry((target.ifindex, target.mac))
+            .or_insert(Asked {
+                times: 0,
+                last: now,
+            });
+        a.times = a.times.saturating_add(1);
+        a.last = now;
     }
 }
 
@@ -251,6 +294,7 @@ mod kernel {
 
     use crate::fib::neigh_supervision::{LogLimiter, DUMP_TIMEOUT, REQUEST_TIMEOUT};
     use crate::fib::netlink_neigh::{extract_fdb_master, extract_mac, neigh_get_request};
+    use packetframe_common::{bridge_vlan, topology::expand_vlan_records};
 
     /// What [`FdbRefresh::turn`] waited for.
     pub(in crate::fib) enum Turn {
@@ -351,12 +395,11 @@ mod kernel {
                             &neighbours,
                             &ix,
                             &shutdown,
-                            &mut done.probed,
+                            &mut done,
                         ))
                     });
-                match checked {
-                    Ok(next) => done.next = next,
-                    Err(e) => done.error = Some(e),
+                if let Err(e) = checked {
+                    done.error = Some(e);
                 }
                 done.refresher = refresher;
                 done
@@ -397,45 +440,73 @@ mod kernel {
         error: Option<String>,
     }
 
-    /// One check: read, decide, probe. Returns when the next is due.
+    /// One check: read, decide, probe. `Err` when it could not go on;
+    /// `done` has what it did until then.
     async fn check(
         refresher: &mut Refresher,
         neighbours: &[Neighbour],
         ix: &HashSet<String>,
         shutdown: &CancellationToken,
-        probed: &mut u64,
-    ) -> Result<Duration, String> {
+        done: &mut Done,
+    ) -> Result<(), String> {
         let (connection, handle, _) =
             rtnetlink::new_connection().map_err(|e| format!("netlink socket: {e}"))?;
         tokio::spawn(connection);
-        let links = bounded("link dump", DUMP_TIMEOUT, dump_links(&handle)).await?;
         let mut snapshot = Snapshot {
-            links,
+            links: bounded("link dump", DUMP_TIMEOUT, dump_links(&handle)).await?,
             fdb: HashMap::new(),
         };
         if snapshot.links.values().any(|l| l.bridge.is_some()) {
             snapshot.fdb = bounded("FDB dump", DUMP_TIMEOUT, dump_fdb(&handle)).await?;
         }
-        let plan = refresher.plan(Instant::now(), &snapshot, neighbours, ix);
-        for target in plan.targets {
-            for ip in target.ips {
-                if shutdown.is_cancelled() {
-                    return Ok(plan.next);
+        // Only a neighbour on the bridge device itself is sent untagged.
+        let filters = |n: &Neighbour| {
+            let link = snapshot.links.get(&n.ifindex);
+            link.is_some_and(|l| l.bridge.as_ref().is_some_and(|b| b.filtering))
+        };
+        if neighbours.iter().any(filters) {
+            match bridge_vlan::dump_vlan_records() {
+                Ok(records) => {
+                    for link in snapshot.links.values_mut() {
+                        if let (Some(b), Some(vlans)) = (&mut link.bridge, records.get(&link.name))
+                        {
+                            b.pvid = expand_vlan_records(vlans)
+                                .iter()
+                                .find(|(_, pvid, _)| *pvid)
+                                .map(|(vid, _, _)| *vid);
+                        }
+                    }
                 }
-                let asked = probe(&handle, ip, target.ifindex, target.mac);
-                if bounded("neighbour probe", REQUEST_TIMEOUT, asked).await? {
+                // Neighbours behind a VLAN device do not need it.
+                Err(e) => done.error = Some(format!("bridge VLAN dump: {e}")),
+            }
+        }
+        let plan = refresher.plan(Instant::now(), &snapshot, neighbours, ix);
+        done.next = plan.next;
+        for target in plan.targets {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let mut probed = false;
+            for &ip in &target.ips {
+                let ask = probe(&handle, ip, target.ifindex, target.mac);
+                probed = bounded("neighbour probe", REQUEST_TIMEOUT, ask).await?;
+                if probed {
                     debug!(
                         ?ip,
                         ifindex = target.ifindex,
                         "bridge entry kept: neighbour probed"
                     );
-                    *probed += 1;
-                    tokio::time::sleep(PROBE_GAP).await;
                     break;
                 }
             }
+            refresher.asked(Instant::now(), &target);
+            if probed {
+                done.probed += 1;
+                tokio::time::sleep(PROBE_GAP).await;
+            }
         }
-        Ok(plan.next)
+        Ok(())
     }
 
     async fn bounded<T>(
@@ -470,6 +541,7 @@ mod kernel {
             match attribute {
                 LinkAttribute::IfName(name) => out.name.clone_from(name),
                 LinkAttribute::Link(index) => lower = Some(*index),
+                LinkAttribute::Controller(index) => out.master = Some(*index),
                 LinkAttribute::LinkInfo(infos) => {
                     data = infos.iter().find_map(|i| match i {
                         LinkInfo::Data(d) => Some(d),
@@ -489,20 +561,20 @@ mod kernel {
             }
             Some(InfoData::Bridge(infos)) => {
                 let (mut ageing, mut delay) = (0, 0);
-                let (mut changing, mut filters, mut pvid) = (false, false, 0);
+                let (mut changing, mut filtering) = (false, false);
                 for info in infos {
                     match info {
                         InfoBridge::AgeingTime(t) => ageing = *t,
                         InfoBridge::ForwardDelay(t) => delay = *t,
                         InfoBridge::TopologyChange(on) => changing = *on != 0,
-                        InfoBridge::VlanFiltering(on) => filters = *on,
-                        InfoBridge::VlanDefaultPvid(vid) => pvid = *vid,
+                        InfoBridge::VlanFiltering(on) => filtering = *on,
                         _ => {}
                     }
                 }
                 out.bridge = Some(Bridge {
                     hold: ticks(if changing { delay } else { ageing }),
-                    filtering: filters.then_some(pvid),
+                    filtering,
+                    pvid: None,
                 });
             }
             _ => {}
@@ -564,11 +636,9 @@ mod kernel {
     /// also clear an IPv6 router's `NTF_ROUTER`.
     async fn probe(handle: &Handle, ip: IpAddr, ifindex: u32, mac: Mac) -> Result<bool, String> {
         let get = neigh_get_request(ip, ifindex);
-        let held = match exchange(handle, get.clone()).await? {
-            Ok(Some(held)) => held,
-            Ok(None) => return Ok(false),
-            Err(code) if code == -libc::ENOENT || code == -libc::ENODEV => return Ok(false),
-            Err(code) => return Err(std::io::Error::from_raw_os_error(-code).to_string()),
+        // An error is an entry, or its device, that went meanwhile.
+        let Ok(Some(held)) = exchange(handle, get.clone()).await? else {
+            return Ok(false);
         };
         if extract_mac(&held.attributes) != Some(mac)
             || held.header.flags.contains(NeighbourFlags::ExtLearned)
@@ -588,7 +658,6 @@ mod kernel {
         entry.header.state = NeighbourState::Probe;
         let mut set = NetlinkMessage::from(RouteNetlinkMessage::NewNeighbour(entry));
         set.header.flags = NLM_F_REQUEST | NLM_F_ACK;
-        // An error is an entry that changed or went since the read above.
         Ok(exchange(handle, set).await?.is_ok())
     }
 
@@ -634,28 +703,39 @@ mod tests {
         }
     }
 
-    fn bridge(name: &str, hold: Duration, filtering: Option<u16>) -> Link {
+    fn bridge(name: &str, hold: Duration, filtering: bool) -> Link {
         Link {
-            bridge: Some(Bridge { hold, filtering }),
+            bridge: Some(Bridge {
+                hold,
+                filtering,
+                pvid: None,
+            }),
             ..device(name)
         }
     }
 
     /// `lan` over `switch.100` over `switch` over `port`: the shape where
     /// the fast path hands frames to `switch` and its FDB picks the port.
-    fn stacked(filtering: Option<u16>, ages: [Option<u64>; 2]) -> Snapshot {
+    fn stacked(filtering: bool, ages: [Option<u64>; 2]) -> Snapshot {
         let mut s = Snapshot::default();
-        s.links.insert(LAN, bridge("lan", HOLD, None));
+        s.links.insert(LAN, bridge("lan", HOLD, false));
         s.links.insert(
             SUBIF,
             Link {
                 vlan: Some((SWITCH, 100)),
+                master: Some(LAN),
                 ..device("switch.100")
             },
         );
         s.links.insert(SWITCH, bridge("switch", HOLD, filtering));
-        s.links.insert(PORT, device("port"));
-        let vid = filtering.map_or(0, |_| 100);
+        s.links.insert(
+            PORT,
+            Link {
+                master: Some(SWITCH),
+                ..device("port")
+            },
+        );
+        let vid = if filtering { 100 } else { 0 };
         for (key, port, age) in [
             ((LAN, 0, HOST), SUBIF, ages[0]),
             ((SWITCH, vid, HOST), PORT, ages[1]),
@@ -684,16 +764,16 @@ mod tests {
 
     #[test]
     fn an_entry_is_due_in_the_last_quarter_of_its_life_on_either_bridge() {
-        assert_eq!(due(&stacked(None, [Some(224), Some(224)])), Some(false));
-        assert_eq!(due(&stacked(None, [Some(225), Some(0)])), Some(true));
-        assert_eq!(due(&stacked(None, [Some(0), Some(225)])), Some(true));
-        assert_eq!(due(&stacked(None, [None, Some(0)])), Some(true));
-        assert_eq!(due(&stacked(None, [Some(0), None])), Some(true));
+        assert_eq!(due(&stacked(false, [Some(224), Some(224)])), Some(false));
+        assert_eq!(due(&stacked(false, [Some(225), Some(0)])), Some(true));
+        assert_eq!(due(&stacked(false, [Some(0), Some(225)])), Some(true));
+        assert_eq!(due(&stacked(false, [None, Some(0)])), Some(true));
+        assert_eq!(due(&stacked(false, [Some(0), None])), Some(true));
     }
 
     #[test]
     fn a_filtering_bridge_is_asked_for_the_vlan_the_frame_carries() {
-        let mut s = stacked(Some(1), [Some(0), Some(0)]);
+        let mut s = stacked(true, [Some(0), Some(0)]);
         assert_eq!(due(&s), Some(false));
         // The same MAC, old in another VLAN: not this path's entry.
         let other = Entry {
@@ -704,14 +784,21 @@ mod tests {
         assert_eq!(due(&s), Some(false));
         s.fdb.insert((SWITCH, 100, HOST), other);
         assert_eq!(due(&s), Some(true));
-        // A neighbour on the bridge itself is untagged: the default PVID.
-        let on_switch = s.path(SWITCH, HOST, &HashSet::new());
-        assert_eq!(on_switch.map(|p| p.due), Some(true));
+        // A neighbour on the bridge itself is sent on the bridge's own
+        // PVID, or not at all.
+        let mut on_switch = |pvid| {
+            let switch = s.links.get_mut(&SWITCH).unwrap();
+            switch.bridge.as_mut().unwrap().pvid = pvid;
+            let path = s.path(SWITCH, HOST, &HashSet::new());
+            path.map(|p| p.due)
+        };
+        assert_eq!(on_switch(Some(1)), Some(true));
+        assert_eq!(on_switch(None), None);
     }
 
     #[test]
     fn entries_that_do_not_age_and_bridges_that_do_not_learn_are_left_alone() {
-        let mut s = stacked(None, [Some(0), None]);
+        let mut s = stacked(false, [Some(0), None]);
         s.fdb.insert(
             (SWITCH, 0, HOST),
             Entry {
@@ -720,32 +807,40 @@ mod tests {
             },
         );
         assert_eq!(due(&s), Some(false));
-        s.links.insert(LAN, bridge("lan", Duration::ZERO, None));
+        s.links.insert(LAN, bridge("lan", Duration::ZERO, false));
+        s.fdb.remove(&(LAN, 0, HOST));
         assert_eq!(due(&s), None);
         // A routed port: no bridge on the way.
         assert_eq!(s.path(PORT, HOST, &HashSet::new()), None);
     }
 
+    /// Wherever on the way the `ix-mode` interface is, and whether the
+    /// entries that lead there are young, ageing or gone.
     #[test]
-    fn an_ix_mode_interface_is_never_probed() {
-        let s = stacked(None, [None, None]);
-        let ix = HashSet::from(["lan".to_string()]);
-        let plan = Refresher::default().plan(Instant::now(), &s, &host(&["192.0.2.10"]), &ix);
-        assert_eq!(plan.targets, []);
-        // Nor one that a VLAN device above it leads to.
-        let ix = HashSet::from(["switch".to_string()]);
-        assert_eq!(s.path(SUBIF, HOST, &ix), None);
+    fn a_probe_never_leaves_on_an_ix_mode_interface() {
+        let ages = [Some(0), Some(290), None];
+        for (outer, inner) in ages.iter().flat_map(|o| ages.iter().map(move |i| (*o, *i))) {
+            let s = stacked(false, [outer, inner]);
+            for name in ["lan", "switch.100", "switch", "port"] {
+                let ix = HashSet::from([name.to_string()]);
+                assert_eq!(s.path(LAN, HOST, &ix), None, "{name} {outer:?} {inner:?}");
+            }
+            // One that is beside the path, not on it, changes nothing.
+            let ix = HashSet::from(["ix".to_string()]);
+            assert_eq!(s.path(LAN, HOST, &ix), s.path(LAN, HOST, &HashSet::new()));
+        }
     }
 
     #[test]
     fn one_address_per_mac_is_asked_and_another_the_next_time() {
-        let s = stacked(None, [Some(290), Some(290)]);
+        let s = stacked(false, [Some(290), Some(290)]);
         let both = host(&["2001:db8::10", "192.0.2.10"]);
         let mut r = Refresher::default();
         let now = Instant::now();
         let mut first = |after| {
             let plan = r.plan(now + after, &s, &both, &HashSet::new());
             assert_eq!(plan.next, CHECK_MAX);
+            plan.targets.iter().for_each(|t| r.asked(now + after, t));
             plan.targets.iter().map(|t| t.ips[0]).collect::<Vec<_>>()
         };
         assert_eq!(first(secs(0)), [both[1].ip]);
@@ -754,13 +849,18 @@ mod tests {
 
     #[test]
     fn fruitless_probes_slow_to_one_per_ageing_time_until_the_mac_is_heard() {
-        let gone = stacked(None, [None, None]);
-        let heard = stacked(None, [Some(1), Some(1)]);
+        let gone = stacked(false, [None, None]);
+        let heard = stacked(false, [Some(1), Some(1)]);
         let one = host(&["192.0.2.10"]);
         let mut r = Refresher::default();
         let now = Instant::now();
+        // Checks that failed before they reached this one do not count.
+        for _ in 0..5 {
+            assert_eq!(r.plan(now, &gone, &one, &HashSet::new()).targets.len(), 1);
+        }
         let mut asked = |s: &Snapshot, at: u64| {
             let plan = r.plan(now + secs(at), s, &one, &HashSet::new());
+            plan.targets.iter().for_each(|t| r.asked(now + secs(at), t));
             plan.targets.len()
         };
         let every_check: Vec<usize> = (0..12).map(|i| asked(&gone, i * 30)).collect();
@@ -773,7 +873,7 @@ mod tests {
 
     #[test]
     fn the_shortest_ageing_time_on_a_path_in_use_paces_the_checks() {
-        let mut s = stacked(None, [Some(0), Some(0)]);
+        let mut s = stacked(false, [Some(0), Some(0)]);
         let one = host(&["192.0.2.10"]);
         let next = |s: &Snapshot, n: &[Neighbour]| {
             Refresher::default()
@@ -782,9 +882,9 @@ mod tests {
         };
         assert_eq!(next(&s, &one), CHECK_MAX);
         // A topology change: 15 s, the forward delay.
-        s.links.insert(SWITCH, bridge("switch", secs(15), None));
+        s.links.insert(SWITCH, bridge("switch", secs(15), false));
         assert_eq!(next(&s, &one), Duration::from_millis(1500));
-        s.links.insert(SWITCH, bridge("switch", secs(2), None));
+        s.links.insert(SWITCH, bridge("switch", secs(2), false));
         assert_eq!(next(&s, &one), CHECK_MIN);
         assert_eq!(next(&s, &[]), CHECK_MAX);
     }
