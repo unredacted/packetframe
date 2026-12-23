@@ -337,7 +337,8 @@ fn a_flushed_entry_is_back_at_once() {
         lab.with_resolver(&[ip], &[], || {
             // Past the first check, which finds nothing to do.
             std::thread::sleep(Duration::from_millis(1500));
-            for _ in 0..2 {
+            // More often than a neighbour is asked in vain.
+            for _ in 0..5 {
                 lab.flush(filtering);
                 lab.within(Duration::from_secs(3), "relearned", || lab.known());
             }

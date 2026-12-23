@@ -2588,7 +2588,7 @@ impl NetlinkNeighborResolver {
         let ix = self.ix_oifs();
         devices.retain(|d| !ix.contains(d));
         if !devices.is_empty() {
-            self.fdb_refresh.on_removed();
+            self.fdb_refresh.on_removed(mac);
         }
     }
 

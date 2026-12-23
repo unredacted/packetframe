@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 /// 300 s, the last quarter of an entry's life then holds two of them, so
 /// one probe can be lost without the entry expiring.
 pub const CHECK_MAX: Duration = Duration::from_secs(30);
-/// The shortest, however short a bridge's ageing time, and the floor
-/// between two checks caused by removed entries.
+/// The shortest, however short a bridge's ageing time, and also the least
+/// time between two checks for removed entries.
 pub const CHECK_MIN: Duration = Duration::from_secs(1);
 /// How long after a removed entry its check starts, so that a flush of
 /// many entries is mostly answered by one.
@@ -257,6 +257,13 @@ impl Refresher {
         }
     }
 
+    /// Entries of `macs` were removed, so they had been there: whoever was
+    /// asked before had answered. Without this, a few flushes between two
+    /// checks would read as probes in vain.
+    pub fn were_heard(&mut self, macs: &HashSet<Mac>) {
+        self.asked.retain(|(_, mac), _| !macs.contains(mac));
+    }
+
     pub fn asked(&mut self, now: Instant, target: &Target) {
         let a = self
             .asked
@@ -310,11 +317,12 @@ mod kernel {
         /// With the running check while there is one.
         refresher: Refresher,
         due: tokio::time::Instant,
-        started: Option<tokio::time::Instant>,
         running: Option<JoinHandle<Done>>,
-        /// An entry was removed after the running check started, so it may
-        /// have read the FDB before that.
-        removed: bool,
+        /// MACs whose entries were removed since the last check started. A
+        /// check that is running may have read the FDB before that.
+        removed: HashSet<Mac>,
+        /// When a check last started for a removed entry.
+        answered: Option<tokio::time::Instant>,
         pub(in crate::fib) probes: u64,
         fail_log: LogLimiter,
     }
@@ -324,9 +332,9 @@ mod kernel {
             Self {
                 refresher: Refresher::default(),
                 due: tokio::time::Instant::now() + CHECK_MIN,
-                started: None,
                 running: None,
-                removed: false,
+                removed: HashSet::new(),
+                answered: None,
                 probes: 0,
                 fail_log: LogLimiter::default(),
             }
@@ -350,15 +358,19 @@ mod kernel {
             }
         }
 
-        /// The kernel removed an entry of a nexthop in use: check soon.
-        pub(in crate::fib) fn on_removed(&mut self) {
-            if self.running.is_some() {
-                self.removed = true;
-                return;
+        /// The kernel removed `mac`, a nexthop in use, from a bridge.
+        pub(in crate::fib) fn on_removed(&mut self, mac: Mac) {
+            self.removed.insert(mac);
+            if self.running.is_none() {
+                self.hurry();
             }
+        }
+
+        /// Check soon, for the entries removed.
+        fn hurry(&mut self) {
             let mut at = tokio::time::Instant::now() + REMOVED_SETTLE;
-            if let Some(started) = self.started {
-                at = at.max(started + CHECK_MIN);
+            if let Some(answered) = self.answered {
+                at = at.max(answered + CHECK_MIN);
             }
             self.due = self.due.min(at);
         }
@@ -371,11 +383,14 @@ mod kernel {
         ) {
             let now = tokio::time::Instant::now();
             self.due = now + CHECK_MAX;
+            let mut refresher = std::mem::take(&mut self.refresher);
+            if !self.removed.is_empty() {
+                refresher.were_heard(&std::mem::take(&mut self.removed));
+                self.answered = Some(now);
+            }
             if neighbours.is_empty() {
                 return;
             }
-            self.started = Some(now);
-            let mut refresher = std::mem::take(&mut self.refresher);
             self.running = Some(tokio::task::spawn_blocking(move || {
                 let mut done = Done {
                     refresher: Refresher::default(),
@@ -426,8 +441,8 @@ mod kernel {
                     );
                 }
             }
-            if std::mem::take(&mut self.removed) {
-                self.on_removed();
+            if !self.removed.is_empty() {
+                self.hurry();
             }
         }
     }
@@ -869,6 +884,20 @@ mod tests {
         assert_eq!(asked(&gone, 390), 0);
         assert_eq!(asked(&heard, 420), 0);
         assert_eq!(asked(&gone, 450), 1, "a new loss is asked at once");
+    }
+
+    #[test]
+    fn an_entry_flushed_over_and_over_is_asked_every_time() {
+        let gone = stacked(false, [None, None]);
+        let one = host(&["192.0.2.10"]);
+        let mut r = Refresher::default();
+        let now = Instant::now();
+        for i in 0..10 {
+            r.were_heard(&HashSet::from([HOST]));
+            let plan = r.plan(now + secs(i), &gone, &one, &HashSet::new());
+            assert_eq!(plan.targets.len(), 1, "flush {i}");
+            r.asked(now + secs(i), &plan.targets[0]);
+        }
     }
 
     #[test]
