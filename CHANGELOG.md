@@ -28,6 +28,14 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
+## [0.7.3] - UNRELEASED
+
+### Changes
+
+**vpp-offload**
+
+- The supervision loop no longer waits for the kernel's routing lock once per member port every 2 seconds. Each placement pass read the bridge VLANs over netlink again for every port to learn its receive MACs; on a router whose routing daemon keeps that lock busy the waits added up to seconds, so `packetframe status` could briefly report a healthy VPP as wedged, the journal filled with loop-stall warnings, and enough stalls in a row could have had a steered VPP torn down. It now uses the table its background thread already reads every 2 seconds. 0.6.10 to 0.7.2 are affected. [#528](https://github.com/unredacted/packetframe/pull/528)
+
 ## [0.7.2] - 2026-12-18
 
 A point release on 0.7.1 for VPP on RVU (OCTEON) NICs. A steered VPP is no longer torn down as wedged when one of its member ports loses its link: while the platform re-opens a dead port at each speed in turn, VPP's main thread can wait seconds behind the NIC, and 0.7.1 read that wait as a hang. The replacement VPP then could not open the dead port until its link came back, so a lost link cost the whole fast path rather than one port. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
