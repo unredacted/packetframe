@@ -2533,9 +2533,9 @@ domain, placed from the kernel bridge's FDB: the module classifies the
 device (a bridge whose only member is `switch0.3998`, a VLAN device on
 the VLAN-aware bridge `switch0`), looks the neighbour's MAC up in
 `switch0`'s FDB for VLAN 3998, and pins it to that trunk's subif. A
-background thread re-reads the FDB every 2 s (never the supervision
-loop, which must not wait on netlink), and placement is checked against
-it every 2 s. **A move is one L2FIB update** — the neighbour and every
+background thread re-reads the FDB and the port VLANs every 2 s (never
+the supervision loop, which must not wait on netlink), and placement,
+with each trunk's receive MACs, is checked against them every 2 s. **A move is one L2FIB update** — the neighbour and every
 route through it stay on the BVI. An FDB entry that ages out or is
 flushed keeps the last known trunk; a neighbour the FDB has never shown
 gets no entry and **floods to every member**, exactly as the kernel
