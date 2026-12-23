@@ -41,7 +41,7 @@ use packetframe_fast_path::fib::programmer::{
     FibProgrammer, ProgrammerError, SessionRouteCounts, ECMP_GROUPS_CAP, RECLAIM_TICK,
     REPROBE_TICK, WALK_CHUNK,
 };
-use packetframe_fast_path::fib::resolve_watch::{Probe, ProbeLog};
+use packetframe_fast_path::fib::resolve_watch::Probe;
 use packetframe_fast_path::fib::types::{
     EcmpGroup, FibCacheCfg, FibValue, NexthopEntry, NexthopSlotClass, FIB_KIND_ECMP,
     FIB_KIND_SINGLE, NH_FAMILY_V4, NH_FAMILY_V6, NH_STATE_FAILED, NH_STATE_INCOMPLETE,
@@ -580,8 +580,8 @@ impl ProgrammerHarness {
         (h, sink, resolves)
     }
 
-    /// [`Self::with_sink_and_resolver`], plus the resolver's probe log,
-    /// which the test fills as the resolver would, and the threshold for
+    /// [`Self::with_sink_and_resolver`], plus the resolver's handle, whose
+    /// probe log the test fills as the resolver would, and the threshold for
     /// `nexthop_resolve_slow` set to `slow_after` when given.
     fn with_resolver_and_slow_after(
         slow_after: Option<Duration>,
@@ -589,7 +589,7 @@ impl ProgrammerHarness {
         Self,
         Arc<RecordingSink>,
         tokio::sync::mpsc::Receiver<IpAddr>,
-        ProbeLog,
+        NeighborResolveHandle,
     ) {
         let pins = PinDirs::setup();
         let ebpf = load_and_pin(&pins);
@@ -600,7 +600,6 @@ impl ProgrammerHarness {
         let shutdown = CancellationToken::new();
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(16);
         let (resolver, resolve_rx) = NeighborResolveHandle::detached();
-        let probes = resolver.probe_log().clone();
         let (mut programmer, handle) = FibProgrammer::new_with_resolver(
             nexthops,
             fib_v4,
@@ -609,7 +608,7 @@ impl ProgrammerHarness {
             None,
             events_rx,
             shutdown.clone(),
-            Some(resolver),
+            Some(resolver.clone()),
         );
         let sink = Arc::new(RecordingSink::default());
         programmer.set_route_sink(sink.clone());
@@ -633,7 +632,7 @@ impl ProgrammerHarness {
             },
             sink,
             resolve_rx,
-            probes,
+            resolver,
         )
     }
 
@@ -4056,6 +4055,27 @@ fn neighbour_loss_on_another_interface_is_ignored() {
     assert_eq!(sink.calls().last(), Some(&SinkCall::NeighLost(nh)));
 }
 
+/// The resolver keeps the bridge entries of the nexthops some route goes
+/// through (`fib::fdb_refresh`), so the programmer must say which those
+/// are: from the first reference to the last.
+#[test]
+#[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
+fn a_nexthop_is_in_use_from_its_first_reference_to_its_last() {
+    let (h, _sink, _resolves, resolver) = ProgrammerHarness::with_resolver_and_slow_after(None);
+    let nh = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 21));
+    let register = || h.run(async { h.handle.register_nexthop(nh).await });
+    let unregister = || h.run(async { h.handle.unregister_nexthop(nh).await });
+
+    assert!(!resolver.is_in_use(&nh));
+    register().expect("register_nexthop");
+    register().expect("register_nexthop");
+    assert!(resolver.is_in_use(&nh));
+    unregister().expect("unregister_nexthop");
+    assert!(resolver.is_in_use(&nh), "one reference is left");
+    unregister().expect("unregister_nexthop");
+    assert!(!resolver.is_in_use(&nh));
+}
+
 /// A nexthop that loses resolution is asked about again, with backoff,
 /// until the kernel answers — and stops being asked about once it does.
 /// Before this the only request ever made was the one at allocation.
@@ -4210,8 +4230,9 @@ fn nexthop_events(kind: &str, nh: IpAddr) -> Vec<events::Record> {
 #[ignore = "needs CAP_BPF + bpffs; run via sudo -E cargo test -- --ignored"]
 fn a_slow_nexthop_is_recorded_with_its_probes_and_again_when_it_resolves() {
     event_log();
-    let (h, _sink, mut resolves, probes) =
+    let (h, _sink, mut resolves, resolver) =
         ProgrammerHarness::with_resolver_and_slow_after(Some(Duration::from_secs(2)));
+    let probes = resolver.probe_log();
     let nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31));
     // The loopback is ifindex 1 in every network namespace.
     let learned = NeighEvent::Learned {

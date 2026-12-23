@@ -51,6 +51,11 @@ pub mod replica;
 /// resolver that acts on them is `netlink_neigh`, Linux-gated below.
 pub mod neigh_supervision;
 
+/// Ungated for the same reason: whose bridge FDB entry is about to age
+/// out, and whom to ask about it, is pure. Only the netlink requests
+/// inside it are Linux's.
+pub mod fdb_refresh;
+
 /// Ungated for the same reason: what a slow next hop's events say, and
 /// which ones are reported, is pure, so it is tested on the macOS dev
 /// loop. The resolver and the programmer that feed it are Linux-gated.

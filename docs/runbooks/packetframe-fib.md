@@ -1111,6 +1111,43 @@ now it's a startup-time-only configuration. The /32 and /128 entries
 get flushed on detach and don't reappear at next startup without the
 directive.
 
+### Keeping bridge entries of nexthops in use
+
+A bridge learns which port a MAC is behind only from frames that pass
+the bridge. Fast-pathed traffic does not, so the bridge can forget a
+busy host after its ageing time (300 s by default), while the kernel's
+neighbour entry stays usable and nothing asks the host again. Until
+something does, every frame for that host is flooded to all ports.
+
+The resolver prevents this. For each nexthop some route goes through
+(`local-prefix` hosts included), it reads the age of the MAC's entry on
+every bridge on the way: at least every 30 s, more often when the ageing
+time is short. In the last quarter of an entry's life it has the kernel
+verify the neighbour once (`NUD_PROBE`): one unicast ARP request or
+neighbour solicitation, whose reply refreshes the entry. When an entry in
+use is removed early, by a port going down or a spanning-tree change, it
+asks at once, at most 100 neighbours a second.
+
+- Nothing to configure. It works on IPv4 and IPv6, and on bridges that
+  filter by VLAN.
+- It never probes on an `ix-mode` interface, so frames for a peer there
+  can still be flooded once its entry expires.
+- Permanent, `noarp` and externally learned neighbours are left alone.
+  Only another address of the same host can refresh their entry.
+- A host that answers for a MAC it never sends from (a virtual router
+  address) is not learned from its replies. After three tries it is asked
+  once per ageing time.
+- A host that is gone goes to `FAILED` within seconds of the probe, as at
+  any kernel verification, and its traffic takes the kernel path.
+
+`fdb_refresh_probes` in the resolver's stats line counts the probes. To
+see whether a host is close to expiry, compare the second `used` number
+(seconds since it was last heard) with the ageing time:
+
+```sh
+bridge -s fdb show br br0 | grep -i 02:00:00:00:00:10
+```
+
 ### `arp-scavenge` for quiet LANs (v0.2.1, issue #32)
 
 Some LANs (Ceph clusters, monitoring networks, anything where

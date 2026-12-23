@@ -43,6 +43,9 @@
 //! the resync schedule. A reply the kernel dropped
 //! costs one [`REQUEST_TIMEOUT`]; `rtnl_lock` held for a minute costs a
 //! minute of skipped probes, never a stalled runtime.
+//! The bridge-entry checks ([`super::fdb_refresh`]) stay out of this: each
+//! has a socket of its own on a blocking-pool thread, where waiting for
+//! the lock takes no worker.
 //!
 //! **Overruns are resyncs.** A full multicast socket loses notifications
 //! (`ENOBUFS`, surfaced as `NLMSG_OVERRUN`). The loop answers one by
@@ -80,7 +83,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
@@ -105,6 +108,7 @@ use packetframe_common::config::{is_harvestable_v6, Ipv4Prefix, Ipv6Prefix};
 use packetframe_common::events::{kind, Event};
 use packetframe_common::fib::{IpPrefix, NeighError, NeighEvent, PeerId, RouteEvent};
 
+use crate::fib::fdb_refresh::{self, FdbRefresh};
 use crate::fib::neigh_supervision::{
     reconcile_links, reconcile_neighbours, ExitCause, LinkObs, LogLimiter, OwedCause, OwedResync,
     Phase, RestartBackoff, RestartRecord, ResyncSchedule, SharedResolverStatus, StallWatch,
@@ -297,7 +301,13 @@ pub struct NeighborResolveHandle {
     /// nexthop, for the programmer's slow-resolution events
     /// ([`super::resolve_watch`]).
     probes: ProbeLog,
+    in_use: NexthopsInUse,
 }
+
+/// The nexthops some route goes through, as the programmer registers and
+/// releases them: the neighbours whose bridge entries the resolver keeps
+/// ([`super::fdb_refresh`]).
+type NexthopsInUse = Arc<Mutex<HashSet<IpAddr>>>;
 
 impl NeighborResolveHandle {
     /// A handle with no resolver behind it, plus the receiving end of
@@ -312,9 +322,28 @@ impl NeighborResolveHandle {
             Self {
                 resolve_tx,
                 probes: ProbeLog::default(),
+                in_use: NexthopsInUse::default(),
             },
             resolve_rx,
         )
+    }
+
+    /// Say whether some route goes through `ip`.
+    pub fn set_in_use(&self, ip: IpAddr, used: bool) {
+        let mut in_use = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        if used {
+            in_use.insert(ip);
+        } else {
+            in_use.remove(&ip);
+        }
+    }
+
+    /// Whether some route goes through `ip`.
+    pub fn is_in_use(&self, ip: &IpAddr) -> bool {
+        self.in_use
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(ip)
     }
 
     /// The resolver's per-nexthop account of the requests it served.
@@ -347,6 +376,10 @@ pub struct NetlinkNeighborResolver {
     resolve_rx: mpsc::Receiver<IpAddr>,
     /// Shared with the handle: what each served request did.
     probes: ProbeLog,
+    /// Shared with the handle: the nexthops routes go through.
+    in_use: NexthopsInUse,
+    /// Keeps those nexthops' bridge FDB entries from ageing out.
+    fdb_refresh: FdbRefresh,
     shutdown: CancellationToken,
     /// Diagnostic counters (Phase 3.9 debug). Logged periodically so
     /// the operator can see whether register_nexthop calls are
@@ -701,11 +734,14 @@ impl NetlinkNeighborResolver {
         let (events_tx, events_rx) = mpsc::channel(EVENTS_CAPACITY);
         let (resolve_tx, resolve_rx) = mpsc::channel(RESOLVE_QUEUE_CAPACITY);
         let probes = ProbeLog::default();
+        let in_use = NexthopsInUse::default();
         (
             Self {
                 events_tx,
                 resolve_rx,
                 probes: probes.clone(),
+                in_use: in_use.clone(),
+                fdb_refresh: FdbRefresh::default(),
                 shutdown,
                 iface_mac: HashMap::new(),
                 iface_to_ifindex: HashMap::new(),
@@ -744,7 +780,11 @@ impl NetlinkNeighborResolver {
                 subscription: None,
             },
             events_rx,
-            NeighborResolveHandle { resolve_tx, probes },
+            NeighborResolveHandle {
+                resolve_tx,
+                probes,
+                in_use,
+            },
         )
     }
 
@@ -1183,6 +1223,10 @@ impl NetlinkNeighborResolver {
                     }
                 }
                 _ = housekeeping.tick() => self.housekeeping().await,
+                turn = self.fdb_refresh.turn() => match turn {
+                    fdb_refresh::Turn::Due => self.start_fdb_refresh(),
+                    fdb_refresh::Turn::Ended(done) => self.fdb_refresh.finish(done),
+                },
                 _ = stats_tick.tick() => {
                     self.log_stats();
                     // Unpins are one-shot; a dropped one would strand a
@@ -1334,6 +1378,7 @@ impl NetlinkNeighborResolver {
             fdb_pins_sent = self.fdb_pins_sent,
             fdb_pins_cleared = self.fdb_pins_cleared,
             fdb_pins_pending = self.pending_pins.len(),
+            fdb_refresh_probes = self.fdb_refresh.probes,
             ix_probe_suppressed = self.ix_probe_suppressed.load(Ordering::Relaxed),
             incarnation = self.incarnation,
             overruns = c.overruns,
@@ -2091,6 +2136,7 @@ impl NetlinkNeighborResolver {
                 // flush). Unpins affected nexthops → they fall back to
                 // the bridge path until the FDB relearns.
                 if msg.header.family == AddressFamily::Bridge {
+                    self.on_fdb_removed(&msg);
                     self.handle_fdb_update(&msg, false);
                     return;
                 }
@@ -2496,6 +2542,53 @@ impl NetlinkNeighborResolver {
             );
         } else {
             info!(retried = before, "FDB-pin retries drained");
+        }
+    }
+
+    /// Check the bridge entries of every nexthop in use
+    /// ([`super::fdb_refresh`]).
+    fn start_fdb_refresh(&mut self) {
+        let neighbours = {
+            let in_use = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+            self.neigh_cache
+                .iter()
+                .filter(|(ip, _)| in_use.contains(ip))
+                .map(|(&ip, &(ifindex, mac))| fdb_refresh::Neighbour { ip, ifindex, mac })
+                .collect()
+        };
+        self.fdb_refresh.start(
+            neighbours,
+            self.ix_interfaces.clone(),
+            self.shutdown.clone(),
+        );
+    }
+
+    /// A bridge forgot a MAC. If a nexthop in use has it, what the fast
+    /// path sends there is flooded from now on: have it checked at once.
+    fn on_fdb_removed(&mut self, msg: &NeighbourMessage) {
+        let (Some(_), Some(mac)) = (
+            extract_fdb_master(&msg.attributes),
+            extract_mac(&msg.attributes),
+        ) else {
+            return;
+        };
+        let mut devices: Vec<u32> = {
+            let in_use = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+            self.neigh_cache
+                .iter()
+                .filter(|(ip, (_, m))| *m == mac && in_use.contains(ip))
+                .map(|(_, &(ifindex, _))| ifindex)
+                .collect()
+        };
+        if devices.is_empty() {
+            return;
+        }
+        // Entries on an ix-mode bridge expire all the time and are never
+        // probed: not worth a check each.
+        let ix = self.ix_oifs();
+        devices.retain(|d| !ix.contains(d));
+        if !devices.is_empty() {
+            self.fdb_refresh.on_removed(mac);
         }
     }
 
@@ -3380,7 +3473,7 @@ fn extract_ip(attrs: &[NeighbourAttribute]) -> Option<IpAddr> {
     None
 }
 
-fn extract_mac(attrs: &[NeighbourAttribute]) -> Option<[u8; 6]> {
+pub(super) fn extract_mac(attrs: &[NeighbourAttribute]) -> Option<[u8; 6]> {
     for attr in attrs {
         if let NeighbourAttribute::LinkLayerAddress(bytes) = attr {
             if bytes.len() == 6 {
@@ -3396,7 +3489,7 @@ fn extract_mac(attrs: &[NeighbourAttribute]) -> Option<[u8; 6]> {
 /// v0.2.9: pull the bridge-master ifindex out of an AF_BRIDGE FDB
 /// message. netlink-packet-route 0.30 decodes NDA_MASTER as
 /// `Controller` (the crate's rename of the master terminology).
-fn extract_fdb_master(attrs: &[NeighbourAttribute]) -> Option<u32> {
+pub(super) fn extract_fdb_master(attrs: &[NeighbourAttribute]) -> Option<u32> {
     for attr in attrs {
         if let NeighbourAttribute::Controller(ifindex) = attr {
             return Some(*ifindex);
