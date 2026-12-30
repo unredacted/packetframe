@@ -28,7 +28,21 @@ section are unwrapped, because GitHub renders a release body's single
 newlines as hard breaks. `release.sh check`, which CI runs on every
 PR, refuses a section over 20,000 bytes or a line in one over 800.
 
-## [0.7.3] - UNRELEASED
+## [0.7.3] - 2026-12-30
+
+A point release on 0.7.2 that fixes three faults around bridges. Traffic to a busy host behind a bridge is no longer flooded to every port once the bridge forgets the host. One bridge port without any VLAN no longer costs the other ports the fast path. With `vpp-offload`, the supervision loop no longer stalls behind the kernel's routing lock, which could show a healthy VPP as wedged. Configs, route ledgers and the route-ledger replica format carry over unchanged, and nothing needs configuring.
+
+### Upgrading from 0.7.2
+
+1. Install the 0.7.3 package or tarball, then `systemctl daemon-reload`. The .deb runs no maintainer scripts, so the running daemon is unaffected.
+2. `systemctl stop packetframe && packetframe detach --keep-vpp && systemctl start packetframe`. VPP, its steering and its routes stay up.
+
+- **Declare every bridge that faces an internet exchange as `bridge <name> ix-mode`** under `module neigh-snoop` before upgrading. With `packetframe-fib`, the resolver now has the kernel send unicast ARP requests and neighbour solicitations to nexthops in use, and `ix-mode` is what keeps it silent there.
+- **From 0.6.15, follow 0.7.0's three upgrade steps with the 0.7.3 package.** 0.7.3 pairs with VPP 26.10 build 39 exactly as 0.7.0 to 0.7.2 do, and its sampler plugin loads only on build 39.
+- **The running VPP keeps the sampler plugin it loaded** until its next fresh start; the 0.7.3 plugin speaks the same shared-memory protocol, so nothing needs restarting for this upgrade.
+- **A nexthop that has gone away is noticed sooner.** If it does not answer the check, the kernel marks it `FAILED` within seconds and its traffic takes the kernel path, as after any failed verification.
+- **`fdb_refresh_probes`** in the resolver's stats line counts the checks sent.
+- **Rolling back** to 0.7.2 needs no config change and brings the three faults back. Rolling back to 0.6.15 also needs VPP build 33, as described under 0.7.0.
 
 ### Changes
 
@@ -40,6 +54,28 @@ PR, refuses a section over 20,000 bytes or a line in one over 800.
 **vpp-offload**
 
 - The supervision loop no longer waits for the kernel's routing lock once per member port every 2 seconds. Each placement pass read the bridge VLANs over netlink again for every port to learn its receive MACs; on a router whose routing daemon keeps that lock busy the waits added up to seconds, so `packetframe status` could briefly report a healthy VPP as wedged, the journal filled with loop-stall warnings, and enough stalls in a row could have had a steered VPP torn down. It now uses the table its background thread already reads every 2 seconds. 0.6.10 to 0.7.2 are affected. [#528](https://github.com/unredacted/packetframe/pull/528)
+
+### Known limitations
+
+- On an `ix-mode` interface the resolver sends nothing, so frames for a peer there can still be flooded once its bridge entry expires.
+- A host that answers for a MAC it never sends from (a virtual router address) is not learned from its replies, so frames for it can still be flooded. After three tries it is asked once per ageing time only.
+
+### Install and verify
+
+When upgrading, follow steps 1 and 2 above.
+
+```sh
+ARCH=$(dpkg --print-architecture)   # amd64 or arm64
+curl -LO "https://github.com/unredacted/packetframe/releases/download/v0.7.3/packetframe_0.7.3_${ARCH}.deb"
+curl -LO https://github.com/unredacted/packetframe/releases/download/v0.7.3/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+dpkg -i "packetframe_0.7.3_${ARCH}.deb"
+systemctl daemon-reload
+```
+
+Tarballs for `{aarch64,x86_64}-unknown-linux-{gnu,musl}` are attached below; the `aarch64-unknown-linux-gnu` tarball and the arm64 .deb also carry the VPP sampler plugin (VPP 26.10 at 69027bb09 with vpp-unifi hotfix hf29c0339e, build 39).
+
+**Full changelog:** https://github.com/unredacted/packetframe/compare/v0.7.2...v0.7.3
 
 ## [0.7.2] - 2026-12-18
 
